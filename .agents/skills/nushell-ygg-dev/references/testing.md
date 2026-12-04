@@ -26,7 +26,7 @@ with-temp-ygg { |tmp|
 ## Кроссплатформенные моки и реальные контракты (копипаст-рецепты, ADR-05)
 
 ### 1. Мок внешнего CLI без отключения Windows (`write-mock-cli`)
-Запрещено писать `if ($nu.os-info.family == "windows") { return }` из-за `#!/bin/sh`-заглушек или проверки прав `0600` (на Windows проверяй ACL через `read-windows-acl`), даже если такой `return` остался в соседних старых тестах файла. Пробрасывай `$bin_dir` одновременно в `PATH` и `Path`:
+Запрещено писать `if ($nu.os-info.family == "windows") { return }` из-за `#!/bin/sh`-заглушек или проверки прав `0600` (на Windows проверяй ACL через `read-windows-acl`), даже если такой `return` остался в соседних старых тестах файла. Внутрипроцессному `which` достаточно `with-env { PATH: ... }`; для дочернего процесса переменную переопределяй только под унаследованным именем:
 
 ```nushell
 # ✅ КОПИПАСТ-РЕЦЕПТ: кроссплатформенный мок бинарника в $bin_dir
@@ -38,9 +38,11 @@ def write-mock-cli [bin_dir: string, name: string, sh_body: string, cmd_body: st
     $"@echo off\r\nsetlocal\r\n($cmd_body)\r\n" | save -f $"($sh_path).cmd"
 }
 
-# При спавне дочернего ^nu на Windows передавай PATH и Path строкой через (char esep):
-let sub_path = (($env.PATH? | default $env.Path? | default []) | prepend $bin_dir | str join (char esep))
-with-env { PATH: $sub_path, Path: $sub_path } { ^($nu.current-exe) ... }
+# Дочерний ^nu: имя переменной — унаследованное (на Windows `Path`). Второе написание (`PATH` + `Path`)
+# уходит в процесс отдельной переменной, порядок случаен, и на Windows может победить старое значение.
+let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+let sub_path = ($env | get $path_key | prepend $bin_dir | str join (char esep))
+with-env ({} | insert $path_key $sub_path) { ^($nu.current-exe) ... }
 ```
 
 ### 2. Тестирование контракта «продюсер → потребитель»

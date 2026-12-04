@@ -2044,16 +2044,18 @@ if "%~2"=="err-brew" (echo curl: ^(6^) Could not resolve host 1>&2 & exit /b 1)
         # Verify zero stderr output and zero ygg-proc-* temp files in isolated TMPDIR
         let iso_tmp = ($home | path join "iso-tmp")
         mkdir $iso_tmp
-        let sub_path = (($env.PATH? | default $env.Path? | default []) | prepend $bin_dir | str join (char esep))
-        let sub = (with-env {
+        # Override PATH under its inherited spelling (`Path` on Windows): any other one adds a second variable
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+        let sub_path = ($env | get $path_key | prepend $bin_dir | str join (char esep))
+        let sub = (with-env ({
             TMPDIR: $iso_tmp,
             TEMP: $iso_tmp,
             TMP: $iso_tmp,
             YGG_HOST_OS_OVERRIDE: "ubuntu",
-            YGG_MOCK_PKG_LOG: "",
-            PATH: $sub_path,
-            Path: $sub_path
-        } {
+            YGG_MOCK_PKG_LOG: ""
+        } | insert $path_key $sub_path) {
+            # Two names differing only in case reach a Windows child in random order and the stale one can win
+            assert equal ($env | columns | where { |c| ($c | str lowercase) == "path" } | length) 1
             ^($nu.current-exe) -I $src_dir -c 'use pkg.nu [probe-packages]; let res = (probe-packages { apt: ["curl"] }); print ($res | to json -r)' | complete
         })
         assert equal $sub.exit_code 0 $sub.stderr
