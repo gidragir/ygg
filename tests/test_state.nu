@@ -249,8 +249,11 @@ export def test_rotate_backups_and_gc_state_hashes [] {
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         # Создаем 25 фиктивных каталогов бэкапов
+        # Даты относительно текущего момента: фиксированные устаревают по --max-age-days
+        let now = (date now | date to-timezone "UTC")
         for i in 1..25 {
-            mkdir ($home | path join ".state" "backups" $"2026110($i)_120000_000000")
+            let bid = (($now - ($i * 1min)) | format date "%Y%m%d_%H%M%S_%f")
+            mkdir ($home | path join ".state" "backups" $bid)
         }
         let removed = (rotate-backups $home --max-count 20)
         assert (($removed | length) == 5) "Expected 5 old backups rotated"
