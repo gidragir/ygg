@@ -195,6 +195,7 @@ $ ygg upgrade --containers                 # pull -> down -> up -d for enabled s
 $ ygg apply --no-containers data-science   # stop and disable
 ```
 
+* **`ygg status`** prints `path` relative to `~/.ygg/modules/` (other locations as `~/...`) and `-` as `target` when it matches `path`; `--json` keeps full paths.
 * **`ygg status`** shows a `containers` column (`-`, `off`, `on N/M running`, `on (no runtime)`, `on (daemon down)`).
 * **`ygg doctor`** reports warnings for enabled stacks that are not running, unavailable runtimes, or stale state entries (`--fix` skips them; run `ygg apply`).
 

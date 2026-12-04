@@ -537,6 +537,31 @@ export def modules-status [ygg_home: string]: nothing -> table {
     $rows
 }
 
+# Display form of a module location: relative inside any of `modules_dirs`, "~/..." under the
+# user home, otherwise unchanged
+def short-module-path [p: string, modules_dirs: list<string>, user_home: string]: nothing -> string {
+    for dir in $modules_dirs {
+        let rel = (try { $p | path relative-to $dir } catch { "" })
+        if $rel != "" { return $rel }
+    }
+    let rel = (try { $p | path relative-to $user_home } catch { "" })
+    if $rel != "" { "~" | path join $rel } else { $p }
+}
+
+# Narrow modules-status rows for the terminal table (--json keeps full paths): short `path`,
+# and `target` is "-" when it is the same location
+export def status-table-rows [rows: table, ygg_home: string]: nothing -> table {
+    let modules_dir = ($ygg_home | path join "modules")
+    # targets are resolved paths, so a symlinked ygg home has to match in both forms
+    let modules_dirs = ([$modules_dir, ($modules_dir | path expand)] | uniq)
+    let user_home = ("~" | path expand)
+    $rows | each { |row|
+        let path = (short-module-path $row.path $modules_dirs $user_home)
+        let target = (short-module-path $row.target $modules_dirs $user_home)
+        $row | update path $path | update target (if $target == $path { "-" } else { $target })
+    }
+}
+
 # Generate or update ygg.lock fixing exact commits of all Git modules in plan (RFC-032)
 export def generate-ygg-lock [ygg_home: string, plan: record]: nothing -> record {
     let plan_mods = ($plan.modules? | default [])
