@@ -761,6 +761,35 @@ os = ["linux", "cachyos"]
     }
 }
 
+# regression: #17
+export def test_status_table_rows_shorten_paths [] {
+    with-temp-ygg { |home|
+        let default_dir = ($home | path join "modules" "local_mod")
+        mkdir $default_dir
+        'name = "local_mod"
+os = ["linux", "windows", "macos", "cachyos"]
+' | save -f ($default_dir | path join "ygg.toml")
+        "[[modules]]\nname = \"local_mod\"\n" | save -f ($home | path join "host.toml")
+
+        # Real producer output: default location is relative, an identical target is collapsed
+        let row = (status-table-rows (modules-status $home) $home | first)
+        assert equal $row.path "local_mod"
+        assert equal $row.target "-"
+        assert equal ($row | columns) (modules-status $home | first | columns)
+
+        # Locations outside modules/: under the user home -> "~", elsewhere unchanged
+        let user_home = ("~" | path expand)
+        let outside = ($home | path dirname | path join "elsewhere")
+        let rows = (status-table-rows [
+            { path: ($home | path join "modules" "linked"), target: ($user_home | path join "work" "linked") }
+            { path: ($user_home | path join "dots"), target: ($user_home | path join "dots") }
+            { path: $outside, target: ($home | path join "modules" "other") }
+        ] $home)
+        assert equal $rows.path ["linked", ("~" | path join "dots"), $outside]
+        assert equal $rows.target [("~" | path join "work" "linked"), "-", "other"]
+    }
+}
+
 export def test_add_module_warns_on_non_canonicalizable_volume [] {
     with-temp-ygg { |home|
         let src_dir = ($env.FILE_PWD | path join "../src" | path expand)

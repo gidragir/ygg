@@ -803,7 +803,7 @@ def "main clean" [
     }
 }
 
-# Display module sync and git status table (--json: all columns as JSON, independent of terminal width)
+# Display module sync and git status table (--json: all columns with full paths, independent of terminal width)
 def "main status" [
     --json # Print the table as JSON
 ] {
@@ -812,7 +812,7 @@ def "main status" [
     if $json {
         print ($rows | to json --raw)
     } else {
-        print ($rows | table)
+        print (status-table-rows $rows $ygg_home | table)
         let recent = (list-recent-backups $ygg_home --limit 5)
         if ($recent | is-not-empty) {
             print "Recent backups (5 max):"
