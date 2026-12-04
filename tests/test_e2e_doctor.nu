@@ -106,8 +106,11 @@ export def test_cli_clean_subcommand [] {
 
             # Create 25 dummy backups
             let bkp_root = ($home | path join ".state" "backups")
-            for i in 1..25 {
-                mkdir ($bkp_root | path join $"2026110($i)_120000_000000")
+            # Relative to now: fixed dates expire under --max-age-days
+            let now = (date now | date to-timezone "UTC")
+            let backup_ids = (1..25 | each { |i| ($now - ($i * 1min)) | format date "%Y%m%d_%H%M%S_%f" })
+            for bid in $backup_ids {
+                mkdir ($bkp_root | path join $bid)
             }
 
             # Put orphan hash into state.json
@@ -148,8 +151,8 @@ export def test_cli_clean_subcommand [] {
                 "pkg:orphan_during_apply": "stale"
             })
             $state_with_orphan | to json | save -f $state_file
-            for i in 1..25 {
-                mkdir ($bkp_root | path join $"2026110($i)_120000_000000")
+            for bid in $backup_ids {
+                mkdir ($bkp_root | path join $bid)
             }
             let apply_res = (^nu $ygg_bin apply | complete)
             assert equal $apply_res.exit_code 0 $apply_res.stderr
