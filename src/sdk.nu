@@ -463,11 +463,13 @@ def parse-archive-source [raw_url: string]: nothing -> record<is_local: bool, pa
     if ($lower | str starts-with "https://") or ($lower | str starts-with "http://") {
         { is_local: false, path: "" }
     } else if ($lower | str starts-with "file://") {
-        let rest = ($raw_url | str substring 7..)
-        let without_host = if ($rest | str lowercase | str starts-with "localhost/") {
+        let rest = ($raw_url | str substring 7.. | split row "?" | first | split row "#" | first)
+        let without_host = if ($rest | str starts-with "/") {
+            $rest
+        } else if ($rest | str lowercase | str starts-with "localhost/") {
             $rest | str substring 9..
         } else {
-            $rest
+            error make { msg: $"fetch-archive: unsupported non-local file:// host in '($raw_url)'" }
         }
         let decoded = ($without_host | str replace --all "+" "%2B" | url decode)
         let norm = if ($decoded =~ '^/[A-Za-z]:') {
@@ -508,10 +510,50 @@ def validate-archive-members [members: list<string>, raw_url: string]: nothing -
     }
 }
 
-# Pick a cross-platform .zip extractor without PowerShell Expand-Archive.
-# Prefers libarchive tar/bsdtar (bundled on Windows 10+ and macOS; checks version to avoid GNU tar),
-# then falls back to System32\tar.exe on Windows (in case Git Bash GNU tar shadows it) or unzip on Unix.
-def resolve-zip-extractor []: nothing -> record<kind: string, bin: string> {
+# Reject symlinks, hardlinks, and special entries (devices/FIFOs/sockets) from verbose archive listings.
+# Both GNU `tar -tvf` and `bsdtar -tvf` start each entry line with the POSIX type char;
+# `unzip -Z -s` starts each entry line with a 10-char mode field (using `?` for unknown type).
+def validate-archive-entries-verbose [lines: list<string>, kind: string, raw_url: string]: nothing -> nothing {
+    for raw_line in $lines {
+        let line = ($raw_line | str trim)
+        if $line == "" { continue }
+        if $kind == "unzip" {
+            if not ($line =~ '^[?ldhbcps-][rwxstST-]{9}\s') { continue }
+        }
+        let entry_type = ($line | str substring 0..0)
+        if $entry_type == "l" {
+            error make { msg: $"fetch-archive: unsafe symlink in archive '($raw_url)': '($line)'" }
+        } else if $entry_type == "h" {
+            error make { msg: $"fetch-archive: unsafe hardlink in archive '($raw_url)': '($line)'" }
+        } else if ($entry_type not-in ["-", "d", "?"]) or (($kind != "unzip") and ($entry_type == "?")) {
+            error make { msg: $"fetch-archive: unsafe special entry in archive '($raw_url)': '($line)'" }
+        }
+    }
+}
+
+# Defense-in-depth post-extract scan: refuse any symlink/junction inside the extracted tree.
+def reject-extracted-symlinks [root: string, raw_url: string]: nothing -> nothing {
+    mut stack: list<string> = [$root]
+    while ($stack | is-not-empty) {
+        let cur = ($stack | last)
+        $stack = ($stack | drop 1)
+        let entries = (try { ls -a $cur } catch { [] })
+        for entry in $entries {
+            let p = $entry.name
+            let ptype = (try { $p | path type } catch { null })
+            if ($ptype == "symlink") or (is-link-or-junction $p) {
+                error make { msg: $"fetch-archive: extracted archive '($raw_url)' contains disallowed symlink '($p)'" }
+            }
+            if $ptype == "dir" {
+                $stack = ($stack | append $p)
+            }
+        }
+    }
+}
+
+# Return path to a libarchive tar/bsdtar binary ("" if none found).
+# Checks --version to avoid treating GNU tar as zip-capable or picking Git Bash GNU tar on Windows.
+def resolve-libarchive-tar []: nothing -> string {
     let candidates = if (fs-windows) {
         ["tar", "bsdtar", "C:\\Windows\\System32\\tar.exe"]
     } else {
@@ -527,11 +569,42 @@ def resolve-zip-extractor []: nothing -> record<kind: string, bin: string> {
             let ver = (run-with-timeout [$bin, "--version"] 10)
             let ver_text = ($ver.stdout + $ver.stderr | str lowercase)
             if ($ver_text | str contains "bsdtar") or ($ver_text | str contains "libarchive") {
-                return { kind: "bsdtar", bin: $bin }
+                return $bin
             }
         }
     }
-    if (which "unzip" | is-not-empty) {
+    ""
+}
+
+# Pick a tar binary for .tar* archives. On Windows, prefer libarchive tar / System32\tar.exe
+# so Git Bash GNU tar never misinterprets C:\... paths as remote hostspecs.
+def resolve-tar-bin []: nothing -> string {
+    if (fs-windows) {
+        let bsdtar = (resolve-libarchive-tar)
+        if $bsdtar != "" {
+            $bsdtar
+        } else if (which "tar" | is-not-empty) {
+            "tar"
+        } else {
+            error make { msg: "fetch-archive: 'tar' command not found on PATH" }
+        }
+    } else {
+        if (which "tar" | is-not-empty) {
+            "tar"
+        } else if (which "bsdtar" | is-not-empty) {
+            "bsdtar"
+        } else {
+            error make { msg: "fetch-archive: 'tar' command not found on PATH" }
+        }
+    }
+}
+
+# Pick a cross-platform .zip extractor without PowerShell Expand-Archive.
+def resolve-zip-extractor []: nothing -> record<kind: string, bin: string> {
+    let bsdtar = (resolve-libarchive-tar)
+    if $bsdtar != "" {
+        { kind: "bsdtar", bin: $bsdtar }
+    } else if (which "unzip" | is-not-empty) {
         { kind: "unzip", bin: "unzip" }
     } else {
         error make { msg: "fetch-archive: no zip extractor found (need bsdtar/libarchive tar or unzip)" }
@@ -539,33 +612,53 @@ def resolve-zip-extractor []: nothing -> record<kind: string, bin: string> {
 }
 
 # Safely remove a staging directory, file, or link without following symlinks/junctions.
-def cleanup-staging-path [p: string]: nothing -> nothing {
+def cleanup-staging-path [p: string, --warn]: nothing -> nothing {
     if $p == "" { return }
     let ptype = (try { $p | path type } catch { null })
     if $ptype == null { return }
-    if (is-link-or-junction $p) {
-        try { remove-link-only $p } catch { }
-    } else if $ptype == "dir" {
-        try { rm --recursive --force $p } catch { }
-    } else {
-        try { rm -f $p } catch { }
+    let ok = (try {
+        if (is-link-or-junction $p) {
+            remove-link-only $p
+        } else if $ptype == "dir" {
+            rm --recursive --force $p
+        } else {
+            rm -f $p
+        }
+        true
+    } catch { false })
+    if (not $ok) and $warn {
+        print -e $"[ygg] Warning: fetch-archive: failed to remove staging path '($p)'"
     }
 }
 
-# List and validate archive member paths, then extract into extract_dir.
+# List and validate archive member paths and entry types (rejecting symlinks/hardlinks),
+# then extract into extract_dir.
 def extract-archive-to-dir [archive_path: string, format: string, extract_dir: string, raw_url: string]: nothing -> nothing {
     let spec = if $format == "zip" {
         let ex = (resolve-zip-extractor)
         if $ex.kind == "bsdtar" {
-            { list_cmd: [$ex.bin, "-tf", $archive_path], extract_cmd: [$ex.bin, "-xf", $archive_path, "-C", $extract_dir] }
+            {
+                kind: "tar",
+                list_cmd: [$ex.bin, "-tf", $archive_path],
+                verbose_cmd: [$ex.bin, "-tvf", $archive_path],
+                extract_cmd: [$ex.bin, "-xf", $archive_path, "-C", $extract_dir]
+            }
         } else {
-            { list_cmd: [$ex.bin, "-Z1", $archive_path], extract_cmd: [$ex.bin, "-q", $archive_path, "-d", $extract_dir] }
+            {
+                kind: "unzip",
+                list_cmd: [$ex.bin, "-Z1", $archive_path],
+                verbose_cmd: [$ex.bin, "-Z", "-s", $archive_path],
+                extract_cmd: [$ex.bin, "-q", $archive_path, "-d", $extract_dir]
+            }
         }
     } else {
-        if (which "tar" | is-empty) {
-            error make { msg: "fetch-archive: 'tar' command not found on PATH" }
+        let tar_bin = (resolve-tar-bin)
+        {
+            kind: "tar",
+            list_cmd: [$tar_bin, "-tf", $archive_path],
+            verbose_cmd: [$tar_bin, "-tvf", $archive_path],
+            extract_cmd: [$tar_bin, "-xf", $archive_path, "-C", $extract_dir]
         }
-        { list_cmd: ["tar", "-tf", $archive_path], extract_cmd: ["tar", "-xf", $archive_path, "-C", $extract_dir] }
     }
 
     let list_res = (run-with-timeout $spec.list_cmd 60)
@@ -575,17 +668,25 @@ def extract-archive-to-dir [archive_path: string, format: string, extract_dir: s
     }
     validate-archive-members ($list_res.stdout | lines) $raw_url
 
+    let verbose_res = (run-with-timeout $spec.verbose_cmd 60)
+    if $verbose_res.exit_code != 0 {
+        let err = if ($verbose_res.stderr | str trim) != "" { $verbose_res.stderr | str trim } else { $"exit code ($verbose_res.exit_code)" }
+        error make { msg: $"fetch-archive: failed to inspect archive entries '($raw_url)': ($err)" }
+    }
+    validate-archive-entries-verbose ($verbose_res.stdout | lines) $spec.kind $raw_url
+
     let ext_res = (run-with-timeout $spec.extract_cmd 120)
     if $ext_res.exit_code != 0 {
         let err = if ($ext_res.stderr | str trim) != "" { $ext_res.stderr | str trim } else { $"exit code ($ext_res.exit_code)" }
         error make { msg: $"fetch-archive: failed to extract archive '($raw_url)': ($err)" }
     }
+    reject-extracted-symlinks $extract_dir $raw_url
 }
 
 # Cross-platform archive fetcher for setup.nu scripts (RFC/Issue #24).
 # Supports http://, https://, file://, and local paths for .tar.gz/.tgz, .tar.xz/.txz,
 # .tar.bz2/.tbz2, .tar, and .zip using tar/bsdtar (or unzip fallback on Unix).
-# Stages download, SHA-256 verification, member validation, and extraction before replacing dest.
+# Rejects path traversal, symlinks, hardlinks, and special archive entries before replacing dest.
 export def fetch-archive [
     url: string,
     dest: string,
@@ -644,13 +745,17 @@ export def fetch-archive [
             $source.path
         } else {
             let dl_path = ($tmp_root | path join $"archive.($format)")
-            let resp = (http get --full --allow-errors --max-time 120sec $url)
+            # --raw prevents Nushell from auto-parsing mislabeled Content-Type (e.g. application/json)
+            let resp = (http get --raw --full --allow-errors --max-time 120sec $url)
             if $resp.status == null {
                 let err = ($resp.error? | default "request failed")
                 error make { msg: $"fetch-archive: failed to download '($url)': ($err)" }
             }
             if ($resp.status | into int) != 200 {
                 error make { msg: $"fetch-archive: failed to download '($url)': HTTP ($resp.status)" }
+            }
+            if (($resp.body | describe) not-in ["binary", "string"]) {
+                error make { msg: $"fetch-archive: unexpected response body type '($resp.body | describe)' for '($url)'" }
             }
             $resp.body | save --raw -f $dl_path
             $dl_path
@@ -694,10 +799,11 @@ export def fetch-archive [
         try {
             let src_type = ($source_root | path type)
             if $src_type == "dir" {
-                cp -r $source_root $staged_next
+                # mv avoids dereferencing symlinks and redundant copies
+                mv $source_root $staged_next
             } else if $src_type == "file" {
                 mkdir $staged_next
-                cp $source_root $staged_next
+                mv $source_root ($staged_next | path join ($source_root | path basename))
             } else {
                 error make { msg: $"fetch-archive: subpath '($subpath)' is not a file or directory" }
             }
@@ -719,7 +825,7 @@ export def fetch-archive [
                 error make { msg: $swap_err.msg }
             }
             if $had_old {
-                cleanup-staging-path $old_backup
+                cleanup-staging-path $old_backup --warn
             }
         } catch { |stage_err|
             cleanup-staging-path $staged_next

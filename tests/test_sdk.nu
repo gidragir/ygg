@@ -1188,7 +1188,7 @@ export def test_fetch_archive_subpath_and_traversal_rejection [] {
         assert equal (open --raw ($dest_file | path join ".version") | str trim) "1.0"
 
         # 3. Path traversal in --subpath rejected
-        for bad in ["../escape", "pkg-1.0/../../escape", "/etc/passwd", "C:/Windows"] {
+        for bad in ["../escape", "pkg-1.0/../../escape", 'pkg-1.0\..\..\escape', "/etc/passwd", "C:/Windows"] {
             let e = (try { fetch-archive $archive ($home | path join "bad-dest") --subpath $bad; "" } catch { |e| $e.msg })
             assert ($e != "") $"expected error for --subpath '($bad)'"
         }
@@ -1199,24 +1199,83 @@ export def test_fetch_archive_subpath_and_traversal_rejection [] {
         assert ($e_miss | str contains "not found in archive")
         assert (not ($dest_missing | path exists))
 
-        # 5. Malicious archive member with '..' traversal rejected before extraction
+        # 5. Malicious archive members (traversal, backslash, absolute, drive, symlink, hardlink) rejected before extraction
         if (which "python3" | is-not-empty) {
-            let evil_tar = ($home | path join "evil.tar.gz")
+            let cases = [
+                { name: "rel_traversal", kind: "file", member: "../evil.txt", target: "", expected: "unsafe path traversal" },
+                { name: "backslash_traversal", kind: "file", member: 'foo\..\evil.txt', target: "", expected: "unsafe path traversal" },
+                { name: "abs_unix", kind: "file", member: "/evil.txt", target: "", expected: "unsafe absolute path" },
+                { name: "abs_win", kind: "file", member: "C:/evil.txt", target: "", expected: "unsafe absolute path" },
+                { name: "symlink_escape", kind: "sym", member: "pkg/escape", target: "/etc/passwd", expected: "unsafe symlink" },
+                { name: "hardlink_entry", kind: "lnk", member: "pkg/hl", target: "pkg/file.txt", expected: "unsafe hardlink" }
+            ]
             let py = "import io, sys, tarfile
-with tarfile.open(sys.argv[1], 'w:gz') as tf:
-    data = b'pwned'
-    info = tarfile.TarInfo('../evil.txt')
-    info.size = len(data)
-    tf.addfile(info, io.BytesIO(data))
+out, kind, member, target = sys.argv[1:5]
+with tarfile.open(out, 'w:gz') as tf:
+    base = tarfile.TarInfo('pkg/file.txt')
+    base.size = 2
+    tf.addfile(base, io.BytesIO(b'ok'))
+    info = tarfile.TarInfo(member)
+    if kind == 'sym':
+        info.type = tarfile.SYMTYPE
+        info.linkname = target
+        tf.addfile(info)
+    elif kind == 'lnk':
+        info.type = tarfile.LNKTYPE
+        info.linkname = target
+        tf.addfile(info)
+    else:
+        data = b'pwned'
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
 "
-            let pr = (^python3 -c $py $evil_tar | complete)
-            assert equal $pr.exit_code 0 $pr.stderr
-            let evil_dest = ($home | path join "evil-dest")
-            let e_evil = (try { fetch-archive $evil_tar $evil_dest; "" } catch { |e| $e.msg })
-            assert ($e_evil | str contains "unsafe path traversal")
-            assert (not (($home | path join "evil.txt") | path exists))
-            assert (not ($evil_dest | path exists))
+            for c in $cases {
+                let evil_tar = ($home | path join $"evil_($c.name).tar.gz")
+                let pr = (^python3 -c $py $evil_tar $c.kind $c.member $c.target | complete)
+                assert equal $pr.exit_code 0 $pr.stderr
+                let evil_dest = ($home | path join $"evil_dest_($c.name)")
+                let e_evil = (try { fetch-archive $evil_tar $evil_dest; "" } catch { |e| $e.msg })
+                assert ($e_evil | str contains $c.expected) $"case ($c.name): expected '($c.expected)', got '($e_evil)'"
+                assert (not (($home | path join "evil.txt") | path exists))
+                assert (not ($evil_dest | path exists))
+            }
+
+            let evil_zip = ($home | path join "evil_sym.zip")
+            let py_zip = "import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as zf:
+    zf.writestr('ok.txt', b'hi')
+    si = zipfile.ZipInfo('escape')
+    si.external_attr = (0o120777 << 16)
+    zf.writestr(si, '/etc/passwd')
+"
+            let pzr = (^python3 -c $py_zip $evil_zip | complete)
+            assert equal $pzr.exit_code 0 $pzr.stderr
+            let evil_zip_dest = ($home | path join "evil_zip_dest")
+            let e_zip = (try { fetch-archive $evil_zip $evil_zip_dest; "" } catch { |e| $e.msg })
+            assert ($e_zip | str contains "unsafe symlink") $"expected 'unsafe symlink' for zip, got '($e_zip)'"
+            assert (not ($evil_zip_dest | path exists))
         }
+    }
+}
+
+# regression: #24
+export def test_fetch_archive_file_url_query_and_host_validation [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "q-src")
+        mkdir $src_dir
+        "query-ok\n" | save -f ($src_dir | path join "f.txt")
+        let archive = ($home | path join "q.tar.gz")
+        let tr = (^tar -czf $archive -C $src_dir "." | complete)
+        assert equal $tr.exit_code 0 $tr.stderr
+
+        # 1. file:// with ?query and #fragment resolves local file properly
+        let dest = ($home | path join "q-dest")
+        fetch-archive $"(make-file-url $archive)?download=1#frag" $dest --version "1.0"
+        assert equal (open --raw ($dest | path join "f.txt")) "query-ok\n"
+
+        # 2. file:// with non-localhost host is rejected
+        let e_host = (try { fetch-archive "file://remotehost/share/pkg.tar.gz" ($home | path join "bad-host"); "" } catch { |e| $e.msg })
+        assert ($e_host | str contains "non-local file:// host")
     }
 }
 
