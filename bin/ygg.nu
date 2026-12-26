@@ -853,12 +853,16 @@ def "main unpin" [
     let lock_file = (acquire-host-lock $ygg_home "unpin" --no-lock=$no_lock)
     try {
         let r = (unpin-module $ygg_home $module)
+        if ($r.warning != "") {
+            print -e $"[ygg] Warning: ($r.warning)"
+        }
         if ($r.cleared | is-empty) {
             print $"Module '($module)' is not pinned."
         } else {
-            print $"Unpinned '($module)' \(cleared: ($r.cleared | str join ', ')\). Run 'ygg update' to advance to the latest commit."
+            let br_note = if ($r.branch != "") { $" \(switched to '($r.branch)'\)" } else { "" }
+            print $"Unpinned '($module)' \(cleared: ($r.cleared | str join ', ')\)($br_note)."
+            apply-plan --sandbox=$effective_sandbox
         }
-        apply-plan --sandbox=$effective_sandbox
         release-host-lock $lock_file
     } catch { |e|
         progress-clear-line

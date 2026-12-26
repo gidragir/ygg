@@ -2373,14 +2373,23 @@ export def test_pin_unpin_tag_rev_and_errors [] {
         assert equal $un_dry.cleared ["rev"]
         assert equal ((load-host-config $home | get modules | where name == "demo" | first).rev? | default "") $u.c09
 
-        # Real unpin clears pin/ref/rev; second call is a clean no-op
+        # Real unpin clears pin/ref/rev and returns detached HEAD to default branch; second call is a clean no-op
         let un = (unpin-module $home "demo")
         assert equal $un.cleared ["rev"]
+        assert equal $un.branch "main"
+        assert equal $un.warning ""
+        assert equal (^git -C $clone branch --show-current | str trim) "main"
         let mod_after_un = (load-host-config $home | get modules | where name == "demo" | first)
         assert ("ref" not-in ($mod_after_un | columns))
         assert ("rev" not-in ($mod_after_un | columns))
         assert ("pin" not-in ($mod_after_un | columns))
         assert equal (unpin-module $home "demo").cleared []
+
+        # Pin to a branch -> stored as ref
+        let p_br = (pin-module $home "demo" "main")
+        assert equal $p_br.kind "ref"
+        assert equal $p_br.value "main"
+        assert equal ((load-host-config $home | get modules | where name == "demo" | first).ref? | default "") "main"
     }
 }
 
@@ -2464,11 +2473,46 @@ export def test_lock_snapshot_history_and_rollback_preflight [] {
         assert equal (^git -C $ca rev-parse HEAD | str trim) $ua.c110
         assert equal (^git -C $cb rev-parse HEAD | str trim) $b_new
 
-        # Full rollback skips moda and restores modb
+        # Full rollback skips moda and restores modb (with detached HEAD warning)
         let r2 = (rollback-modules $home)
         assert equal ($r2.rolled_back | get name) ["modb"]
         assert equal $r2.skipped ["moda"]
         assert equal (^git -C $cb rev-parse HEAD | str trim) $ub.c110
+        assert ($r2.warnings | any { |w| $w | str contains "detached HEAD" })
+
+        # Module removed from host.toml after snapshot produces a warning and is skipped
+        let cfg_wo_b = (load-host-config $home)
+        save-host-config $home ($cfg_wo_b | upsert modules ($cfg_wo_b.modules | where name != "modb"))
+        let r3 = (rollback-modules $home)
+        assert ($r3.warnings | any { |w| ($w | str contains "modb") and ($w | str contains "not registered") })
+
+        # Active pin in host.toml triggers a warning during rollback
+        save-host-config $home $cfg_wo_b
+        pin-module $home "moda" "v1.0.0" | ignore
+        let r_pin = (rollback-modules $home --module "moda")
+        assert equal ($r_pin.rolled_back | get name) ["moda"]
+        assert ($r_pin.warnings | any { |w| $w | str contains "still has a pin in host.toml" })
+    }
+}
+
+# regression: #37
+export def test_rollback_skips_symlink_dev_module [] {
+    with-temp-ygg { |home|
+        let u = (make-tagged-upstream $home "linkmod")
+        let git_c = [-c user.email=t@t.local -c user.name=Tester]
+        with-env { YGG_HOST_OS_OVERRIDE: "cachyos" } {
+            add-module $home $u.work | ignore
+        }
+        let s1 = (capture-lock-snapshot-data $home)
+        save-lock-snapshot $home $s1 | ignore
+        "v-dev\n" | save -f ($u.work | path join "cfg.txt")
+        ^git ...$git_c -C $u.work commit -q -am "v-dev" | complete | ignore
+        let dev_head = (^git -C $u.work rev-parse HEAD | str trim)
+
+        let rb = (rollback-modules $home)
+        assert ($rb.rolled_back | is-empty)
+        assert ($rb.warnings | any { |w| ($w | str contains "linkmod") and ($w | str contains "link/junction") })
+        assert equal (^git -C $u.work rev-parse HEAD | str trim) $dev_head
     }
 }
 
@@ -2509,14 +2553,15 @@ export def test_cli_pin_unpin_versions_rollback_e2e [] {
             assert equal (open --raw $dest) "v10\n"
             assert equal ((load-host-config $home | get modules | where name == "demo" | first).ref? | default "") "v1.0.0"
 
-            # unpin clears ref in host.toml
+            # unpin clears ref in host.toml and returns module to main (no manual git checkout needed)
             let unpin_ok = (^nu $ygg_bin unpin demo --sandbox $sb | complete)
             assert equal $unpin_ok.exit_code 0 $unpin_ok.stderr
             assert ("ref" not-in ((load-host-config $home | get modules | where name == "demo" | first) | columns))
-
-            # Advance upstream while module is back on main at c110
             let clone = ($home | path join "modules" "demo")
-            ^git -C $clone checkout -q main | complete | ignore
+            assert equal (^git -C $clone branch --show-current | str trim) "main"
+            assert equal (open --raw $dest) "v110\n"
+
+            # Advance upstream and run ygg update directly after unpin
             "vnext\n" | save -f ($u.work | path join "cfg.txt")
             ^git ...$git_c -C $u.work commit -q -am "vnext" | complete | ignore
             ^git -C $u.work push -q | complete | ignore

@@ -693,20 +693,63 @@ export def pin-module [
     { name: $name, kind: $kind, value: $value, head: $r.head }
 }
 
+# Resolve the module's default branch (origin/HEAD, else local main/master; "" if none).
+def resolve-default-branch [mod_path: string]: nothing -> string {
+    let sym = (^git -C $mod_path symbolic-ref --quiet refs/remotes/origin/HEAD | complete)
+    if $sym.exit_code == 0 {
+        let b = ($sym.stdout | str trim | str replace --regex '^refs/remotes/origin/' '')
+        if ($b != "") and (not ($b | str starts-with "-")) {
+            return $b
+        }
+    }
+    for cand in ["main", "master"] {
+        if ((^git -C $mod_path show-ref --verify --quiet $"refs/heads/($cand)" | complete).exit_code == 0) {
+            return $cand
+        }
+    }
+    ""
+}
+
 # Clear pin/ref/rev fields of a module in host.toml (returns which keys were removed).
+# When detached and clean, switches back to the default branch so subsequent `ygg update` succeeds.
 export def unpin-module [
     ygg_home: string,
     name: string,
     --dry-run
-]: nothing -> record<name: string, cleared: list<string>, mod_path: string> {
+]: nothing -> record<name: string, cleared: list<string>, mod_path: string, branch: string, warning: string> {
     let info = (resolve-host-module $ygg_home $name)
     let cleared = (["pin", "ref", "rev"] | where { |k| $k in ($info.mod_cfg | columns) })
+    mut switched_branch = ""
+    mut warning = ""
     if ($cleared | is-not-empty) and (not $dry_run) {
         let updated_mod = ($info.mod_cfg | reject -o pin ref rev)
         let updated_mods = ($info.host_cfg.modules | each { |m| if $m.name == $name { $updated_mod } else { $m } })
         save-host-config $ygg_home ($info.host_cfg | upsert modules $updated_mods)
+
+        let mod_path = $info.mod_path
+        if ($mod_path | path join ".git" | path exists) {
+            let cur_br = (^git -C $mod_path branch --show-current | complete)
+            if ($cur_br.exit_code == 0) and (($cur_br.stdout | str trim) == "") {
+                let st = (^git -C $mod_path status --porcelain | complete)
+                if ($st.exit_code != 0) or ($st.stdout | str trim | is-not-empty) {
+                    $warning = $"module '($name)' has uncommitted changes; HEAD remains detached"
+                } else {
+                    let branch = (resolve-default-branch $mod_path)
+                    if ($branch == "") {
+                        $warning = $"could not determine default branch for '($name)'; HEAD remains detached"
+                    } else {
+                        let co = (^git -C $mod_path checkout $branch | complete)
+                        if $co.exit_code == 0 {
+                            $switched_branch = $branch
+                        } else {
+                            $warning = $"could not switch '($name)' to default branch '($branch)': ($co.stderr | str trim)"
+                        }
+                    }
+                }
+            }
+        }
     }
-    { name: $name, cleared: $cleared, mod_path: $info.mod_path }
+    { name: $name, cleared: $cleared, mod_path: $info.mod_path, branch: $switched_branch, warning: $warning }
 }
 
 # List tags of a git module sorted newest-first by version (fetches tags when remotes exist; read-only).
@@ -935,6 +978,13 @@ export def rollback-modules [
         }
         let custom = ($mod_cfg.path? | default "")
         let mod_path = if ($custom != "") { $custom } else { ($ygg_home | path join "modules" $name) }
+        if (is-link-or-junction $mod_path) {
+            if ($module == "") {
+                $warnings = ($warnings | append $"skipping '($name)' \(local link/junction dev module\)")
+                continue
+            }
+            $warnings = ($warnings | append $"module '($name)' is a local link/junction dev module")
+        }
         if not ($mod_path | path join ".git" | path exists) {
             if ($module != "") {
                 error make { msg: $"Module '($name)' is not a git repository at '($mod_path)'" }
@@ -958,13 +1008,29 @@ export def rollback-modules [
             $skipped = ($skipped | append $name)
             continue
         }
+        let has_pin = (
+            (($mod_cfg.pin? | default false) == true)
+            or (($mod_cfg.ref? | default "") != "")
+            or (($mod_cfg.rev? | default "") != "")
+        )
+        if $has_pin {
+            $warnings = ($warnings | append $"module '($name)' still has a pin in host.toml; the next 'ygg update' will move HEAD back to it")
+        }
         let branch_before = (^git -C $mod_path branch --show-current | complete).stdout | str trim
+        let default_branch = (resolve-default-branch $mod_path)
+        let matches_origin_tip = (
+            (not $has_pin)
+            and ($default_branch != "")
+            and (((^git -C $mod_path rev-parse --verify --quiet $"refs/remotes/origin/($default_branch)" | complete).stdout | str trim) == $target_commit)
+        )
+        let checkout_branch = if $matches_origin_tip { $default_branch } else { "" }
         $plan_ops = ($plan_ops | append {
             name: $name,
             mod_path: $mod_path,
             from: $head,
             to: $target_commit,
-            branch_before: $branch_before
+            branch_before: $branch_before,
+            checkout_branch: $checkout_branch
         })
     }
 
@@ -979,7 +1045,11 @@ export def rollback-modules [
 
     mut done = []
     for op in $plan_ops {
-        let res = (^git -C $op.mod_path checkout --detach $op.to | complete)
+        let res = if ($op.checkout_branch != "") {
+            ^git -C $op.mod_path checkout $op.checkout_branch | complete
+        } else {
+            ^git -C $op.mod_path checkout --detach $op.to | complete
+        }
         if $res.exit_code != 0 {
             # Best-effort restore previously moved modules so rollback stays consistent
             for prev in $done {
@@ -990,6 +1060,9 @@ export def rollback-modules [
                 }
             }
             error make { msg: $"Failed to rollback module '($op.name)' to '($op.to)': ($res.stderr | str trim)" }
+        }
+        if ($op.checkout_branch == "") {
+            $warnings = ($warnings | append $"module '($op.name)' rolled back to detached HEAD; run 'ygg unpin ($op.name)' or switch to a branch before 'ygg update'")
         }
         $done = ($done | append $op)
     }
