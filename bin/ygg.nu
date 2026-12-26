@@ -40,7 +40,7 @@ def main [
     print "  ygg update [--no-lock]                   Update git modules via rebase and apply"
     print "  ygg save [--no-lock]                     Save reverse-copied GUI/app edits back to modules"
     print "  ygg clean [--backups] [--hashes] [--dry-run] [--no-lock]  Clean old backups and orphaned state hashes"
-    print "  ygg status [--json]                      Display module sync and git status table"
+    print "  ygg status [--all] [--json]              Display module sync and git status table"
     print "  ygg doctor [--json] [--fix] [-y] [--ack-shadow]  Host audit & self-healing (exit code 1 on errors)"
     print "  ygg lint [path] [--packages] [--os <os>] [--json]  Validate module manifest, links, scopes and setup"
     print "  ygg self-update [--channel <c>] [--check] [--no-lock]  Update the ygg engine to the latest release (or main)"
@@ -891,12 +891,13 @@ def "main clean" [
     }
 }
 
-# Display module sync and git status table (--json: all columns with full paths, independent of terminal width)
+# Display module sync and git status table (--all: include unlisted folders in ~/.ygg/modules; --json: all columns with full paths)
 def "main status" [
+    --all # Include folders in ~/.ygg/modules not listed in host.toml (marked as disabled)
     --json # Print the table as JSON
 ] {
     let ygg_home = (get-ygg-home)
-    let rows = (modules-status $ygg_home)
+    let rows = if $all { modules-status $ygg_home --all } else { modules-status $ygg_home }
     if $json {
         print ($rows | to json --raw)
     } else {

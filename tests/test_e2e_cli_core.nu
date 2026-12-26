@@ -179,7 +179,7 @@ export def test_readonly_commands_do_not_touch_fresh_home [] {
         ^git -c gc.auto=0 -c maintenance.auto=0 -c user.email=t@t -c user.name=t -C $gitsrc commit -q -m init
         with-env { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: "cachyos" } {
             let before = (tree-snapshot $home)
-            for cmd in [["diff"], ["status"], ["doctor"], ["apply", "--dry-run"], ["add", "--dry-run", $loc], ["add", "--dry-run", $gitsrc], ["clean", "--dry-run"]] {
+            for cmd in [["diff"], ["status"], ["status", "--all"], ["doctor"], ["apply", "--dry-run"], ["add", "--dry-run", $loc], ["add", "--dry-run", $gitsrc], ["clean", "--dry-run"]] {
                 let r = (^nu $ygg_bin ...$cmd | complete)
                 if ($cmd | first) in ["add", "clean"] {
                     assert equal $r.exit_code 0 $"($cmd | str join ' ') failed: ($r.stderr)"
@@ -228,6 +228,43 @@ os = ["linux", "windows", "macos", "cachyos"]
             let parsed = ($st_json.stdout | from json)
             assert equal ($parsed | length) 1
             assert equal $parsed.0.name "st-mod"
+        }
+    }
+}
+
+# regression: #16
+export def test_status_all_json_includes_disabled_modules [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let enabled_src = ($home | path join "enabled-mod")
+        let disabled_src = ($home | path join "disabled-mod")
+        mkdir $enabled_src $disabled_src ($home | path join "modules")
+        'name = "enabled-mod"
+os = ["linux", "windows", "macos", "cachyos"]
+' | save -f ($enabled_src | path join "ygg.toml")
+        'name = "disabled-mod"
+os = ["linux", "windows", "macos", "cachyos"]
+' | save -f ($disabled_src | path join "ygg.toml")
+        test-link-dir $enabled_src ($home | path join "modules" "enabled-mod")
+        test-link-dir $disabled_src ($home | path join "modules" "disabled-mod")
+        "[[modules]]\nname = \"enabled-mod\"\n" | save -f ($home | path join "host.toml")
+
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: $host_os_ovr, COLUMNS: "20" } {
+            let def_res = (^nu $ygg_bin status --json | complete)
+            assert equal $def_res.exit_code 0 $def_res.stderr
+            let def_rows = ($def_res.stdout | from json)
+            assert equal ($def_rows | get name) ["enabled-mod"]
+
+            let all_res = (^nu $ygg_bin status --all --json | complete)
+            assert equal $all_res.exit_code 0 $all_res.stderr
+            let all_rows = ($all_res.stdout | from json)
+            assert equal ($all_rows | get name) ["enabled-mod", "disabled-mod"]
+            assert equal ($all_rows | get status) ["enabled", "disabled"]
+            assert equal $all_rows.1.target ($disabled_src | path expand)
+            assert equal $all_rows.1.links_ok null
+            assert equal $all_rows.1.containers "-"
         }
     }
 }

@@ -453,9 +453,27 @@ export def link-entry-ok [dest: string, entry: record]: nothing -> bool {
     }
 }
 
+# Read git branch (or short HEAD) and dirty flag for a module directory.
+def module-git-info [mod_path: string, has_git: bool]: nothing -> record<branch: string, dirty: bool> {
+    if not (($mod_path | path join ".git" | path exists) and $has_git) {
+        return { branch: "", dirty: false }
+    }
+    let br = (^git -C $mod_path branch --show-current | complete).stdout | str trim
+    let branch = if ($br != "") {
+        $br
+    } else {
+        (^git -C $mod_path rev-parse --short HEAD | complete).stdout | str trim
+    }
+    # read-only report: an unreadable status is shown as dirty (never as a clean tree)
+    let st = (^git -C $mod_path status --porcelain | complete)
+    let dirty = ($st.exit_code != 0) or (($st.stdout | str trim) != "")
+    { branch: $branch, dirty: $dirty }
+}
+
 # Return module status summary table:
 # name, scopes, path, target, branch, dirty, links_ok, sync_conflicts, pending_save, containers
-export def modules-status [ygg_home: string]: nothing -> table {
+# With --all, also includes folders in <ygg_home>/modules not listed in host.toml and adds `status` ("enabled" | "disabled").
+export def modules-status [ygg_home: string, --all]: nothing -> table {
     let host_cfg = (load-host-config $ygg_home)
     let state = (load-state $ygg_home)
     let sync = (copy-sync-status $state)
@@ -519,6 +537,7 @@ export def modules-status [ygg_home: string]: nothing -> table {
     }
 
     mut rows = []
+    mut enabled_paths = []
 
     for it in ($cfg_mods | enumerate) {
         let mod = $it.item
@@ -532,26 +551,9 @@ export def modules-status [ygg_home: string]: nothing -> table {
         }
         # Resolved location (worktree vs main checkout); the literal path when it does not resolve
         let target = (try { $mod_path | path expand } catch { $mod_path })
+        $enabled_paths = ($enabled_paths | append (normalize-case $mod_path) | append (normalize-case $target))
 
-        let is_git = ($mod_path | path join ".git" | path exists) and $has_git
-        let branch = if $is_git {
-            let br = (^git -C $mod_path branch --show-current | complete).stdout | str trim
-            if ($br != "") {
-                $br
-            } else {
-                (^git -C $mod_path rev-parse --short HEAD | complete).stdout | str trim
-            }
-        } else {
-            ""
-        }
-
-        let dirty = if $is_git {
-            # read-only report: an unreadable status is shown as dirty (never as a clean tree)
-            let st = (^git -C $mod_path status --porcelain | complete)
-            ($st.exit_code != 0) or (($st.stdout | str trim) != "")
-        } else {
-            false
-        }
+        let git_info = (module-git-info $mod_path $has_git)
 
         let mod_links = ($state.links | columns | where { |k| (($state.links | get $k | get -o module) == $name) })
         let state_links_ok = ($mod_links | all { |dest| link-entry-ok $dest ($state.links | get $dest) })
@@ -563,18 +565,53 @@ export def modules-status [ygg_home: string]: nothing -> table {
             container-status-label $mod_entry.stacks $state_containers $rt $running
         }
 
-        $rows = ($rows | append {
+        let base_row = {
             name: $name,
             scopes: $scopes,
             path: $mod_path,
             target: $target,
-            branch: $branch,
-            dirty: $dirty,
+            branch: $git_info.branch,
+            dirty: $git_info.dirty,
             links_ok: $links_ok,
             sync_conflicts: ($mod_sync | where { |r| $r.status == "conflict" } | length),
             pending_save: ($mod_sync | where { |r| $r.status == "pending_save" } | length),
             containers: $containers_col
-        })
+        }
+        $rows = ($rows | append (if $all { $base_row | insert status "enabled" } else { $base_row }))
+    }
+
+    if $all {
+        let known_paths = ($enabled_paths | uniq)
+        let modules_dir = ($ygg_home | path join "modules")
+        let entries = (try { ls -a $modules_dir } catch { [] })
+        let disabled_rows = ($entries
+            | where { |it| (($it.name | path basename) not-in [".", "..", ".git"]) and ($it.type in ["dir", "symlink"]) }
+            | each { |it|
+                let target = (try { $it.name | path expand } catch { $it.name })
+                { name: ($it.name | path basename), path: $it.name, target: $target, type: $it.type }
+            }
+            | where { |it|
+                let is_dir = ($it.type == "dir") or (try { ($it.target | path type) == "dir" } catch { false })
+                $is_dir and ((normalize-case $it.path) not-in $known_paths) and ((normalize-case $it.target) not-in $known_paths)
+            }
+            | sort-by { |it| $it.name | str lowercase }
+            | each { |it|
+                let git_info = (module-git-info $it.path $has_git)
+                {
+                    name: $it.name,
+                    scopes: [],
+                    path: $it.path,
+                    target: $it.target,
+                    branch: $git_info.branch,
+                    dirty: $git_info.dirty,
+                    links_ok: null,
+                    sync_conflicts: 0,
+                    pending_save: 0,
+                    containers: "-",
+                    status: "disabled"
+                }
+            })
+        $rows = ($rows | append $disabled_rows)
     }
 
     $rows
