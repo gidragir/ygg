@@ -194,6 +194,7 @@ export def check-perms [ygg_home: string, plan: record, sb: string]: nothing -> 
         let env_files = (try { ls -a $env_dir | where { |it| $it.type == "file" } | get name } catch { [] })
         [($ygg_home | path join "secrets.toml")]
         | append $env_files
+        | append ($ygg_home | path join ".state" "journal.json")
         | append (expand-target-path "~/.config/environment.d/99-ygg.conf" --sandbox $sb)
         | append $private
         | uniq

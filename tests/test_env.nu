@@ -587,7 +587,7 @@ export def test_lazy_provider_quotes_every_argv_element [] {
         assert ($zsh | str contains $"bw get '($field)' 'my item'") $zsh
         assert ((open --raw ($env_dir | path join "env.fish")) | str contains $"bw get '($field)' 'my item'")
         assert ((open --raw ($env_dir | path join "env.ps1")) | str contains $"bw get '($field)' 'my item'")
-        assert ((open --raw ($env_dir | path join "env.nu")) | str contains $"^bw get '($field)' 'my item' | str trim")
+        assert ((open --raw ($env_dir | path join "env.nu")) | str contains $"^bw get \"($field)\" \"my item\" | str trim")
         if (which zsh | is-not-empty) {
             assert equal (^zsh -n ($env_dir | path join "env.zsh") | complete | get exit_code) 0
         }
@@ -628,5 +628,45 @@ export def test_lazy_provider_quotes_mixed_quotes_round_trip [] {
             }
         }
         assert (not ($marker | path exists))
+    }
+}
+
+# regression: #55
+export def test_compile_env_skips_environment_d_on_macos [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = ($home | path join "sb")
+        mkdir $sb
+        let plan = { modules: [], env: { FOO: "bar" }, aliases: {}, path: [] }
+        with-env { YGG_HOST_OS_OVERRIDE: "macos" } {
+            compile-environment $home $plan --sandbox $sb
+        }
+        let conf_file = ($sb | path join ".config" "environment.d" "99-ygg.conf")
+        assert (not ($conf_file | path exists)) "99-ygg.conf must not be created on macOS"
+    }
+}
+
+# regression: #55
+export def test_compile_env_aliases_trim_and_reject_injection [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = ($home | path join "sb")
+        mkdir $sb
+
+        # Leading whitespace must be trimmed before stripping first word in aliases.ps1
+        let plan_trim = { modules: [], env: {}, aliases: { git: "  git --no-pager" }, path: [] }
+        compile-environment $home $plan_trim --sandbox $sb
+        let ps1 = (open --raw ($home | path join ".state" "env" "aliases.ps1"))
+        assert ($ps1 | str contains "function git { &(Get-Command -CommandType Application -Name 'git') --no-pager @args }") $ps1
+
+        # Reject ';' and '}' before writing any env files
+        for bad in ["echo hi; rm -rf /", "echo hi } evil"] {
+            let clean_home = ($home | path join $"bad-(random chars --length 4)")
+            ensure-ygg-dirs $clean_home
+            let bad_plan = { modules: [], env: { SECRET: "x" }, aliases: { bad: $bad }, path: [] }
+            let failed = (try { compile-environment $clean_home $bad_plan --sandbox $sb; false } catch { true })
+            assert $failed $"Expected alias body '($bad)' to be rejected"
+            assert (not (($clean_home | path join ".state" "env" "env.nu") | path exists)) "Must abort before writing env files"
+        }
     }
 }

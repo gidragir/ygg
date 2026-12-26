@@ -1,7 +1,7 @@
 # tests/test_state.nu
 use std/assert
 use ../src/state.nu *
-use helpers.nu [with-temp-ygg, test-link-dir]
+use helpers.nu [with-temp-ygg, test-link-dir, stat-mode, write-mock-cli]
 
 export def test_state_roundtrip_and_dirs [] {
     with-temp-ygg { |home|
@@ -462,5 +462,113 @@ export def test_apply_steps_order_and_collect_service_trigger_keys [] {
         let active = (collect-active-hash-keys $plan)
         assert ("svc:systemd-user:wb.service:reload" in $active)
         assert ("svc:systemd-user:app.service:restart" in $active)
+    }
+}
+
+# regression: #55
+export def test_atomic_save_private_permissions_and_cleanup [] {
+    with-temp-ygg { |home|
+        let dest = ($home | path join "nested" "secret.txt")
+        atomic-save $dest "top-secret" --private
+        assert equal (open --raw $dest) "top-secret"
+        assert equal (ls -a ($dest | path dirname) | where { |f| ($f.name | path basename) | str contains ".tmp." } | length) 0
+        if ($nu.os-info.family != "windows") {
+            assert equal (stat-mode $dest) "600"
+        }
+
+        # Non-private atomic-save creates file and leaves no temp files
+        let plain = ($home | path join "plain.json")
+        atomic-save $plain '{"ok":true}'
+        assert equal (open --raw $plain) '{"ok":true}'
+        assert equal (ls -a $home | where { |f| ($f.name | path basename) | str contains ".tmp." } | length) 0
+    }
+}
+
+# regression: #55
+export def test_restrict_file_access_whoami_fallback_and_empty_user [] {
+    with-temp-ygg { |home|
+        let bin = ($home | path join "mock-bin")
+        let log = ($home | path join "icacls.log")
+        let target = ($home | path join "priv.txt")
+        "secret" | save -f $target
+
+        # On real Windows System32/icacls.exe takes precedence over PATH .cmd mocks; run mock test on Unix with Windows FS override
+        if ($nu.os-info.family == "windows") {
+            assert (restrict-file-access $target)
+            return
+        }
+
+        write-mock-cli $bin "icacls" $"printf '%s\\n' \"$*\" >> '($log)'" "exit /b 0"
+        write-mock-cli $bin "whoami" "echo 'DOMAIN\\alice'" "echo DOMAIN\\alice"
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+        let sub_path = (($env | get $path_key) | prepend $bin | str join (char esep))
+
+        # 1. Empty USERNAME/USER falls back to whoami and passes /grant:r DOMAIN\alice:F
+        with-env ({ YGG_HOST_OS_OVERRIDE: "windows", USERNAME: "", USER: "" } | insert $path_key $sub_path) {
+            assert (restrict-file-access $target)
+        }
+        let calls = (open --raw $log | lines)
+        assert equal ($calls | length) 1
+        assert ($calls.0 | str contains "/inheritance:r")
+        assert ($calls.0 | str contains "/grant:r")
+        assert ($calls.0 | str contains "DOMAIN\\alice:F")
+
+        # 2. Empty whoami output must return false and NEVER invoke icacls /inheritance:r alone
+        "" | save -f $log
+        write-mock-cli $bin "whoami" "exit 0" "exit /b 0"
+        with-env ({ YGG_HOST_OS_OVERRIDE: "windows", USERNAME: "", USER: "" } | insert $path_key $sub_path) {
+            assert (not (restrict-file-access $target))
+        }
+        assert equal (open --raw $log | str trim) ""
+
+        # 3. Failing icacls causes atomic-save --private to abort without creating dest or leaving .tmp.*
+        let priv_dest = ($home | path join "never-written.env")
+        write-mock-cli $bin "icacls" "exit 1" "exit /b 1"
+        with-env ({ YGG_HOST_OS_OVERRIDE: "windows", USERNAME: "alice" } | insert $path_key $sub_path) {
+            let failed = (try { atomic-save $priv_dest "SECRET=1" --private; false } catch { true })
+            assert $failed "atomic-save --private must fail when restrict-file-access fails"
+        }
+        assert (not ($priv_dest | path exists))
+        assert equal (ls -a $home | where { |f| ($f.name | path basename) | str contains ".tmp." } | length) 0
+    }
+}
+
+# regression: #55
+export def test_utc_timestamps_and_backup_id [] {
+    with-temp-ygg { |home|
+        let before = (date now | date to-timezone utc | format date "%Y%m%d_%H%M%S")
+        let bid = (new-backup-id)
+        let after = (date now | date to-timezone utc | format date "%Y%m%d_%H%M%S")
+        let bid_sec = ($bid | str substring 0..14)
+        assert (($bid_sec >= $before) and ($bid_sec <= $after)) $"Expected UTC backup id between ($before) and ($after), got ($bid)"
+
+        let lock_file = (acquire-host-lock $home "apply")
+        let lock_ts = ((open $lock_file | from json).timestamp | into datetime | date to-timezone utc)
+        let lock_diff = (((date now | date to-timezone utc) - $lock_ts) | math abs)
+        assert ($lock_diff < 30sec) $"Expected UTC lock timestamp within 30s, got ($lock_ts)"
+        release-host-lock $lock_file
+
+        begin-journal-transaction $home { modules: [] }
+        let j_ts = ((open ($home | path join ".state" "journal.json")).started | into datetime | date to-timezone utc)
+        let j_diff = (((date now | date to-timezone utc) - $j_ts) | math abs)
+        assert ($j_diff < 30sec) $"Expected UTC journal timestamp within 30s, got ($j_ts)"
+        commit-journal-transaction $home
+    }
+}
+
+# regression: #55
+export def test_acquire_host_lock_reports_hard_link_failure [] {
+    if ($nu.os-info.family == "windows") { return }
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let bin = ($home | path join "mock-bin")
+        write-mock-cli $bin "ln" "exit 1" "exit /b 1"
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+        let sub_path = (($env | get $path_key) | prepend $bin | str join (char esep))
+        let err = (with-env ({} | insert $path_key $sub_path) {
+            try { acquire-host-lock $home "apply"; "" } catch { |e| $e.msg }
+        })
+        assert ($err | str contains "hard link creation failed") $"Unexpected error: ($err)"
+        assert (not ($err | str contains "stale lock")) $"Should not blame stale lock: ($err)"
     }
 }

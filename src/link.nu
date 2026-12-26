@@ -411,9 +411,9 @@ def write-cmd-shim [dest: string]: nothing -> string {
         let stem = ($dest | path parse | get stem)
         let cmd_shim = (($dest | path dirname) | path join $"($stem).cmd")
         let shim_content = if ($ext == "nu") {
-            $"@echo off\r\nnu \"%~dp0($dest | path basename)\" %*\r\n"
+            $"@echo off\r\nsetlocal\r\nnu \"%~dp0($dest | path basename)\" %*\r\n"
         } else {
-            $"@echo off\r\npwsh -NoProfile -ExecutionPolicy Bypass -File \"%~dp0($dest | path basename)\" %*\r\n"
+            $"@echo off\r\nsetlocal\r\npwsh -NoProfile -ExecutionPolicy Bypass -File \"%~dp0($dest | path basename)\" %*\r\n"
         }
         $shim_content | save -f $cmd_shim
         return $cmd_shim
