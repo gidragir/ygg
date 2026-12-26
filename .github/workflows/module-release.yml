@@ -1,0 +1,534 @@
+name: Module Release
+
+# Reusable release workflow for ygg modules, intended to run on pushed v<semver> tags:
+# 1. Runs module-check.yml first (ygg lint across target OS matrix).
+# 2. Runs real `ygg add` (no --sandbox, real package managers) on ephemeral runners.
+# 3. Publishes a GitHub Release with git-cliff notes only if check and all installs pass.
+on:
+  workflow_call:
+    inputs:
+      ygg-version:
+        description: 'Git ref (tag, branch, or SHA) of gidragir/ygg to run'
+        required: false
+        type: string
+        default: 'v0.3.0'
+      module-path:
+        description: 'Path to the module inside the caller repository'
+        required: false
+        type: string
+        default: '.'
+      packages:
+        description: 'Check and install declared packages (set false to pass --skip-packages)'
+        required: false
+        type: boolean
+        default: true
+      os:
+        description: 'Comma-separated OS targets override (defaults to module ygg.toml os and distro scopes)'
+        required: false
+        type: string
+        default: ''
+      include-macos:
+        description: 'Include macos-latest real install jobs'
+        required: false
+        type: boolean
+        default: true
+      tag-pattern:
+        description: 'Regex that github.ref_name must match before publishing a release'
+        required: false
+        type: string
+        default: '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$'
+      cliff-config:
+        description: 'Optional path to git-cliff config inside the caller repository'
+        required: false
+        type: string
+        default: 'cliff.toml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: module-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Module check
+    uses: ./.github/workflows/module-check.yml
+    with:
+      ygg-version: ${{ inputs.ygg-version }}
+      module-path: ${{ inputs.module-path }}
+      packages: ${{ inputs.packages }}
+      os: ${{ inputs.os }}
+
+  matrix:
+    name: Plan install matrix
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      host-matrix: ${{ steps.plan.outputs.host-matrix }}
+      has-host: ${{ steps.plan.outputs.has-host }}
+      container-matrix: ${{ steps.plan.outputs.container-matrix }}
+      has-container: ${{ steps.plan.outputs.has-container }}
+      has-mise: ${{ steps.plan.outputs.has-mise }}
+      has-paru: ${{ steps.plan.outputs.has-paru }}
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@v5
+        with:
+          path: module
+
+      - name: Checkout ygg engine
+        uses: actions/checkout@v5
+        with:
+          repository: gidragir/ygg
+          ref: ${{ inputs.ygg-version }}
+          path: ygg-engine
+
+      - name: Setup Nushell
+        uses: hustcer/setup-nu@v3
+        with:
+          version: '0.116.1'
+
+      - name: Compute install matrix
+        id: plan
+        shell: nu {0}
+        env:
+          YGG_MODULE_PATH: ${{ inputs.module-path }}
+          YGG_OS_INPUT: ${{ inputs.os }}
+          YGG_INCLUDE_MACOS: ${{ inputs.include-macos }}
+        run: |
+          let src_dir = ("ygg-engine" | path join "src" | path expand)
+          let mod_rel = ($env.YGG_MODULE_PATH | str trim | str replace --all "/" (char path_sep) | str replace --all "\\" (char path_sep))
+          let mod_dir = if ($mod_rel == "") or ($mod_rel == ".") {
+            "module" | path expand
+          } else {
+            "module" | path join $mod_rel | path expand
+          }
+          with-env { YGG_MATRIX_MOD_DIR: $mod_dir } {
+            ^nu -I $src_dir -c r#'
+              use manifest.nu [load-module-manifest]
+              use lint.nu [compute-lint-targets]
+
+              def has-nonempty [v: any]: nothing -> bool {
+                let d = ($v | describe)
+                if $v == null {
+                  false
+                } else if ($d starts-with "list") {
+                  ($v | any { |x| (($x | describe) == "string") and (($x | str trim) != "") })
+                } else if ($d == "string") {
+                  ($v | str trim) != ""
+                } else {
+                  false
+                }
+              }
+
+              def has-pkg-mgr [loaded: record, mgr: string]: nothing -> bool {
+                if not $loaded.ok {
+                  return false
+                }
+                try {
+                  let m = $loaded.manifest
+                  let base_pkgs = ($m.packages? | default null)
+                  let base_has = if (($base_pkgs | describe) starts-with "record") {
+                    has-nonempty ($base_pkgs | get -o $mgr)
+                  } else {
+                    false
+                  }
+                  let scope_raw = ($m.scope? | default null)
+                  let scope_vals = if (($scope_raw | describe) starts-with "record") { $scope_raw | values } else { [] }
+                  let scope_has = ($scope_vals | any { |s|
+                    if not (($s | describe) starts-with "record") {
+                      false
+                    } else {
+                      let sp = ($s.packages? | default null)
+                      (($sp | describe) starts-with "record") and (has-nonempty ($sp | get -o $mgr))
+                    }
+                  })
+                  $base_has or $scope_has
+                } catch {
+                  false
+                }
+              }
+
+              let mod_dir = $env.YGG_MATRIX_MOD_DIR
+              let os_override = ($env.YGG_OS_INPUT | split row "," | each { |s| $s | str trim | str lowercase } | where { |s| $s != "" } | uniq)
+              let include_macos = (($env.YGG_INCLUDE_MACOS? | default "true") | str trim | str lowercase) != "false"
+
+              let loaded = (try {
+                { ok: true, manifest: (load-module-manifest $mod_dir) }
+              } catch { |e|
+                print $"::warning title=Manifest parse error::($e.msg)"
+                { ok: false, manifest: null }
+              })
+
+              let targets = if ($os_override | is-not-empty) {
+                $os_override
+              } else if $loaded.ok {
+                let t = (try { compute-lint-targets $loaded.manifest } catch { [] })
+                if ($t | is-not-empty) { $t } else { ["linux"] }
+              } else {
+                ["linux"]
+              }
+
+              let has_mise = (has-pkg-mgr $loaded "mise")
+              let has_paru = (has-pkg-mgr $loaded "paru")
+
+              mut host_matrix = []
+              mut seen_runners = []
+              mut container_matrix = []
+              mut seen_containers = []
+              for os in ($targets | uniq) {
+                match $os {
+                  "windows" => {
+                    if "windows-latest" not-in $seen_runners {
+                      $seen_runners = ($seen_runners | append "windows-latest")
+                      $host_matrix = ($host_matrix | append { os: $os, runner: "windows-latest" })
+                    }
+                  },
+                  "macos" | "darwin" => {
+                    if $include_macos {
+                      if "macos-latest" not-in $seen_runners {
+                        $seen_runners = ($seen_runners | append "macos-latest")
+                        $host_matrix = ($host_matrix | append { os: $os, runner: "macos-latest" })
+                      }
+                    } else {
+                      print $"::notice title=Skipping macOS::Skipping '($os)' because include-macos is false"
+                    }
+                  },
+                  "linux" | "unix" | "ubuntu" | "debian" | "pop" | "mint" => {
+                    if "ubuntu-latest" not-in $seen_runners {
+                      $seen_runners = ($seen_runners | append "ubuntu-latest")
+                      $host_matrix = ($host_matrix | append { os: $os, runner: "ubuntu-latest" })
+                    }
+                  },
+                  "arch" | "cachyos" => {
+                    if "archlinux:latest" not-in $seen_containers {
+                      $seen_containers = ($seen_containers | append "archlinux:latest")
+                      $container_matrix = ($container_matrix | append { os: $os, container: "archlinux:latest" })
+                    }
+                  },
+                  "fedora" | "rhel" | "centos" => {
+                    if "fedora:latest" not-in $seen_containers {
+                      $seen_containers = ($seen_containers | append "fedora:latest")
+                      $container_matrix = ($container_matrix | append { os: $os, container: "fedora:latest" })
+                    }
+                  },
+                  _ => {
+                    print $"::warning title=Unknown OS::OS '($os)' mapped to ubuntu-latest"
+                    if "ubuntu-latest" not-in $seen_runners {
+                      $seen_runners = ($seen_runners | append "ubuntu-latest")
+                      $host_matrix = ($host_matrix | append { os: $os, runner: "ubuntu-latest" })
+                    }
+                  }
+                }
+              }
+
+              let has_host = ($host_matrix | is-not-empty)
+              let has_container = ($container_matrix | is-not-empty)
+              let out_file = $env.GITHUB_OUTPUT
+              $"host-matrix=($host_matrix | to json --raw)\nhas-host=($has_host)\ncontainer-matrix=($container_matrix | to json --raw)\nhas-container=($has_container)\nhas-mise=($has_mise)\nhas-paru=($has_paru)\n" | save --append $out_file
+            '#
+          }
+
+  install:
+    name: Install (${{ matrix.os }})
+    needs: [check, matrix]
+    if: ${{ needs.matrix.outputs.has-host == 'true' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.host-matrix) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout module
+        uses: actions/checkout@v5
+        with:
+          path: module
+
+      - name: Checkout ygg engine
+        uses: actions/checkout@v5
+        with:
+          repository: gidragir/ygg
+          ref: ${{ inputs.ygg-version }}
+          path: ygg-engine
+
+      - name: Setup Nushell
+        uses: hustcer/setup-nu@v3
+        with:
+          version: '0.116.1'
+
+      - name: Setup mise
+        if: ${{ needs.matrix.outputs.has-mise == 'true' && inputs.packages }}
+        uses: jdx/mise-action@v2
+        with:
+          install: false
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refresh apt package index
+        if: ${{ matrix.runner == 'ubuntu-latest' && inputs.packages }}
+        run: sudo apt-get update
+
+      - name: Refresh winget sources
+        if: ${{ matrix.runner == 'windows-latest' && inputs.packages }}
+        shell: pwsh
+        run: |
+          winget source update
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "winget source update exited with $LASTEXITCODE; continuing"
+          }
+
+      - name: Run real ygg install
+        shell: nu {0}
+        env:
+          YGG_MODULE_PATH: ${{ inputs.module-path }}
+          YGG_INSTALL_PACKAGES: ${{ inputs.packages }}
+          YGG_NONINTERACTIVE: '1'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MISE_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          let raw_rel = ($env.YGG_MODULE_PATH | str trim)
+          let rel = ($raw_rel | str replace --all "/" (char path_sep) | str replace --all "\\" (char path_sep))
+          let mod_dir = if ($rel == "") or ($rel == ".") {
+            "module"
+          } else {
+            "module" | path join $rel
+          }
+          let ygg_home = ($env.RUNNER_TEMP | path join "ygg-home")
+          let ygg_bin = ("ygg-engine" | path join "bin" "ygg.nu" | path expand)
+          mut args = [$ygg_bin, "add", $mod_dir, "--no-containers"]
+          if $env.YGG_INSTALL_PACKAGES != "true" {
+            $args = ($args | append "--skip-packages")
+          }
+          with-env { YGG_HOME: $ygg_home } {
+            ^nu ...$args
+          }
+
+  install-container:
+    name: Install (${{ matrix.os }})
+    needs: [check, matrix]
+    if: ${{ needs.matrix.outputs.has-container == 'true' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.container-matrix) }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.container }}
+    steps:
+      - name: Prepare container tools
+        shell: sh
+        run: |
+          if command -v pacman >/dev/null 2>&1; then
+            pacman -Syu --noconfirm --needed base-devel git sudo nushell
+          elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y git sudo
+          fi
+
+      - name: Create non-root build user
+        shell: sh
+        run: |
+          if ! id -u yggbuilder >/dev/null 2>&1; then
+            useradd -m -s /bin/bash yggbuilder
+          fi
+          printf 'yggbuilder ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/yggbuilder
+          chmod 0440 /etc/sudoers.d/yggbuilder
+
+      - name: Checkout module
+        uses: actions/checkout@v5
+        with:
+          path: module
+
+      - name: Checkout ygg engine
+        uses: actions/checkout@v5
+        with:
+          repository: gidragir/ygg
+          ref: ${{ inputs.ygg-version }}
+          path: ygg-engine
+
+      - name: Setup Nushell
+        uses: hustcer/setup-nu@v3
+        continue-on-error: true
+        with:
+          version: '0.116.1'
+
+      - name: Fallback install Nushell
+        shell: sh
+        run: |
+          if ! nu --version >/dev/null 2>&1; then
+            broken_nu="$(command -v nu 2>/dev/null || true)"
+            if [ -n "$broken_nu" ]; then
+              rm -f "$broken_nu"
+            fi
+            if command -v pacman >/dev/null 2>&1; then
+              pacman -Sy --noconfirm nushell
+            elif command -v dnf >/dev/null 2>&1; then
+              dnf install -y nushell
+            else
+              echo "::error::Could not install nushell in container" >&2
+              exit 1
+            fi
+          fi
+          if ! sudo -u yggbuilder sh -c 'command -v nu >/dev/null 2>&1'; then
+            install -m 0755 "$(command -v nu)" /usr/local/bin/nu
+          fi
+
+      - name: Setup mise
+        if: ${{ needs.matrix.outputs.has-mise == 'true' && inputs.packages }}
+        uses: jdx/mise-action@v2
+        with:
+          install: false
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Expose mise to non-root user
+        if: ${{ needs.matrix.outputs.has-mise == 'true' && inputs.packages }}
+        shell: sh
+        run: |
+          if command -v mise >/dev/null 2>&1 && ! sudo -u yggbuilder sh -c 'command -v mise >/dev/null 2>&1'; then
+            install -m 0755 "$(command -v mise)" /usr/local/bin/mise
+          fi
+
+      - name: Bootstrap paru for AUR packages
+        if: ${{ matrix.container == 'archlinux:latest' && needs.matrix.outputs.has-paru == 'true' && inputs.packages }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v paru >/dev/null 2>&1; then
+            sudo -u yggbuilder bash -euo pipefail -c '
+              tmp="$(mktemp -d)"
+              trap "rm -rf \"$tmp\"" EXIT
+              git clone --depth 1 https://aur.archlinux.org/paru-bin.git "$tmp/paru-bin"
+              cd "$tmp/paru-bin"
+              makepkg -si --noconfirm --needed
+            '
+          fi
+
+      - name: Run real ygg install as non-root user
+        shell: bash
+        env:
+          YGG_MODULE_PATH: ${{ inputs.module-path }}
+          YGG_INSTALL_PACKAGES: ${{ inputs.packages }}
+          YGG_NONINTERACTIVE: '1'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MISE_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mod_rel="${YGG_MODULE_PATH//\\//}"
+          case "$mod_rel" in
+            ""|".") mod_dir="$(pwd)/module" ;;
+            *) mod_dir="$(pwd)/module/${mod_rel}" ;;
+          esac
+          ygg_bin="$(pwd)/ygg-engine/bin/ygg.nu"
+          chmod -R a+rX "$(pwd)/module" "$(pwd)/ygg-engine"
+          args=("$ygg_bin" add "$mod_dir" --no-containers)
+          if [ "$YGG_INSTALL_PACKAGES" != "true" ]; then
+            args+=(--skip-packages)
+          fi
+          sudo -u yggbuilder env \
+            HOME=/home/yggbuilder \
+            USER=yggbuilder \
+            LOGNAME=yggbuilder \
+            XDG_CONFIG_HOME=/home/yggbuilder/.config \
+            XDG_DATA_HOME=/home/yggbuilder/.local/share \
+            XDG_CACHE_HOME=/home/yggbuilder/.cache \
+            YGG_HOME=/home/yggbuilder/.ygg \
+            YGG_NONINTERACTIVE=1 \
+            GITHUB_TOKEN="$GITHUB_TOKEN" \
+            MISE_GITHUB_TOKEN="$GITHUB_TOKEN" \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0=safe.directory \
+            GIT_CONFIG_VALUE_0='*' \
+            PATH="/usr/local/bin:/usr/bin:/bin:/home/yggbuilder/.local/bin" \
+            nu "${args[@]}"
+
+  release:
+    name: Publish release
+    needs: [check, matrix, install, install-container]
+    if: >-
+      ${{ !cancelled()
+      && needs.check.result == 'success'
+      && needs.matrix.result == 'success'
+      && (needs.install.result == 'success' || needs.install.result == 'skipped')
+      && (needs.install-container.result == 'success' || needs.install-container.result == 'skipped')
+      && (needs.install.result == 'success' || needs.install-container.result == 'success')
+      && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Setup Nushell
+        uses: hustcer/setup-nu@v3
+        with:
+          version: '0.116.1'
+
+      - name: Verify tag format
+        id: tag
+        shell: nu {0}
+        env:
+          TAG: ${{ github.ref_name }}
+          TAG_PATTERN: ${{ inputs.tag-pattern }}
+        run: |
+          let tag = $env.TAG
+          let pat = $env.TAG_PATTERN
+          if ($pat != "") and (not ($tag =~ $pat)) {
+            print -e $"::error::Tag '($tag)' does not match required pattern '($pat)'"
+            exit 1
+          }
+          let prerelease = ($tag =~ '^v[^-]+-.+')
+          $"prerelease=($prerelease)\n" | save --append $env.GITHUB_OUTPUT
+
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check git-cliff config
+        id: cliff
+        shell: bash
+        env:
+          CLIFF_CONFIG: ${{ inputs.cliff-config }}
+        run: |
+          if [ -n "$CLIFF_CONFIG" ] && [ -f "$CLIFF_CONFIG" ]; then
+            echo "has-config=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has-config=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate release notes (repository config)
+        if: ${{ steps.cliff.outputs.has-config == 'true' }}
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: ${{ inputs.cliff-config }}
+          args: --latest --strip header
+        env:
+          OUTPUT: RELEASE_NOTES.md
+
+      - name: Generate release notes (default config)
+        if: ${{ steps.cliff.outputs.has-config != 'true' }}
+        uses: orhun/git-cliff-action@v4
+        with:
+          args: --latest --strip header
+        env:
+          OUTPUT: RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ steps.tag.outputs.prerelease }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, nothing to do"
+            exit 0
+          fi
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file RELEASE_NOTES.md "${flags[@]}"

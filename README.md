@@ -317,6 +317,34 @@ The workflow reads `os` (and distro `[scope.*]` targets) from `ygg.toml`, builds
 | `packages` | `true` | Probe declared packages (`--packages`) |
 | `os` | `''` | Comma-separated OS target override |
 
+### 3a. Module Release Workflow (`.github/workflows/release.yml`)
+
+To verify that a tagged module version really installs on disposable ephemeral runners (no `--sandbox`, real package installs via `winget`, `apt`, `brew`, `pacman`/`paru`, `dnf`) and publish a GitHub Release with `git-cliff` notes only when all checks and installs pass:
+
+```yaml
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    uses: gidragir/ygg/.github/workflows/module-release.yml@v0.3.0
+```
+
+The workflow runs `module-check.yml` first, then executes real installs per target runner/container (using a non-root `yggbuilder` user with passwordless `sudo` inside Arch/Fedora containers for `paru` AUR builds), and grants `contents: write` only to the final `release` job. Optional `with:` inputs:
+
+| Input | Default | Description |
+| :--- | :--- | :--- |
+| `ygg-version` | `'v0.3.0'` | Engine Git ref (tag, branch, or SHA) to run |
+| `module-path` | `'.'` | Path to the module inside the caller repository |
+| `packages` | `true` | Check and install declared packages (`false` passes `--skip-packages`) |
+| `os` | `''` | Comma-separated OS target override |
+| `include-macos` | `true` | Include `macos-latest` real install jobs |
+| `tag-pattern` | `'^v(0\|[1-9]\d*)\.(0\|[1-9]\d*)\.(0\|[1-9]\d*)(-[0-9A-Za-z.-]+)?$'` | Tag regex required before publishing a release |
+| `cliff-config` | `'cliff.toml'` | Optional `git-cliff` config path in the caller repository |
+
 ### 4. Host Fixtures (`ci/hosts/*.toml`)
 
 To test multi-scope combinations, module `config` values, or `depends_on` collisions across modules, add optional virtual `host.toml` fixtures under `ci/hosts/*.toml`. When present, L5 simulates these fixtures instead of the default per-scope matrix:

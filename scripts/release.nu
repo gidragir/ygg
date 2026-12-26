@@ -159,6 +159,7 @@ def "main prepare" [
 
     let ygg_bin = ($root | path join "bin" "ygg.nu")
     let workflow_file = ($root | path join ".github" "workflows" "module-check.yml")
+    let release_wf_file = ($root | path join ".github" "workflows" "module-release.yml")
     let current = (read-ygg-version $ygg_bin)
     let next = if $version != "" {
         normalize-version $version
@@ -179,6 +180,7 @@ def "main prepare" [
     if $dry_run {
         print "  would set YGG_VERSION in bin/ygg.nu"
         print "  would set ygg-version default in .github/workflows/module-check.yml"
+        print "  would set ygg-version default in .github/workflows/module-release.yml"
         print $"  would regenerate CHANGELOG.md with git-cliff --tag ($tag)"
         print $"  would commit 'chore\(release\): ($tag)'"
         if $branch == "main" { print $"  would create tag ($tag)" }
@@ -187,14 +189,16 @@ def "main prepare" [
 
     let updated_bin = (set-ygg-version (open --raw $ygg_bin) $next)
     let updated_wf = (set-workflow-ygg-version (open --raw $workflow_file) $next)
+    let updated_release_wf = (set-workflow-ygg-version (open --raw $release_wf_file) $next)
     $updated_bin | save --force $ygg_bin
     $updated_wf | save --force $workflow_file
+    $updated_release_wf | save --force $release_wf_file
     let cl = (do { cd $root; ^git-cliff --tag $tag --output CHANGELOG.md } | complete)
     if $cl.exit_code != 0 {
-        git $root "checkout" "--" "bin/ygg.nu" ".github/workflows/module-check.yml" "CHANGELOG.md" | ignore
+        git $root "checkout" "--" "bin/ygg.nu" ".github/workflows/module-check.yml" ".github/workflows/module-release.yml" "CHANGELOG.md" | ignore
         fail $"git-cliff failed: ($cl.stderr | str trim)"
     }
-    git-ok $root "add" "bin/ygg.nu" ".github/workflows/module-check.yml" "CHANGELOG.md" | ignore
+    git-ok $root "add" "bin/ygg.nu" ".github/workflows/module-check.yml" ".github/workflows/module-release.yml" "CHANGELOG.md" | ignore
     git-ok $root "commit" "--quiet" "--message" $"chore\(release\): ($tag)" | ignore
     print $"Committed chore\(release\): ($tag)"
 
