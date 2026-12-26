@@ -57,6 +57,7 @@ def main [
     print "  ygg merge-json <fragment> <target>       Deep-merge JSON fragment into target file"
     print "  ygg export-secrets <dotenv>              Export selected secrets to environment dotenv"
     print "  ygg safe-link <src> <dest>               Link dest to src, backing up a real file/dir at dest"
+    print "  ygg fetch-archive <url> <dest>           Download and extract archive with version/sha256/subpath"
 }
 
 # Initialize a new module (in the current directory or under YGG_HOME/modules with --in-modules)
@@ -1256,7 +1257,7 @@ def "main lint" [
 }
 
 # SDK helper subcommands for setup.nu scripts: not part of the public CLI (absent from `ygg --help`)
-const SDK_SUBCOMMANDS = ["onchange", "merge-json", "export-secrets", "safe-link"]
+const SDK_SUBCOMMANDS = ["onchange", "merge-json", "export-secrets", "safe-link", "fetch-archive"]
 # Internal hidden subcommands (not part of `ygg --help` or shell completions)
 const HIDDEN_SUBCOMMANDS = ["__complete"]
 const COMPLETE_KINDS = ["modules", "scopes", "commands"]
@@ -1914,4 +1915,17 @@ def "main export-secrets" [
 # Idempotent link with backup of a real file/directory at dest (SDK helper, RFC-023)
 def "main safe-link" [src: string, dest: string] {
     safe-link $src $dest
+}
+
+# Download and extract an archive with optional version marker, sha256 check, and subpath (SDK helper)
+def "main fetch-archive" [
+    url: string,
+    dest: string,
+    --version: string = "",
+    --sha256: string = "",
+    --subpath: string = "",
+    --force,
+    --dry-run
+] {
+    fetch-archive $url $dest --version=$version --sha256=$sha256 --subpath=$subpath --force=$force --dry-run=$dry_run
 }
