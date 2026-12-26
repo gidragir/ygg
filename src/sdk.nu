@@ -600,10 +600,12 @@ def matching-service-ops [ops_list: any, triggers: any, raw_by_link: record = {}
     }
 }
 
-# Aggregate hash of existing source paths for matched service trigger ops (excludes PRUNE).
+# Aggregate hash of existing source paths for matched service trigger ops (excludes PRUNE, CONFLICT, dir_copy preserved).
 def hash-service-ops [ygg_home: string, matched_ops: list<record>, mod_dirs: record]: nothing -> string {
     let src_ops = ($matched_ops
-        | where { |o| (($o.op? | default "") != "PRUNE") and (($o.src? | default "") != "") }
+        | where { |o|
+            (($o.op? | default "") not-in ["PRUNE", "CONFLICT"]) and (($o.detail? | default "") != "dir_copy preserved") and (($o.src? | default "") != "")
+        }
         | each { |o| { mod_key: ($o.module? | default ""), src: $o.src } })
     if ($src_ops | is-empty) {
         return ""

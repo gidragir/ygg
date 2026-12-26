@@ -649,10 +649,11 @@ export def probe-locked-targets [ops: table]: nothing -> list<record<module: str
         for row in $ops {
             let dest = ($row.dest? | default "")
             if $dest == "" { continue }
-            let norm = (normalize-case $dest)
+            let clean_dest = ($dest | str replace --regex '(?<=[^:/\\])[/\\]+$' '')
+            let norm = (normalize-case $clean_dest)
             if $norm in $seen_dests { continue }
             $seen_dests = ($seen_dests | append $norm)
-            let rec_prob = (recover-orphaned-probe $dest ($row.module? | default "") ($row.key? | default ""))
+            let rec_prob = (recover-orphaned-probe $clean_dest ($row.module? | default "") ($row.key? | default ""))
             if $rec_prob.reason != "" {
                 $problems = ($problems | append $rec_prob)
                 $blocked_dests = ($blocked_dests | append $norm)

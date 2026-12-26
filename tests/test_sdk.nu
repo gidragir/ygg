@@ -839,6 +839,56 @@ os = ["linux", "windows", "macos", "cachyos"]
 }
 
 # regression: #54
+export def test_service_actions_skip_conflict_and_dir_copy_preserved_hashes [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let log = ($home | path join "svc.log")
+        let mod_src = ($home | path join "mod-skip")
+        mkdir ($mod_src | path join "d") ($sb | path join "d") ($sb | path join "cfg")
+        "mod-ver\n" | save -f ($mod_src | path join "save.conf")
+        "host-ver\n" | save -f ($sb | path join "cfg" "save.conf")
+        "mod-d\n" | save -f ($mod_src | path join "d" "f.txt")
+        "host-d\n" | save -f ($sb | path join "d" "f.txt")
+        'name = "skipmod"
+os = ["linux", "windows", "macos", "cachyos"]
+[save]
+"save.conf" = "~/cfg/save.conf"
+[links]
+"d" = "~/d"
+[services.systemd.user.restart_on_change]
+"save.service" = ["save.conf"]
+"dir.service" = ["d"]' | save -f ($mod_src | path join "ygg.toml")
+        $"[[modules]]\nname = \"skipmod\"\npath = \"($mod_src | str replace --all '\' '/')\"\n" | save -f ($home | path join "host.toml")
+
+        let dir_dest = ($sb | path join "d")
+        save-state $home {
+            links: ({} | upsert $dir_dest { module: "skipmod", src: ($mod_src | path join "d"), type: "dir_copy", cmd_shim: "" })
+            copies: {}
+            hashes: {}
+            packages: {}
+            acks: {}
+            containers: []
+        }
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_PKG_LOG: $log } {
+            let plan = (resolve-effective-plan $home)
+            let resolved = (resolve-link-targets $plan --sandbox $sb)
+            let ops = (compute-link-ops $home $resolved --sandbox $sb)
+            assert equal ($ops | where key == "save.conf" | first | get op) "CONFLICT"
+            assert equal ($ops | where key == "d" | first | get op) "OK"
+            assert equal ($ops | where key == "d" | first | get detail) "dir_copy preserved"
+
+            let res = (run-service-actions $home $plan $ops --sandbox $sb)
+            assert equal $res []
+            let hashes = (load-state $home).hashes
+            assert equal ($hashes | get -o "svc:systemd-user:save.service:restart") null
+            assert equal ($hashes | get -o "svc:systemd-user:dir.service:restart") null
+        }
+    }
+}
+
+# regression: #54
 export def test_run_link_hooks_resolves_custom_module_path [] {
     with-temp-ygg { |home|
         ensure-ygg-dirs $home

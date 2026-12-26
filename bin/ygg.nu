@@ -594,39 +594,41 @@ def apply-plan [
 
         # 4. Compile shell environments and aliases
         record-journal-step $ygg_home "env" "IN_PROGRESS"
-        let env_err = (try {
+        let env_res = (try {
             compile-environment $ygg_home $plan --force=$force --sandbox=$effective_sandbox | ignore
-            ""
-        } catch { |e| $e.msg? | default ($e | to text) })
-        if $env_err != "" {
+            { failed: false, msg: "" }
+        } catch { |e| { failed: true, msg: ($e.msg? | default ($e | to text)) } })
+        if $env_res.failed {
             record-journal-step $ygg_home "env" "FAILED"
             print-link-failures $link_res.failed
             let prior = (format-apply-failures $prune_res.failed $pkg_res.failed $link_res.failed)
-            error make { msg: ([$env_err] | append $prior | str join "; ") }
+            let err_msg = if $env_res.msg != "" { $env_res.msg } else { "environment compilation failed" }
+            error make { msg: ([$err_msg] | append $prior | str join "; ") }
         }
         record-journal-step $ygg_home "env" "COMMITTED"
 
         # 5. Run module procedural setup scripts
         record-journal-step $ygg_home "setup" "IN_PROGRESS"
-        let setup_err = (try {
+        let setup_res = (try {
             for mod_entry in $plan_mods {
                 run-module-setup $ygg_home $mod_entry --force=$force --sandbox=$effective_sandbox
             }
-            ""
-        } catch { |e| $e.msg? | default ($e | to text) })
-        if $setup_err != "" {
+            { failed: false, msg: "" }
+        } catch { |e| { failed: true, msg: ($e.msg? | default ($e | to text)) } })
+        if $setup_res.failed {
             record-journal-step $ygg_home "setup" "FAILED"
             print-link-failures $link_res.failed
             let prior = (format-apply-failures $prune_res.failed $pkg_res.failed $link_res.failed)
-            error make { msg: ([$setup_err] | append $prior | str join "; ") }
+            let err_msg = if $setup_res.msg != "" { $setup_res.msg } else { "module setup failed" }
+            error make { msg: ([$err_msg] | append $prior | str join "; ") }
         }
         record-journal-step $ygg_home "setup" "COMMITTED"
 
         # Filter out failed link targets and their (module, key) groups before hooks/services (ADR-01, #54)
         let failed_dests = ($link_res.failed | each { |f| normalize-case $f.dest })
         let failed_keys = ($ops
-            | where { |o| (normalize-case ($o.dest? | default "")) in $failed_dests }
-            | each { |o| $"($o.module? | default '')\u{1f}($o.key? | default '')" }
+            | where { |o| ((normalize-case ($o.dest? | default "")) in $failed_dests) and (($o.key? | default "") != "") }
+            | each { |o| $"($o.module? | default '')\u{1f}($o.key)" }
             | uniq)
         let ok_ops = if ($failed_dests | is-empty) {
             $ops
