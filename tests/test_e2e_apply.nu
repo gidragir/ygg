@@ -928,7 +928,8 @@ enable = ["demo.service"]
             let before = (snapshot-all $home $sb)
             let res = (^nu $ygg_bin diff --sandbox $sb | complete)
             assert equal $res.exit_code 0 $res.stderr
-            assert ($res.stdout | str contains "LINK") $res.stdout
+            let link_op = if $nu.os-info.family == "windows" { "COPY" } else { "LINK" }
+            assert ($res.stdout | str contains $link_op) $res.stdout
             assert ($res.stdout | str contains "SETUP") $res.stdout
             assert ($res.stdout | str contains "HOOK") $res.stdout
             assert ($res.stdout | str contains "SERVICE") $res.stdout
