@@ -402,7 +402,15 @@ export def test_doctor_does_not_create_ygg_dirs [] {
         let fresh = ($home | path join "fresh-home")
         mkdir $fresh
         let before = (snapshot-tree ($home | path dirname))
-        with-env { YGG_HOME: $fresh } {
+        with-env {
+            YGG_HOME: $fresh,
+            HOME: $sb,
+            GIT_CONFIG_COUNT: "2",
+            GIT_CONFIG_KEY_0: "user.name",
+            GIT_CONFIG_VALUE_0: "Test",
+            GIT_CONFIG_KEY_1: "user.email",
+            GIT_CONFIG_VALUE_1: "test@example.com"
+        } {
             assert equal (run-doctor $fresh --sandbox $sb | where severity == "error" | length) 0
             let res = (^nu $ygg_bin doctor --json --sandbox $sb | complete)
             assert equal $res.exit_code 0 $res.stderr
@@ -809,7 +817,15 @@ export def test_doctor_cli_ack_shadow_flag [] {
         let sb = $env.YGG_SANDBOX
         let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
         let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
-        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
+        with-env {
+            YGG_HOST_OS_OVERRIDE: $host_os_ovr,
+            HOME: $sb,
+            GIT_CONFIG_COUNT: "2",
+            GIT_CONFIG_KEY_0: "user.name",
+            GIT_CONFIG_VALUE_0: "Test",
+            GIT_CONFIG_KEY_1: "user.email",
+            GIT_CONFIG_VALUE_1: "test@example.com"
+        } {
             setup-shadowed-git-dir $home | ignore
             let before = (^nu $ygg_bin doctor --json --sandbox $sb | complete)
             assert equal (($before.stdout | from json) | where check == "shadow" | get severity) ["warn"]
@@ -932,5 +948,135 @@ export def test_doctor_check_perms_batches_windows_acl_into_one_call [] {
         assert equal ($findings.0.target) $secrets
         let calls = (open --raw $log_file | lines | where { |l| ($l | str trim) != "" } | length)
         assert equal $calls 1 $"expected exactly 1 batched pwsh call, got ($calls)"
+    }
+}
+
+# regression: #13
+export def test_doctor_windows_env_home_check [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        ensure-ygg-dirs $home
+        write-host $home []
+
+        # Missing HOME on Windows reports warn with USERPROFILE fix hint
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", HOME: null } {
+            let rows = (rows-of (run-doctor $home --sandbox $sb) "env_home")
+            assert equal ($rows | length) 1
+            assert equal ($rows.0.severity) "warn"
+            assert equal ($rows.0.target) "HOME"
+            assert ($rows.0.fix | str contains "USERPROFILE")
+        }
+
+        # Whitespace-only HOME on Windows also reports warn
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", HOME: "   " } {
+            assert equal (rows-of (run-doctor $home --sandbox $sb) "env_home" | length) 1
+        }
+
+        # Set HOME on Windows passes cleanly
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", HOME: $sb } {
+            assert equal (rows-of (run-doctor $home --sandbox $sb) "env_home" | length) 0
+        }
+
+        # Non-Windows host does not report missing HOME
+        if $nu.os-info.family != "windows" {
+            with-env { YGG_HOST_OS_OVERRIDE: "cachyos", HOME: null } {
+                assert equal (rows-of (run-doctor $home --sandbox $sb) "env_home" | length) 0
+            }
+        }
+    }
+}
+
+# regression: #13
+export def test_doctor_git_identity_check [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        ensure-ygg-dirs $home
+        write-host $home []
+
+        let src_dir = ($env.FILE_PWD | path join ".." "src" | path expand)
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+        let run_with_git_mock = { |sh_body: string, cmd_body: string, tag: string|
+            let bin_dir = ($home | path join $"mock-git-($tag)")
+            write-mock-cli $bin_dir "git" $sh_body $cmd_body
+            let sub_path = ($env | get $path_key | prepend $bin_dir | str join (char esep))
+            let env_map = ({ YGG_HOST_OS_OVERRIDE: "cachyos" } | insert $path_key $sub_path)
+            let script = "use doctor.nu [run-doctor]; run-doctor $env.YGG_HOME --sandbox $env.YGG_SANDBOX | where check == 'git_identity' | to json --raw"
+            let r = (with-env $env_map { ^($nu.current-exe) -I $src_dir -c $script | complete })
+            assert equal $r.exit_code 0 $"child failed: ($r.stderr)"
+            $r.stdout | from json
+        }
+
+        # Both unset
+        let both_missing = (do $run_with_git_mock "exit 1" "exit /b 1" "none")
+        assert equal ($both_missing | get target | sort) ["git user.email", "git user.name"]
+        assert ($both_missing | all { |r| ($r.severity == "warn") and ($r.fix | str contains "git config --global") })
+
+        # Only name set
+        let email_missing = (do $run_with_git_mock "printf '%s\\n' 'user.name Alice'" "echo user.name Alice" "partial")
+        assert equal ($email_missing | length) 1
+        assert equal ($email_missing.0.target) "git user.email"
+        assert equal ($email_missing.0.severity) "warn"
+        assert ($email_missing.0.fix | str contains "user.email")
+
+        # Both set
+        let ok = (do $run_with_git_mock "printf '%s\\n' 'user.name Alice'\nprintf '%s\\n' 'user.email alice@example.com'" "echo user.name Alice\r\necho user.email alice@example.com" "both")
+        assert equal ($ok | length) 0
+    }
+}
+
+# regression: #13
+export def test_doctor_shim_path_check [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        ensure-ygg-dirs $home
+        write-host $home []
+
+        let custom_bin = ($sb | path join "tools" "bin")
+        let std_bin = ($sb | path join ".local" "bin")
+        let gone_bin = ($sb | path join "deleted" "bin")
+        mkdir $custom_bin $std_bin
+        let shim1 = ($custom_bin | path join "a.cmd")
+        let shim2 = ($custom_bin | path join "b.cmd")
+        let gone_shim = ($gone_bin | path join "gone.cmd")
+        "@echo off\r\n" | save -f $shim1
+        "@echo off\r\n" | save -f $shim2
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+
+        let st = (load-state $home | upsert links {
+            ($custom_bin | path join "a.nu"): { module: "m", src: "a.nu", type: "copy", cmd_shim: $shim1 },
+            ($custom_bin | path join "b.nu"): { module: "m", src: "b.nu", type: "copy", cmd_shim: $shim2 },
+            ($std_bin | path join "tool"): { module: "m", src: "tool", type: "symlink", cmd_shim: "" },
+            ($gone_bin | path join "gone.nu"): { module: "m", src: "gone.nu", type: "copy", cmd_shim: $gone_shim }
+        })
+        save-state $home $st
+
+        # Neither directory on PATH: one deduplicated finding per existing bin dir (missing dir ignored)
+        let missing = (with-env { YGG_HOST_OS_OVERRIDE: "windows", HOME: $sb } {
+            rows-of (run-doctor $home --sandbox $sb) "shim_path"
+        })
+        assert equal ($missing | get target | sort) ([$std_bin, $custom_bin] | sort)
+        assert ($missing | all { |r| ($r.severity == "warn") and ($r.fix | str contains "SetEnvironmentVariable") })
+
+        # Non-Windows hint mentions export PATH / $env.PATH
+        if $nu.os-info.family != "windows" {
+            let unix_rows = (with-env { YGG_HOST_OS_OVERRIDE: "cachyos" } {
+                rows-of (run-doctor $home --sandbox $sb) "shim_path"
+            })
+            assert ($unix_rows | all { |r| ($r.fix | str contains "export PATH=") and ($r.fix | str contains "$env.PATH") })
+        }
+
+        # Adding both directories (with trailing slash) clears findings
+        let patched_path = ($env | get $path_key | append $"($custom_bin)/" | append $std_bin)
+        with-env ({ YGG_HOST_OS_OVERRIDE: "windows", HOME: $sb } | insert $path_key $patched_path) {
+            assert equal (rows-of (run-doctor $home --sandbox $sb) "shim_path" | length) 0
+        }
+
+        # doctor-fix leaves env_home, git_identity, and shim_path untouched (read-only)
+        let env_findings = [
+            { check: "env_home", severity: "warn", target: "HOME", detail: "", fix: "" },
+            { check: "git_identity", severity: "warn", target: "git user.name", detail: "", fix: "" },
+            { check: "shim_path", severity: "warn", target: $custom_bin, detail: "", fix: "" }
+        ]
+        assert equal (doctor-fix $home $env_findings --sandbox $sb | length) 0
     }
 }
