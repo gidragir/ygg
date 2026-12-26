@@ -438,9 +438,21 @@ def make-safe-dir-link [src: string, dest: string]: nothing -> nothing {
     }
 }
 
+def module-dir-map [modules: list<record>]: nothing -> record {
+    mut mod_dirs = {}
+    for m in $modules {
+        let mn = ($m.name? | default "")
+        let md = ($m.dir? | default ($m.path? | default ""))
+        if ($mn != "") and ($md != "") {
+            $mod_dirs = ($mod_dirs | upsert $mn $md)
+        }
+    }
+    $mod_dirs
+}
+
 # RFC-015: run `on_change` hooks of resolved link targets as the last step of `apply`.
 # A hook fires when the hash of its sources changed, when its key got a LINK / RELINK /
-# BACKUP_REPLACE op, or with --force. An identical command runs once per call; the hashes of all
+# BACKUP_REPLACE / COPY op, or with --force. An identical command runs once per call; the hashes of all
 # its keys (state.hashes."on_change:<module>:<key>") are recorded only on success.
 # --dry-run: nothing runs or is recorded (status "dry_run"). YGG_MOCK_PKG_LOG: "hook: <cmd>" is
 # logged instead of running (YGG_MOCK_HOOK_FAIL: comma-separated commands that fail in the mock).
@@ -451,7 +463,8 @@ export def run-link-hooks [
     ops: table,
     --dry-run,
     --force,
-    --sandbox: string = ""
+    --sandbox: string = "",
+    --modules: list<record> = []
 ]: nothing -> list<record<module: string, keys: list<string>, cmd: string, status: string, stderr: string>> {
     let hook_rows = ($targets | default [] | where { |t| ($t.on_change? | default "") != "" })
     if ($hook_rows | is-empty) {
@@ -461,6 +474,7 @@ export def run-link-hooks [
     let mock_log = ($env.YGG_MOCK_PKG_LOG? | default "")
     let mock_fail = ($env.YGG_MOCK_HOOK_FAIL? | default "" | split row "," | each { |c| $c | str trim } | where { |c| $c != "" })
     let hashes = ((load-state $ygg_home).hashes? | default {})
+    let mod_dirs = (module-dir-map $modules)
     let changed_ops = ["LINK", "RELINK", "BACKUP_REPLACE", "COPY"]
 
     # 1-3. One group per (module, key, command); keep the groups that have to fire
@@ -471,7 +485,8 @@ export def run-link-hooks [
         let module = $first_row.module
         let key = $first_row.key
         let cmd = $first_row.on_change
-        let base_dir = ($ygg_home | path join "modules" $module | path expand)
+        let raw_base = ($mod_dirs | get -o $module | default ($ygg_home | path join "modules" $module))
+        let base_dir = (try { $raw_base | path expand } catch { $raw_base })
         let current = (hash-watch-set ($rows | get src | uniq) $base_dir)
         let hkey = ("on_change:" + $module + ":" + $key)
         let prev = ($hashes | get -o $hkey | default "")
@@ -567,16 +582,15 @@ def build-service-cmd [manager: string, action: string, service: string]: nothin
     }
 }
 
-# RFC-055 p.4: a trigger matches when it equals the link key, its raw destination or the expanded destination.
-# No basename / suffix matching.
-def service-trigger-matches [changed_ops: any, triggers: any, raw_by_link: record = {}]: nothing -> bool {
+# Return ops whose link key, raw destination or expanded destination equals a trigger (no basename/suffix matching).
+def matching-service-ops [ops_list: any, triggers: any, raw_by_link: record = {}]: nothing -> list<record> {
     let trig_list = (to-str-list $triggers | each { |t| $t | into string })
-    let ops_list = ($changed_ops | default [])
-    if ($trig_list | is-empty) or ($ops_list | is-empty) {
-        return false
+    let all = ($ops_list | default [])
+    if ($trig_list | is-empty) or ($all | is-empty) {
+        return []
     }
 
-    $ops_list | any { |op|
+    $all | where { |op|
         let key = ($op.key? | default "")
         let dest = ($op.dest? | default "")
         let raws = ([($op.dest_raw? | default "")] | append ($raw_by_link | get -o $"($op.module? | default "")\u{1f}($key)" | default []) | where { |r| $r != "" })
@@ -584,6 +598,38 @@ def service-trigger-matches [changed_ops: any, triggers: any, raw_by_link: recor
             ($key == $trig) or ($dest == $trig) or ($trig in $raws)
         }
     }
+}
+
+# Aggregate hash of existing source paths for matched service trigger ops (excludes PRUNE).
+def hash-service-ops [ygg_home: string, matched_ops: list<record>, mod_dirs: record]: nothing -> string {
+    let src_ops = ($matched_ops
+        | where { |o| (($o.op? | default "") != "PRUNE") and (($o.src? | default "") != "") }
+        | each { |o| { mod_key: ($o.module? | default ""), src: $o.src } })
+    if ($src_ops | is-empty) {
+        return ""
+    }
+    mut entries = []
+    for g in ($src_ops | group-by --to-table mod_key) {
+        let mod_name = $g.mod_key
+        let raw_base = if ($mod_name != "") {
+            $mod_dirs | get -o $mod_name | default ($ygg_home | path join "modules" $mod_name)
+        } else {
+            $ygg_home
+        }
+        let base_dir = (try { $raw_base | path expand } catch { $raw_base })
+        let existing_srcs = ($g.items | get src | uniq | where { |s|
+            let has_wc = ($s | str contains "*") or ($s | str contains "?")
+            if $has_wc { false } else { (($s | path type) in ["file", "dir"]) }
+        })
+        if ($existing_srcs | is-not-empty) {
+            let h = (hash-watch-set $existing_srcs $base_dir)
+            $entries = ($entries | append $"($mod_name):($h)")
+        }
+    }
+    if ($entries | is-empty) {
+        return ""
+    }
+    $entries | sort | str join "\n" | hash sha256
 }
 
 # RFC-037: Declarative management of system daemons and services
@@ -600,11 +646,8 @@ export def run-service-actions [
         return []
     }
 
-    let changed_ops = (
-        $ops
-        | default []
-        | where { |o| ($o.op? | default "") in ["LINK", "RELINK", "BACKUP_REPLACE", "COPY_CREATE", "COPY_UPDATE"] }
-    )
+    let changed_ops_names = ["LINK", "RELINK", "BACKUP_REPLACE", "COPY"]
+    let all_ops = ($ops | default [])
 
     let configs = (parse-services-tree $services)
     if ($configs | is-empty) {
@@ -616,6 +659,7 @@ export def run-service-actions [
     let sb = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
 
     let hashes = ((load-state $ygg_home).hashes? | default {})
+    let mod_dirs = (module-dir-map ($plan.modules? | default []))
     mut raw_by_link = {}
     for l in ($plan.links? | default []) {
         let k = $"($l.module? | default "")\u{1f}($l.key? | default "")"
@@ -632,28 +676,29 @@ export def run-service-actions [
         let enable_list = (to-str-list ($data.enable? | default []))
         for svc in $enable_list {
             # RFC-055 p.3: enable runs once (svc:<mgr>:<svc> in state.hashes); --force resets the cache
-            if (not $force) and (($hashes | get -o $"svc:($mgr):($svc)") != null) { continue }
-            $scheduled = ($scheduled | append { service: $svc, action: "enable", manager: $mgr })
+            let hkey = $"svc:($mgr):($svc)"
+            if (not $force) and (($hashes | get -o $hkey) != null) { continue }
+            $scheduled = ($scheduled | append { service: $svc, action: "enable", manager: $mgr, hkey: $hkey, hash: "enabled" })
         }
 
-        # 2. reload_on_change
-        let reload_map = ($data.reload_on_change? | default {})
-        if (($reload_map | describe) starts-with "record") {
-            for svc in ($reload_map | columns) {
-                let triggers = ($reload_map | get $svc)
-                if (service-trigger-matches $changed_ops $triggers $raw_by_link) {
-                    $scheduled = ($scheduled | append { service: $svc, action: "reload", manager: $mgr })
-                }
-            }
-        }
-
-        # 3. restart_on_change
-        let restart_map = ($data.restart_on_change? | default {})
-        if (($restart_map | describe) starts-with "record") {
-            for svc in ($restart_map | columns) {
-                let triggers = ($restart_map | get $svc)
-                if (service-trigger-matches $changed_ops $triggers $raw_by_link) {
-                    $scheduled = ($scheduled | append { service: $svc, action: "restart", manager: $mgr })
+        # 2-3. reload_on_change / restart_on_change (with target hashes for roll-forward recovery)
+        for pair in [
+            { key: "reload_on_change", action: "reload" },
+            { key: "restart_on_change", action: "restart" }
+        ] {
+            let act_map = ($data | get -o $pair.key | default {})
+            if not (($act_map | describe) starts-with "record") { continue }
+            for svc in ($act_map | columns) {
+                let triggers = ($act_map | get $svc)
+                let matched_all = (matching-service-ops $all_ops $triggers $raw_by_link)
+                if ($matched_all | is-empty) { continue }
+                let hkey = $"svc:($mgr):($svc):($pair.action)"
+                let prev_hash = ($hashes | get -o $hkey | default "")
+                let cur_hash = (hash-service-ops $ygg_home $matched_all $mod_dirs)
+                let op_hit = ($matched_all | any { |o| ($o.op? | default "") in $changed_ops_names })
+                let hash_changed = ($cur_hash != "") and ($cur_hash != $prev_hash)
+                if $op_hit or $hash_changed {
+                    $scheduled = ($scheduled | append { service: $svc, action: $pair.action, manager: $mgr, hkey: $hkey, hash: $cur_hash })
                 }
             }
         }
@@ -667,6 +712,7 @@ export def run-service-actions [
     let deduped = ($scheduled | uniq-by service action manager)
 
     mut results = []
+    mut new_hashes = {}
     for item in $deduped {
         let svc = $item.service
         let action = $item.action
@@ -703,9 +749,8 @@ export def run-service-actions [
             }
         }
 
-        if ($outcome.status == "ok") and ($action == "enable") {
-            let st = (load-state $ygg_home)
-            save-state $ygg_home ($st | upsert hashes (($st.hashes? | default {}) | upsert $"svc:($mgr):($svc)" "enabled"))
+        if ($outcome.status == "ok") and ($item.hash != "") {
+            $new_hashes = ($new_hashes | upsert $item.hkey $item.hash)
         }
 
         if ($outcome.status == "failed") {
@@ -721,6 +766,11 @@ export def run-service-actions [
             status: $outcome.status,
             stderr: $outcome.stderr
         })
+    }
+
+    if ($new_hashes | columns | is-not-empty) {
+        let st = (load-state $ygg_home)
+        save-state $ygg_home ($st | upsert hashes (($st.hashes? | default {}) | merge $new_hashes))
     }
 
     $results

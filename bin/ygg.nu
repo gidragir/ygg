@@ -381,6 +381,37 @@ def "main upgrade" [
     }
 }
 
+def print-link-failures [link_failed: list]: nothing -> nothing {
+    for f in $link_failed {
+        print -e $"[ygg] Error: failed to link '($f.dest)' -> '($f.src)' \(($f.module)\): ($f.stderr)"
+    }
+}
+
+def format-apply-failures [prune_failed: list, pkg_failed: list, link_failed: list, svc_failed: list = [], ctr_failed: list = []]: nothing -> list<string> {
+    mut errors = []
+    if ($prune_failed | is-not-empty) {
+        $errors = ($errors | append ("Package pruning failed for: " + ($prune_failed | str join ", ")))
+    }
+    if ($pkg_failed | is-not-empty) {
+        let failed_pkgs = ($pkg_failed | each { |f|
+            let meta = $"($f.reason), exit ($f.exit_code? | default 1)"
+            let snippet = if (($f.tail? | default "") != "") { $f.tail | lines | last | str trim } else { "" }
+            if $snippet != "" { $"($f.mgr): ($f.pkg) \(($meta): ($snippet)\)" } else { $"($f.mgr): ($f.pkg) \(($meta)\)" }
+        } | str join ", ")
+        $errors = ($errors | append ("Package installation failed for: " + $failed_pkgs))
+    }
+    if ($link_failed | is-not-empty) {
+        $errors = ($errors | append $"($link_failed | length) link\(s\) failed: ($link_failed | get dest | str join ', ')")
+    }
+    if ($svc_failed | is-not-empty) {
+        $errors = ($errors | append ("Service actions failed: " + ($svc_failed | each { |f| $f.manager + ": " + $f.action + " " + $f.service + " (" + $f.stderr + ")" } | str join ", ")))
+    }
+    if ($ctr_failed | is-not-empty) {
+        $errors = ($errors | append ("Container actions failed: " + ($ctr_failed | each { |f| $f.module + ": " + $f.action + " " + $f.project + " (" + $f.stderr + ")" } | str join ", ")))
+    }
+    $errors
+}
+
 # Apply pipeline shared by `apply`, `diff` and `add` (--extra-modules: virtual modules, RFC-012)
 def apply-plan [
     --dry-run,
@@ -501,7 +532,7 @@ def apply-plan [
             }
             run-module-setup $ygg_home $mod_entry --dry-run --force=$force --sandbox=$effective_sandbox
         }
-        let hooks = (run-link-hooks $ygg_home $resolved.targets $ops --dry-run --force=$force --sandbox=$effective_sandbox)
+        let hooks = (run-link-hooks $ygg_home $resolved.targets $ops --dry-run --force=$force --sandbox=$effective_sandbox --modules=$plan_mods)
         for h in $hooks {
             print ("  " + ("HOOK" | fill --alignment left --width 15) + " " + $h.cmd + "  (" + $h.module + ": " + ($h.keys | str join ", ") + ")")
         }
@@ -531,9 +562,10 @@ def apply-plan [
         try {
         # 1. Prune unused packages if requested (RFC-030 / RFC-043)
         record-journal-step $ygg_home "prune_packages" "IN_PROGRESS"
-        mut prune_res = { executed: [], failed: [], skipped: [] }
-        if $prune_packages {
-            $prune_res = (prune-unused-packages $ygg_home $plan --force-system-prune=$force_system_prune --pkg=$pkg --sandbox=$effective_sandbox)
+        let prune_res = if $prune_packages {
+            prune-unused-packages $ygg_home $plan --force-system-prune=$force_system_prune --pkg=$pkg --sandbox=$effective_sandbox
+        } else {
+            { executed: [], failed: [], skipped: [] }
         }
         if ($prune_res.failed | is-not-empty) {
             record-journal-step $ygg_home "prune_packages" "FAILED"
@@ -562,22 +594,61 @@ def apply-plan [
 
         # 4. Compile shell environments and aliases
         record-journal-step $ygg_home "env" "IN_PROGRESS"
-        compile-environment $ygg_home $plan --force=$force --sandbox=$effective_sandbox | ignore
+        let env_err = (try {
+            compile-environment $ygg_home $plan --force=$force --sandbox=$effective_sandbox | ignore
+            ""
+        } catch { |e| $e.msg? | default ($e | to text) })
+        if $env_err != "" {
+            record-journal-step $ygg_home "env" "FAILED"
+            print-link-failures $link_res.failed
+            let prior = (format-apply-failures $prune_res.failed $pkg_res.failed $link_res.failed)
+            error make { msg: ([$env_err] | append $prior | str join "; ") }
+        }
         record-journal-step $ygg_home "env" "COMMITTED"
 
         # 5. Run module procedural setup scripts
         record-journal-step $ygg_home "setup" "IN_PROGRESS"
-        for mod_entry in $plan_mods {
-            run-module-setup $ygg_home $mod_entry --force=$force --sandbox=$effective_sandbox
+        let setup_err = (try {
+            for mod_entry in $plan_mods {
+                run-module-setup $ygg_home $mod_entry --force=$force --sandbox=$effective_sandbox
+            }
+            ""
+        } catch { |e| $e.msg? | default ($e | to text) })
+        if $setup_err != "" {
+            record-journal-step $ygg_home "setup" "FAILED"
+            print-link-failures $link_res.failed
+            let prior = (format-apply-failures $prune_res.failed $pkg_res.failed $link_res.failed)
+            error make { msg: ([$setup_err] | append $prior | str join "; ") }
         }
         record-journal-step $ygg_home "setup" "COMMITTED"
 
+        # Filter out failed link targets and their (module, key) groups before hooks/services (ADR-01, #54)
+        let failed_dests = ($link_res.failed | each { |f| normalize-case $f.dest })
+        let failed_keys = ($ops
+            | where { |o| (normalize-case ($o.dest? | default "")) in $failed_dests }
+            | each { |o| $"($o.module? | default '')\u{1f}($o.key? | default '')" }
+            | uniq)
+        let ok_ops = if ($failed_dests | is-empty) {
+            $ops
+        } else {
+            $ops | where { |o|
+                ((normalize-case ($o.dest? | default "")) not-in $failed_dests) and ($"($o.module? | default '')\u{1f}($o.key? | default '')" not-in $failed_keys)
+            }
+        }
+        let ok_targets = if ($failed_dests | is-empty) {
+            $resolved.targets
+        } else {
+            $resolved.targets | where { |t|
+                ((normalize-case ($t.dest? | default "")) not-in $failed_dests) and ($"($t.module? | default '')\u{1f}($t.key? | default '')" not-in $failed_keys)
+            }
+        }
+
         # on_change hooks of links (RFC-015): last step; a failing hook only warns
-        let hooks = (run-link-hooks $ygg_home $resolved.targets $ops --force=$force --sandbox=$effective_sandbox)
+        let hooks = (run-link-hooks $ygg_home $ok_targets $ok_ops --force=$force --sandbox=$effective_sandbox --modules=$plan_mods)
 
         # 6. Declarative services management (RFC-037 / RFC-043)
         record-journal-step $ygg_home "services" "IN_PROGRESS"
-        let svc_res = (run-service-actions $ygg_home $plan $ops --force=$force --sandbox=$effective_sandbox)
+        let svc_res = (run-service-actions $ygg_home $plan $ok_ops --force=$force --sandbox=$effective_sandbox)
         let svc_failed = ($svc_res | where status == "failed")
         if ($svc_failed | is-not-empty) {
             record-journal-step $ygg_home "services" "FAILED"
@@ -596,32 +667,9 @@ def apply-plan [
             record-journal-step $ygg_home "containers" "COMMITTED"
         }
 
-        for f in $link_res.failed {
-            print -e $"[ygg] Error: failed to link '($f.dest)' -> '($f.src)' \(($f.module)\): ($f.stderr)"
-        }
+        print-link-failures $link_res.failed
 
-        mut errors = []
-        if ($prune_res.failed | is-not-empty) {
-            let failed_pkgs = ($prune_res.failed | str join ", ")
-            $errors = ($errors | append ("Package pruning failed for: " + $failed_pkgs))
-        }
-        if ($pkg_res.failed | is-not-empty) {
-            let failed_pkgs = ($pkg_res.failed | each { |f|
-                let meta = $"($f.reason), exit ($f.exit_code? | default 1)"
-                let snippet = if (($f.tail? | default "") != "") { $f.tail | lines | last | str trim } else { "" }
-                if $snippet != "" { $"($f.mgr): ($f.pkg) \(($meta): ($snippet)\)" } else { $"($f.mgr): ($f.pkg) \(($meta)\)" }
-            } | str join ", ")
-            $errors = ($errors | append ("Package installation failed for: " + $failed_pkgs))
-        }
-        if ($link_res.failed | is-not-empty) {
-            $errors = ($errors | append $"($link_res.failed | length) link\(s\) failed: ($link_res.failed | get dest | str join ', ')")
-        }
-        if ($svc_failed | is-not-empty) {
-            $errors = ($errors | append ("Service actions failed: " + ($svc_failed | each { |f| $f.manager + ": " + $f.action + " " + $f.service + " (" + $f.stderr + ")" } | str join ", ")))
-        }
-        if ($ctr_failed | is-not-empty) {
-            $errors = ($errors | append ("Container actions failed: " + ($ctr_failed | each { |f| $f.module + ": " + $f.action + " " + $f.project + " (" + $f.stderr + ")" } | str join ", ")))
-        }
+        let errors = (format-apply-failures $prune_res.failed $pkg_res.failed $link_res.failed $svc_failed $ctr_failed)
         if ($errors | is-not-empty) {
             error make { msg: ($errors | str join "; ") }
         }
