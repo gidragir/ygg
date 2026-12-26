@@ -151,6 +151,11 @@ export def test_init_in_modules_git_register_templates [] {
         for rel in [".gitignore", "links.toml", "packages.toml", "AGENTS.md"] {
             assert (($mod_dir | path join $rel | path type) == "file") $"($rel) should exist"
         }
+        let links_txt = (open --raw ($mod_dir | path join "links.toml") | str replace --all "\r\n" "\n")
+        assert ($links_txt | str contains 'target = "~/.config/app"') "links.toml stub must use 'target' key"
+        assert ($links_txt | str contains 'mode = "dir"') "links.toml stub must use valid mode 'dir'"
+        assert (not ($links_txt | str contains 'dest =')) "links.toml stub must not use invalid 'dest' key"
+        assert (not ($links_txt | str contains 'mode = "copy"')) "links.toml stub must not use invalid mode 'copy'"
         let agents_txt = (open --raw ($mod_dir | path join "AGENTS.md") | str replace --all "\r\n" "\n")
         assert ($agents_txt | str contains "# demo-mod")
         assert ($agents_txt | str contains "ygg lint")
@@ -204,13 +209,16 @@ export def test_init_in_modules_refuses_conflicts_and_invalid_names [] {
         assert equal (open --raw ($existing_dir | path join "sentinel.txt") | str replace --all "\r\n" "\n") "keep\n"
         assert equal (($ygg_home | path join "host.toml" | path type)) null
 
-        for bad in ["", "..", ".", "a/b", "a\\b", "bad*", "bad?", "c:foo"] {
+        for bad in ["", "..", ".", "a/b", "a\\b", "bad*", "bad?", "c:foo", "mod.", "mod ", "CON", "con.foo", "PRN", "AUX", "NUL", "COM1", "lpt9.txt"] {
             let err = (try {
                 init-module $ygg_home $ygg_home $bad --in-modules | ignore
                 false
             } catch { true })
             assert $err $"must reject invalid module name '($bad)'"
         }
+
+        let valid_like = (init-module $ygg_home $ygg_home "config" --in-modules --dry-run)
+        assert equal $valid_like.name "config"
 
         save-host-config $ygg_home { modules: [{ name: "already-reg" }] }
         let dup = (^nu $ygg_bin init "already-reg" --in-modules --register | complete)
@@ -274,6 +282,7 @@ export def test_init_git_missing_cli_and_failure [] {
         let fail_res = (with-env $env_fail { ^($nu.current-exe) -I $src_dir -c $fail_script | complete })
         assert ($fail_res.exit_code != 0) "must fail when git init exits non-zero"
         assert ($fail_res.stderr | str contains "mock git failed")
+        assert equal (($ygg_home | path join "modules" "fail-git-mod" | path type)) null "must clean up newly created dir when git init fails"
     }
 }
 

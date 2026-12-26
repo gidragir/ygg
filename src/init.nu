@@ -8,12 +8,18 @@ const DEFAULT_GITIGNORE_ENTRIES = ["*local*", "*.db*", "*.sqlite*", "__pycache__
 
 const LINKS_TOML_STUB = "# Declarative links and 3-way synced copies for this module.
 # Examples:
-# \".config/app\" = { dest = \"~/.config/app\", mode = \"dir\" }
-# \"app.conf\" = { dest = \"~/.config/app/app.conf\", mode = \"copy\" }
+# \"app.conf\" = \"~/.config/app/app.conf\"
+# \".config/app\" = { target = \"~/.config/app\", mode = \"dir\" }
 #
 # [scope.windows]
-# \"app.conf\" = { dest = \"$APPDATA/app/app.conf\", mode = \"copy\" }
+# \"app.conf\" = \"$APPDATA/app/app.conf\"
 "
+
+const WIN_RESERVED_NAMES = [
+    "con", "prn", "aux", "nul",
+    "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]
 
 const PACKAGES_TOML_STUB = "# Declarative packages per manager for this module.
 # Examples:
@@ -163,7 +169,7 @@ def validate-module-name [name: string, modules_dir: string]: nothing -> nothing
     if ($name == "") {
         error make { msg: "Module name is required when using --in-modules" }
     }
-    if ($name == ".") or ($name == "..") or ($name != ($name | str trim)) {
+    if ($name == ".") or ($name == "..") or ($name != ($name | str trim)) or ($name | str ends-with ".") {
         error make { msg: $"Invalid module name '($name)'" }
     }
     if (has-wildcard $name) {
@@ -173,6 +179,10 @@ def validate-module-name [name: string, modules_dir: string]: nothing -> nothing
         if ($name | str contains $ch) {
             error make { msg: $"Invalid module name '($name)': contains forbidden path character" }
         }
+    }
+    let stem = ($name | split row "." | first | str lowercase)
+    if $stem in $WIN_RESERVED_NAMES {
+        error make { msg: $"Invalid module name '($name)': reserved Windows device name" }
     }
     let resolved_parent = ($modules_dir | path join $name | path expand -n | path dirname)
     if (normalize-case $resolved_parent) != (normalize-case ($modules_dir | path expand -n)) {
@@ -216,6 +226,92 @@ def write-if-missing [path: string, content: string]: nothing -> bool {
     $content | save -f $path
     print $"Created ($path)"
     true
+}
+
+def run-init-steps [
+    ygg_home: string,
+    mod_dir: string,
+    mod_name: string,
+    os_list: list<string>,
+    host_entry: record,
+    --git,
+    --register,
+    --templates,
+    --ai-skills
+]: nothing -> record<name: string, dir: string, created_files: list<string>, git_initialized: bool, registered: bool, dry_run: bool> {
+    mut created_files = []
+
+    let manifest_file = ($mod_dir | path join "ygg.toml")
+    let manifest_content = ({ name: $mod_name, os: $os_list, description: "" } | to toml)
+    if (write-if-missing $manifest_file $manifest_content) {
+        $created_files = ($created_files | append "ygg.toml")
+    }
+
+    let gitignore_file = ($mod_dir | path join ".gitignore")
+    let gitignore_existed = (($gitignore_file | path type) != null)
+    ensure-gitignore-entries $gitignore_file $DEFAULT_GITIGNORE_ENTRIES
+    if not $gitignore_existed {
+        print $"Created ($gitignore_file)"
+        $created_files = ($created_files | append ".gitignore")
+    }
+
+    if $templates {
+        if (write-if-missing ($mod_dir | path join "links.toml") $LINKS_TOML_STUB) {
+            $created_files = ($created_files | append "links.toml")
+        }
+        if (write-if-missing ($mod_dir | path join "packages.toml") $PACKAGES_TOML_STUB) {
+            $created_files = ($created_files | append "packages.toml")
+        }
+        if (write-if-missing ($mod_dir | path join "AGENTS.md") (agents-md-stub $mod_name)) {
+            $created_files = ($created_files | append "AGENTS.md")
+        }
+    }
+
+    if $ai_skills {
+        let ai_res = (scaffold-ai-skills $mod_dir)
+        if $ai_res.skill_created {
+            $created_files = ($created_files | append ".agents/skills/ygg-module/SKILL.md")
+        }
+    }
+
+    let git_initialized = if $git {
+        if (($mod_dir | path join ".git" | path type) != null) {
+            print $"Git repository already exists at ($mod_dir)"
+            false
+        } else {
+            let r = (^git -C $mod_dir init | complete)
+            if $r.exit_code != 0 {
+                let detail = ([$r.stderr, $r.stdout] | each { |s| $s | str trim } | where { |s| $s != "" } | str join " ")
+                error make { msg: $"git init failed in '($mod_dir)': ($detail)" }
+            }
+            print $"Initialized git repository in ($mod_dir)"
+            true
+        }
+    } else {
+        false
+    }
+
+    let registered = if $register {
+        let host_cfg = (load-host-config $ygg_home)
+        let cur_mods = ($host_cfg.modules? | default [])
+        if ($cur_mods | any { |m| ($m.name? | default "") == $mod_name }) {
+            error make { msg: $"Module '($mod_name)' is already registered in host.toml" }
+        }
+        save-host-config $ygg_home ($host_cfg | upsert modules ($cur_mods | append $host_entry))
+        print $"Registered '($mod_name)' in ($ygg_home | path join 'host.toml')"
+        true
+    } else {
+        false
+    }
+
+    {
+        name: $mod_name,
+        dir: $mod_dir,
+        created_files: $created_files,
+        git_initialized: $git_initialized,
+        registered: $registered,
+        dry_run: false,
+    }
 }
 
 # Initialize a new module directory with ygg.toml, .gitignore, and optional git/templates/skills/host registration.
@@ -324,89 +420,34 @@ export def init-module [
         }
     }
 
-    if $in_modules {
-        mkdir $mod_dir
-        print $"Created ($mod_dir)"
-    }
-
-    mut created_files = []
-
-    let manifest_file = ($mod_dir | path join "ygg.toml")
-    let manifest_content = ({ name: $mod_name, os: $os_list, description: "" } | to toml)
-    if (write-if-missing $manifest_file $manifest_content) {
-        $created_files = ($created_files | append "ygg.toml")
-    }
-
-    let gitignore_file = ($mod_dir | path join ".gitignore")
-    let gitignore_existed = (($gitignore_file | path type) != null)
-    ensure-gitignore-entries $gitignore_file $DEFAULT_GITIGNORE_ENTRIES
-    if not $gitignore_existed {
-        print $"Created ($gitignore_file)"
-        $created_files = ($created_files | append ".gitignore")
-    }
-
-    if $templates {
-        if (write-if-missing ($mod_dir | path join "links.toml") $LINKS_TOML_STUB) {
-            $created_files = ($created_files | append "links.toml")
-        }
-        if (write-if-missing ($mod_dir | path join "packages.toml") $PACKAGES_TOML_STUB) {
-            $created_files = ($created_files | append "packages.toml")
-        }
-        if (write-if-missing ($mod_dir | path join "AGENTS.md") (agents-md-stub $mod_name)) {
-            $created_files = ($created_files | append "AGENTS.md")
-        }
-    }
-
-    if $ai_skills {
-        let ai_res = (scaffold-ai-skills $mod_dir)
-        if $ai_res.skill_created {
-            $created_files = ($created_files | append ".agents/skills/ygg-module/SKILL.md")
-        }
-    }
-
-    let git_initialized = if $git {
-        if (($mod_dir | path join ".git" | path type) != null) {
-            print $"Git repository already exists at ($mod_dir)"
-            false
-        } else {
-            let r = (^git -C $mod_dir init | complete)
-            if $r.exit_code != 0 {
-                let detail = ([$r.stderr, $r.stdout] | each { |s| $s | str trim } | where { |s| $s != "" } | str join " ")
-                error make { msg: $"git init failed in '($mod_dir)': ($detail)" }
-            }
-            print $"Initialized git repository in ($mod_dir)"
-            true
-        }
+    let lock_file = if $register {
+        acquire-host-lock $ygg_home "init" --no-lock=$no_lock
     } else {
-        false
+        ""
     }
-
-    let registered = if $register {
-        let lock_file = (acquire-host-lock $ygg_home "init" --no-lock=$no_lock)
+    let res = (try {
+        if $register {
+            assert-module-unregistered $ygg_home $mod_name
+        }
+        if $in_modules and (($mod_dir | path type) != null) {
+            error make { msg: $"Target module directory already exists at '($mod_dir)'. Refusing to overwrite." }
+        }
+        if $in_modules {
+            mkdir $mod_dir
+            print $"Created ($mod_dir)"
+        }
         try {
-            let host_cfg = (load-host-config $ygg_home)
-            let cur_mods = ($host_cfg.modules? | default [])
-            if ($cur_mods | any { |m| ($m.name? | default "") == $mod_name }) {
-                error make { msg: $"Module '($mod_name)' is already registered in host.toml" }
-            }
-            save-host-config $ygg_home ($host_cfg | upsert modules ($cur_mods | append $host_entry))
-            release-host-lock $lock_file
+            run-init-steps $ygg_home $mod_dir $mod_name $os_list $host_entry --git=$git --register=$register --templates=$templates --ai-skills=$ai_skills
         } catch { |e|
-            release-host-lock $lock_file
+            if $in_modules and (($mod_dir | path type) != null) {
+                try { rm -rf $mod_dir } catch { }
+            }
             error make { msg: $e.msg }
         }
-        print $"Registered '($mod_name)' in ($ygg_home | path join 'host.toml')"
-        true
-    } else {
-        false
-    }
-
-    {
-        name: $mod_name,
-        dir: $mod_dir,
-        created_files: $created_files,
-        git_initialized: $git_initialized,
-        registered: $registered,
-        dry_run: false,
-    }
+    } catch { |e|
+        release-host-lock $lock_file
+        error make { msg: $e.msg }
+    })
+    release-host-lock $lock_file
+    $res
 }
