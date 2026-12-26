@@ -77,7 +77,18 @@ def quote-path-fish [v: string]: nothing -> string {
 
 # Read secret key/value record from a TOML file ([env] section or top-level keys)
 def secret-keys [p: string]: nothing -> record {
-    if not ($p | path exists) {
+    if ($p | str contains "*") or ($p | str contains "?") {
+        return {}
+    }
+    let pt = (try { $p | path type } catch { null })
+    let is_file = if ($pt == "file") {
+        true
+    } else if ($pt == "symlink") {
+        try { ($p | path expand | path type) == "file" } catch { false }
+    } else {
+        false
+    }
+    if not $is_file {
         return {}
     }
     let d = (try { open $p } catch { {} })

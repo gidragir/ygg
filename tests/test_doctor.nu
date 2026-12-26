@@ -986,6 +986,48 @@ export def test_doctor_windows_env_home_check [] {
     }
 }
 
+# regression: #11
+export def test_doctor_local_example_dir_and_git_skip [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
+            let src = (make-module $home "m" 'name = "m"
+os = ["linux", "windows", "macos"]
+[links.git]
+target = "~/.config/git"
+mode = "dir"
+')
+            mkdir ($src | path join "git" ".git")
+            "[user]\n" | save -f ($src | path join "git" "config")
+            "email = you@example.com\n" | save -f ($src | path join "git" "config-github.local.example")
+            "skip = true\n" | save -f ($src | path join "git" ".git" "internal.local.example")
+            write-host $home ["m"]
+            apply-all $home
+
+            let state_file = ($home | path join ".state" "state.json")
+            let state_before = (open --raw $state_file)
+            let rep = (run-doctor $home --sandbox $sb)
+            let locals = (rows-of $rep "local_example")
+            let expected = ($sb | path join ".config" "git" "config-github.local")
+            assert equal ($locals | length) 1 $"expected 1 local_example finding, got: ($locals)"
+            assert equal $locals.0.severity "warn"
+            assert equal $locals.0.target $expected
+            assert ($locals.0.detail | str contains "config-github.local.example")
+            assert ($locals.0.fix | str contains $expected)
+            assert equal (open --raw $state_file) $state_before
+
+            # doctor-fix must leave local_example findings untouched
+            let fixed = (doctor-fix $home $locals --sandbox $sb)
+            assert equal $fixed []
+
+            # Creating the counterpart clears the finding
+            "email = real@example.com\n" | save -f $expected
+            assert equal (rows-of (run-doctor $home --sandbox $sb) "local_example" | length) 0
+        }
+    }
+}
+
 # regression: #13
 export def test_doctor_git_identity_check [] {
     with-temp-ygg { |home|
@@ -1078,5 +1120,116 @@ export def test_doctor_shim_path_check [] {
             { check: "shim_path", severity: "warn", target: $custom_bin, detail: "", fix: "" }
         ]
         assert equal (doctor-fix $home $env_findings --sandbox $sb | length) 0
+    }
+}
+
+# regression: #11
+export def test_doctor_local_example_siblings_glob_root_and_rename [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
+            let src = (make-module $home "m" 'name = "m"
+os = ["linux", "windows", "macos"]
+[links]
+"git/*" = "~/.config/git"
+"app/settings.conf" = "~/.config/app/settings.conf"
+"sub/config" = "~/.subconfig"
+"gitconfig" = "~/.gitconfig"
+"zshrc" = "~/.zshrc"
+"foo.local.example" = "~/.config/bar.local.example"
+')
+            mkdir ($src | path join "git") ($src | path join "app") ($src | path join "sub")
+            "a\n" | save -f ($src | path join "git" "config")
+            "ex\n" | save -f ($src | path join "git" "config-github.local.example")
+            "s\n" | save -f ($src | path join "app" "settings.conf")
+            "ex\n" | save -f ($src | path join "app" "extra.local.example")
+            "sc\n" | save -f ($src | path join "sub" "config")
+            "ex\n" | save -f ($src | path join "sub" "config.local.example")
+            "g\n" | save -f ($src | path join "gitconfig")
+            "ex\n" | save -f ($src | path join "gitconfig.local.example")
+            "z\n" | save -f ($src | path join "zshrc")
+            "f\n" | save -f ($src | path join "foo.local.example")
+            write-host $home ["m"]
+            apply-all $home
+
+            let locals = (rows-of (run-doctor $home --sandbox $sb) "local_example")
+            let targets = ($locals | get target | each { |p| normalize-case $p } | sort)
+            let expected = ([
+                ($sb | path join ".config" "git" "config-github.local")
+                ($sb | path join ".config" "app" "extra.local")
+                ($sb | path join ".subconfig.local")
+                ($sb | path join ".gitconfig.local")
+                ($sb | path join ".config" "bar.local")
+            ] | each { |p| normalize-case $p } | sort)
+            assert equal $targets $expected $"unexpected local_example targets: ($locals)"
+            assert (not ($targets | any { |t| $t | str contains "zshrc" }))
+            assert ($locals | all { |r| $r.severity == "warn" })
+
+            # Fill one and verify only the remaining 4 are reported
+            "ok\n" | save -f ($sb | path join ".config" "app" "extra.local")
+            let remaining = (rows-of (run-doctor $home --sandbox $sb) "local_example")
+            assert equal ($remaining | length) 4
+        }
+    }
+}
+
+# regression: #11
+export def test_doctor_secrets_missing_file_is_read_only [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
+            let src = (make-module $home "m" 'name = "m"
+os = ["linux", "windows", "macos"]
+')
+            "[env]\nGITHUB_TOKEN = \"\"\nOPENAI_API_KEY = \"\"\n" | save -f ($src | path join "secrets.example.toml")
+            write-host $home ["m"]
+            let secrets = ($home | path join "secrets.toml")
+            assert (not ($secrets | path exists))
+
+            let sec = (rows-of (run-doctor $home --sandbox $sb) "secrets")
+            assert equal ($sec | length) 1
+            assert equal $sec.0.severity "warn"
+            assert equal $sec.0.target $secrets
+            assert ($sec.0.detail | str contains "GITHUB_TOKEN")
+            assert ($sec.0.detail | str contains "OPENAI_API_KEY")
+            assert ($sec.0.fix | str contains "create")
+            assert ($sec.0.fix | str contains $secrets)
+            # Read-only invariant: secrets.toml and .state must not be created
+            assert (not ($secrets | path exists))
+            assert (not ($home | path join ".state" | path exists))
+        }
+    }
+}
+
+# regression: #11
+export def test_doctor_secrets_handles_directory_named_secrets_toml [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
+            let m1 = (make-module $home "m1" 'name = "m1"
+os = ["linux", "windows", "macos"]
+')
+            let m2 = (make-module $home "m2" 'name = "m2"
+os = ["linux", "windows", "macos"]
+')
+            # Valid template + directory secrets.toml exercises secret-keys on a dir and clear fix guidance
+            "[env]\nAPI_KEY = \"\"\n" | save -f ($m1 | path join "secrets.example.toml")
+            # Directory template is safely ignored
+            mkdir ($m2 | path join "secrets.example.toml")
+            let secrets = ($home | path join "secrets.toml")
+            mkdir $secrets
+            write-host $home ["m1", "m2"]
+            let sec = (rows-of (run-doctor $home --sandbox $sb) "secrets")
+            assert equal ($sec | length) 1 $"expected 1 secrets finding, got: ($sec)"
+            assert equal $sec.0.severity "warn"
+            assert equal $sec.0.target $secrets
+            assert ($sec.0.detail | str contains "m1")
+            assert ($sec.0.detail | str contains "API_KEY")
+            assert ($sec.0.fix | str contains "replace")
+            assert ($sec.0.fix | str contains $secrets)
+        }
     }
 }
