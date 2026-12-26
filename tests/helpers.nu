@@ -1,6 +1,7 @@
 # tests/helpers.nu
 # Helper functions for ygg test suites
 use std/assert
+use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
 
 export def with-temp-ygg [action: closure]: nothing -> nothing {
     let tmp = if ($nu.os-info.family == "windows") {
@@ -137,4 +138,22 @@ export def assert-post-apply-invariants [
     }
     assert equal ($ygg_home | path join ".state" "host.lock" | path type) null "host.lock must be cleaned up after apply"
     assert equal ($ygg_home | path join ".state" "journal.json" | path type) null "journal.json must be cleaned up after apply"
+}
+
+export def assert-restricted [p: string]: nothing -> nothing {
+    if ($nu.os-info.family == "windows") {
+        let acl = (read-windows-acl $p)
+        assert $acl.ok $acl.err
+        assert (($acl.out | str trim) != "") "empty ACL output"
+        assert (not (is-windows-acl-insecure $acl.out)) $acl.out
+    } else {
+        assert equal (ls -l $p | get 0.mode) "rw-------"
+    }
+}
+
+export def prepend-path-env [bin_dir: string]: nothing -> record {
+    let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+    let raw = ($env | get $path_key)
+    let cur = if (($raw | describe) starts-with "list") { $raw | str join (char esep) } else { $raw | into string }
+    {} | insert $path_key ([$bin_dir, $cur] | str join (char esep))
 }

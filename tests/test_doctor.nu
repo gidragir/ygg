@@ -666,9 +666,11 @@ export def test_doctor_fix_leaves_foreign_dangling_links [] {
         with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
             let findings = (run-doctor $home --sandbox $sb)
             let f = ($findings | where check == "orphan_link")
-            assert equal ($f | where target == $foreign | get 0.owned) false
-            assert equal ($f | where target == $foreign | get 0.severity) "info"
-            assert equal ($f | where target == $owned | get 0.owned) true
+            let foreign_row = ($f | where { |r| (normalize-case $r.target) == (normalize-case $foreign) } | first)
+            let owned_row = ($f | where { |r| (normalize-case $r.target) == (normalize-case $owned) } | first)
+            assert equal $foreign_row.owned false
+            assert equal $foreign_row.severity "info"
+            assert equal $owned_row.owned true
             doctor-fix $home $findings --sandbox $sb | ignore
         }
         assert (is-link-or-junction $foreign)

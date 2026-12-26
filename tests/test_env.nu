@@ -3,25 +3,7 @@ use ../src/state.nu *
 use ../src/manifest.nu *
 use ../src/env.nu *
 use ../src/sdk.nu [export-secrets]
-use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
-use helpers.nu [with-temp-ygg, stat-mode, write-mock-cli]
-
-def assert-restricted [p: string]: nothing -> nothing {
-    if ($nu.os-info.family == "windows") {
-        let acl = (read-windows-acl $p)
-        assert $acl.ok $acl.err
-        assert (not (is-windows-acl-insecure $acl.out)) $acl.out
-    } else {
-        assert equal (ls -l $p | get 0.mode) "rw-------"
-    }
-}
-
-def prepend-path-env [bin_dir: string]: nothing -> record {
-    let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
-    let raw = ($env | get $path_key)
-    let cur = if (($raw | describe) starts-with "list") { $raw | str join (char esep) } else { $raw | into string }
-    {} | insert $path_key ([$bin_dir, $cur] | str join (char esep))
-}
+use helpers.nu [with-temp-ygg, stat-mode, write-mock-cli, assert-restricted, prepend-path-env]
 
 export def test_env_special_chars_escaping [] {
     with-temp-ygg { |home|

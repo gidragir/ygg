@@ -265,7 +265,7 @@ export def resolve-secret-value [raw: string]: nothing -> string {
                 }
                 error make { msg: $"Failed to resolve 1Password secret '($classified.ref)': ($err_msg)" }
             }
-            ($res.stdout | str trim -r -c "\r" | str trim -r -c "\n")
+            ($res.stdout | str replace --regex '[\r\n]+$' '')
         }
         "bw" => {
             let res = try {
@@ -281,7 +281,7 @@ export def resolve-secret-value [raw: string]: nothing -> string {
                 }
                 error make { msg: $"Failed to resolve Bitwarden secret '($classified.ref)': ($err_msg)" }
             }
-            ($res.stdout | str trim -r -c "\r" | str trim -r -c "\n")
+            ($res.stdout | str replace --regex '[\r\n]+$' '')
         }
         "pass" => {
             let res = try {
@@ -313,7 +313,7 @@ export def resolve-secret-value [raw: string]: nothing -> string {
                 }
                 error make { msg: $"Failed to resolve eval secret '($classified.ref)': ($err_msg)" }
             }
-            ($res.stdout | str trim -r -c "\r" | str trim -r -c "\n")
+            ($res.stdout | str replace --regex '[\r\n]+$' '')
         }
         _ => {
             $classified.ref
