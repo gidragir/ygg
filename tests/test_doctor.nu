@@ -1274,3 +1274,141 @@ export def test_doctor_retarget_is_pending_not_error [] {
         assert equal ($rep_after | where { |r| ($r.check in ["link", "link_pending"]) and ($r.target == $scripts) } | length) 0
     }
 }
+
+# regression: #12
+export def test_secrets_status_missing_is_read_only [] {
+    with-temp-ygg { |home|
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
+            let src = (make-module $home "m" 'name = "m"
+os = ["linux", "windows", "macos"]
+')
+            "[env]\nGITHUB_TOKEN = \"\"\nOPENAI_API_KEY = \"\"\n" | save -f ($src | path join "secrets.example.toml")
+            write-host $home ["m"]
+            let secrets = ($home | path join "secrets.toml")
+            assert (not ($secrets | path exists))
+
+            let st = (secrets-status $home)
+            assert equal $st.path $secrets
+            assert equal $st.exists false
+            assert equal $st.is_file false
+            assert equal $st.permissions_ok false
+            assert equal $st.permissions_status "missing"
+            assert equal $st.error ""
+            assert equal ($st.modules | length) 1
+            assert equal $st.modules.0.module "m"
+            assert equal ($st.modules.0.variables | length) 2
+            assert ($st.modules.0.variables | all { |v| ($v.status == "missing") and ($v.provider == "") })
+            assert (not ($secrets | path exists))
+            assert (not ($home | path join ".state" | path exists))
+        }
+    }
+}
+
+# regression: #12
+export def test_secrets_status_never_leaks_values_and_reports_providers [] {
+    with-temp-ygg { |home|
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        let sec_env_ovr = if $nu.os-info.family == "windows" {
+            { YGG_HOST_OS_OVERRIDE: $host_os_ovr, YGG_MOCK_WINDOWS_ICACLS_OUTPUT: "S-1-5-18|FullControl|Allow\nS-1-5-21-1-2-3-1001|FullControl|Allow" }
+        } else {
+            { YGG_HOST_OS_OVERRIDE: $host_os_ovr }
+        }
+        with-env $sec_env_ovr {
+            let src = (make-module $home "app" 'name = "app"
+os = ["linux", "windows", "macos"]
+')
+            "[env]\nLIT_KEY = \"\"\nOP_KEY = \"\"\nBW_KEY = \"\"\nPASS_KEY = \"\"\nEVAL_KEY = \"\"\nEMPTY_KEY = \"\"\nMISSING_KEY = \"\"\n" | save -f ($src | path join "secrets.example.toml")
+            write-host $home ["app"]
+
+            let secrets = ($home | path join "secrets.toml")
+            let content = "[env]\nLIT_KEY = \"SUPER_SECRET_VALUE_999\"\nOP_KEY = \"op://vault/item/field\"\nBW_KEY = \"bw://my-item/password\"\nPASS_KEY = \"pass:service/tok\"\nEVAL_KEY = \"eval:echo secret_eval\"\nEMPTY_KEY = \"\"\nEXTRA_KEY = \"EXTRA_SECRET_888\"\n"
+            $content | save -f $secrets
+            if $nu.os-info.family != "windows" {
+                ^chmod 600 $secrets | complete | ignore
+            }
+
+            let st = (secrets-status $home)
+            assert equal $st.exists true
+            assert equal $st.is_file true
+            assert equal $st.permissions_ok true
+            assert equal $st.permissions_status "ok"
+            assert equal $st.error ""
+            assert equal ($st.modules | length) 1
+
+            let vars = ($st.modules.0.variables | reduce -f {} { |it, acc| $acc | upsert $it.key $it })
+            assert equal $vars.LIT_KEY { key: "LIT_KEY", status: "set", provider: "literal" }
+            assert equal $vars.OP_KEY { key: "OP_KEY", status: "set", provider: "op" }
+            assert equal $vars.BW_KEY { key: "BW_KEY", status: "set", provider: "bw" }
+            assert equal $vars.PASS_KEY { key: "PASS_KEY", status: "set", provider: "pass" }
+            assert equal $vars.EVAL_KEY { key: "EVAL_KEY", status: "set", provider: "eval" }
+            assert equal $vars.EMPTY_KEY { key: "EMPTY_KEY", status: "missing", provider: "" }
+            assert equal $vars.MISSING_KEY { key: "MISSING_KEY", status: "missing", provider: "" }
+
+            let extra = ($st.defined_keys | where key == "EXTRA_KEY")
+            assert equal $extra [{ key: "EXTRA_KEY", status: "set", provider: "literal" }]
+
+            let serialized = ($st | to json --raw)
+            for forbidden in ["SUPER_SECRET_VALUE_999", "op://vault/item/field", "bw://my-item/password", "service/tok", "secret_eval", "EXTRA_SECRET_888"] {
+                assert (not ($serialized | str contains $forbidden)) $"secret value leaked: ($forbidden)"
+            }
+        }
+    }
+}
+
+# regression: #12
+export def test_secrets_status_detects_insecure_perms_and_windows_acl [] {
+    with-temp-ygg { |home|
+        let secrets = ($home | path join "secrets.toml")
+        "[env]\nK = \"val\"\n" | save -f $secrets
+        write-host $home []
+
+        if $nu.os-info.family != "windows" {
+            ^chmod 644 $secrets | complete | ignore
+            with-env { YGG_HOST_OS_OVERRIDE: "cachyos" } {
+                let st_bad = (secrets-status $home)
+                assert equal $st_bad.permissions_ok false
+                assert equal $st_bad.permissions_status "insecure"
+            }
+            ^chmod 600 $secrets | complete | ignore
+        }
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_WINDOWS_INSECURE_ACL: "1" } {
+            let st_win_bad = (secrets-status $home)
+            assert equal $st_win_bad.permissions_ok false
+            assert equal $st_win_bad.permissions_status "insecure"
+        }
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_WINDOWS_ICACLS_OUTPUT: "S-1-5-18|FullControl|Allow\nS-1-5-21-1-2-3-1001|FullControl|Allow" } {
+            let st_win_ok = (secrets-status $home)
+            assert equal $st_win_ok.permissions_ok true
+            assert equal $st_win_ok.permissions_status "ok"
+        }
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_WINDOWS_ACL_FAIL: "1" } {
+            let st_win_fail = (secrets-status $home)
+            assert equal $st_win_fail.permissions_ok false
+            assert equal $st_win_fail.permissions_status "unreadable"
+        }
+    }
+}
+
+# regression: #12
+export def test_secrets_status_non_file_and_broken_host_toml [] {
+    with-temp-ygg { |home|
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
+            let secrets = ($home | path join "secrets.toml")
+            mkdir $secrets
+            "[[modules\nbroken" | save -f ($home | path join "host.toml")
+
+            let st = (secrets-status $home)
+            assert equal $st.exists true
+            assert equal $st.is_file false
+            assert equal $st.permissions_ok false
+            assert equal $st.permissions_status "not_a_file"
+            assert ($st.error != "")
+            assert equal $st.modules []
+        }
+    }
+}

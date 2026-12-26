@@ -1,7 +1,7 @@
 # src/env.nu
 # Yggdrasil configuration manager — Environment, Aliases & Secrets Compiler
 
-use state.nu [detect-host-os, expand-target-path, restrict-file-access, atomic-save]
+use state.nu [detect-host-os, expand-target-path, restrict-file-access, atomic-save, has-wildcard]
 use manifest.nu [load-host-config]
 
 # Format consolidated PowerShell script to update Windows User Environment (HKCU\Environment)
@@ -76,8 +76,8 @@ def quote-path-fish [v: string]: nothing -> string {
 }
 
 # Read secret key/value record from a TOML file ([env] section or top-level keys)
-def secret-keys [p: string]: nothing -> record {
-    if ($p | str contains "*") or ($p | str contains "?") {
+export def secret-keys [p: string]: nothing -> record {
+    if (has-wildcard $p) {
         return {}
     }
     let pt = (try { $p | path type } catch { null })
@@ -101,7 +101,19 @@ export def missing-secret-keys [template: string, secrets: string]: nothing -> l
     let have = (secret-keys $secrets)
     secret-keys $template
     | columns
-    | where { |k| (($have | get -o $k | default "") | into string) == "" }
+    | where { |k|
+        let v = ($have | get -o $k)
+        if ($v == null) {
+            true
+        } else {
+            let d = ($v | describe)
+            if ($d starts-with "record") or ($d starts-with "table") or ($d starts-with "list") {
+                true
+            } else {
+                ($v | into string) == ""
+            }
+        }
+    }
 }
 
 # Classify secret value by URI scheme prefix (RFC-041)
