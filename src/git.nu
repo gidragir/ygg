@@ -843,7 +843,7 @@ def build-ygg-lock-data [ygg_home: string, modules: list<record>]: nothing -> re
             continue
         }
 
-        let remote_res = (^git -C $mod_dir config --get remote.origin.url | complete)
+        let remote_res = (^git -C $mod_dir remote get-url origin | complete)
         let source = if $remote_res.exit_code == 0 {
             $remote_res.stdout | str trim
         } else {

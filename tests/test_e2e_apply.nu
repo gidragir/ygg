@@ -587,6 +587,50 @@ export def test_cli_ygg_apply_locked_and_lockfile [] {
     }
 }
 
+# regression: #20
+export def test_cli_apply_syncs_local_module_origin_to_lockfile [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        mkdir $sb
+        let mod_dir = ($home | path join "modules" "local-mod")
+        mkdir $mod_dir
+        let git_c = [-c user.email=t@t.local -c user.name=Tester]
+        ^git -C $mod_dir init -q | complete | ignore
+        "name = 'local-mod'\nos = ['linux', 'cachyos', 'windows', 'macos']\n" | save -f ($mod_dir | path join "ygg.toml")
+        ^git -C $mod_dir add . | complete | ignore
+        ^git ...$git_c -C $mod_dir commit -q -m "init" | complete | ignore
+        let c1 = (^git -C $mod_dir rev-parse HEAD | str trim)
+
+        "[[modules]]\nname = 'local-mod'\n" | save -f ($home | path join "host.toml")
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let lock_path = ($home | path join "ygg.lock")
+
+        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: "linux" } {
+            # 1. apply records local git module with empty source and current commit
+            let a1 = (^nu $ygg_bin apply --sandbox $sb | complete)
+            assert equal $a1.exit_code 0 $a1.stderr
+            let l1 = (open --raw $lock_path | str replace --all "\r\n" "\n" | from toml)
+            let m1 = ($l1.modules | where name == "local-mod" | first)
+            assert equal $m1.source ""
+            assert equal $m1.commit $c1
+
+            # 2. Add origin later (no ygg add / ygg update) and re-apply
+            let origin_url = "https://example.com/org/local-mod.git"
+            ^git -C $mod_dir remote add origin $origin_url | complete | ignore
+            let a2 = (^nu $ygg_bin apply --sandbox $sb | complete)
+            assert equal $a2.exit_code 0 $a2.stderr
+            let l2 = (open --raw $lock_path | str replace --all "\r\n" "\n" | from toml)
+            let m2 = ($l2.modules | where name == "local-mod" | first)
+            assert equal $m2.source $origin_url
+            assert equal $m2.commit $c1
+
+            # 3. apply --locked passes with synced lockfile
+            let a3 = (^nu $ygg_bin apply --locked --sandbox $sb | complete)
+            assert equal $a3.exit_code 0 $a3.stderr
+        }
+    }
+}
+
 export def test_dry_run_skips_setup_unless_dry_run_safe [] {
     with-temp-ygg { |home|
         let sb = ($home | path join "sb"); mkdir $sb

@@ -1420,6 +1420,56 @@ export def test_ygg_lock_is_deterministic_and_detects_dirty [] {
     }
 }
 
+# regression: #20
+export def test_ygg_lock_syncs_local_module_origin_and_insteadof [] {
+    with-temp-ygg { |home|
+        let o = (make-origin $home)
+        let remote_mod = ($home | path join "modules" "remote-mod")
+        let local_mod = ($home | path join "modules" "local-mod")
+        mkdir $local_mod
+        ^git clone -q $o.origin $remote_mod | complete | ignore
+
+        let git_c = [-c user.email=t@t.local -c user.name=Tester]
+        ^git -C $local_mod init -q | complete | ignore
+        "name = 'local-mod'\nos = ['linux']\n" | save -f ($local_mod | path join "ygg.toml")
+        ^git -C $local_mod add . | complete | ignore
+        ^git ...$git_c -C $local_mod commit -q -m "local init" | complete | ignore
+        let c1 = (^git -C $local_mod rev-parse HEAD | str trim)
+
+        let plan = {
+            modules: [
+                { name: "remote-mod", dir: $remote_mod, pin: true },
+                { name: "local-mod", dir: $local_mod }
+            ]
+        }
+
+        # Initially local-mod has no origin; both modules are locked and remote-mod keeps its metadata
+        let lock1 = (generate-ygg-lock $home $plan)
+        let local1 = ($lock1.modules | where name == "local-mod" | first)
+        let remote1 = ($lock1.modules | where name == "remote-mod" | first)
+        assert equal $local1.source ""
+        assert equal $local1.commit $c1
+        assert equal $remote1.source $o.origin
+        assert equal $remote1.commit $o.second
+
+        # Add origin later using an insteadOf alias; lock records effective `git remote get-url origin`
+        ^git -C $local_mod config "url.https://example.com/.insteadOf" "ex:" | complete | ignore
+        ^git -C $local_mod remote add origin "ex:user/local-mod.git" | complete | ignore
+        let lock2 = (generate-ygg-lock $home $plan)
+        let local2 = ($lock2.modules | where name == "local-mod" | first)
+        let remote2 = ($lock2.modules | where name == "remote-mod" | first)
+        assert equal $local2.source "https://example.com/user/local-mod.git"
+        assert equal $local2.commit $c1
+        assert equal $remote2.source $o.origin
+        assert equal $remote2.commit $o.second
+
+        # Disk lockfile matches updated source even with unchanged commit
+        let disk = (open --raw ($home | path join "ygg.lock") | str replace --all "\r\n" "\n" | from toml)
+        assert equal (($disk.modules | where name == "local-mod" | first).source) "https://example.com/user/local-mod.git"
+        assert equal (verify-ygg-lock $home $plan) []
+    }
+}
+
 export def test_update_honors_rev_pin_cli [] {
     with-temp-ygg { |home|
         let o = (make-origin $home)
