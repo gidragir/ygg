@@ -576,3 +576,77 @@ export def test_acquire_host_lock_reports_hard_link_failure [] {
         assert (not ($err | str contains "stale lock")) $"Should not blame stale lock: ($err)"
     }
 }
+
+# regression: #56
+export def test_save_state_noop_and_journal_bak_snapshot [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let bak = ($home | path join ".state" "state.json.bak")
+        let s1 = { links: {}, copies: {}, hashes: { a: "1" }, packages: {}, acks: {}, containers: [] }
+        save-state $home $s1
+        assert (not ($bak | path exists))
+        # Saving identical state must be a no-op and must not create state.json.bak
+        save-state $home $s1
+        assert (not ($bak | path exists))
+
+        # Starting a journal snapshots state.json.bak once before mutations
+        begin-journal-transaction $home { modules: [] } | ignore
+        assert ($bak | path exists)
+        assert equal (open --raw $bak | from json).hashes.a "1"
+
+        # Multiple phase saves during the active journal must NOT overwrite state.json.bak
+        save-state $home ($s1 | upsert hashes { a: "2" })
+        save-state $home ($s1 | upsert hashes { a: "3" })
+        assert equal (open --raw $bak | from json).hashes.a "1"
+
+        # After commit, standalone save-state resumes rotating state.json.bak
+        commit-journal-transaction $home
+        save-state $home ($s1 | upsert hashes { a: "4" })
+        assert equal (open --raw $bak | from json).hashes.a "3"
+    }
+}
+
+# regression: #56
+export def test_journal_restricts_once_and_skips_record_step_icacls [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let bin_dir = ($home | path join "mock-bin")
+        let log_file = ($home | path join "icacls.log")
+        let sh_body = "echo call >> \"$YGG_MOCK_ICACLS_LOG\"\nexit 0"
+        let cmd_body = "echo call>>\"%YGG_MOCK_ICACLS_LOG%\"\r\nexit /b 0"
+        write-mock-cli $bin_dir "icacls" $sh_body $cmd_body
+        write-mock-cli $bin_dir "icacls.exe" $sh_body $cmd_body
+        let src_dir = ($env.FILE_PWD | path join ".." "src" | path expand)
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+        let sub_path = ($env | get $path_key | prepend $bin_dir | str join (char esep))
+        let script = (
+            "use state.nu [begin-journal-transaction, record-journal-step, fail-journal-transaction]; "
+            + "begin-journal-transaction $env.YGG_HOME { modules: [] } | ignore; "
+            + "let c1 = (if ($env.YGG_MOCK_ICACLS_LOG | path exists) { open --raw $env.YGG_MOCK_ICACLS_LOG | lines | length } else { 0 }); "
+            + "record-journal-step $env.YGG_HOME 'packages' 'IN_PROGRESS'; "
+            + "record-journal-step $env.YGG_HOME 'packages' 'COMMITTED'; "
+            + "record-journal-step $env.YGG_HOME 'links' 'IN_PROGRESS'; "
+            + "let c2 = (if ($env.YGG_MOCK_ICACLS_LOG | path exists) { open --raw $env.YGG_MOCK_ICACLS_LOG | lines | length } else { 0 }); "
+            + "fail-journal-transaction $env.YGG_HOME 'boom'; "
+            + "let c3 = (if ($env.YGG_MOCK_ICACLS_LOG | path exists) { open --raw $env.YGG_MOCK_ICACLS_LOG | lines | length } else { 0 }); "
+            + "{ begin: $c1, after_steps: $c2, after_fail: $c3 } | to json --raw"
+        )
+        let env_map = ({ YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_ICACLS_LOG: $log_file } | insert $path_key $sub_path)
+        let r = (with-env $env_map { ^($nu.current-exe) -I $src_dir -c $script | complete })
+        assert equal $r.exit_code 0 $"child failed: ($r.stderr)"
+        let counts = ($r.stdout | from json)
+        assert equal $counts.begin 1 $"expected 1 icacls call in begin-journal-transaction, got ($counts)"
+        assert equal $counts.after_steps 1 $"expected 0 icacls calls in record-journal-step, got ($counts)"
+        assert equal $counts.after_fail 2 $"expected 1 icacls call in fail-journal-transaction, got ($counts)"
+    }
+}
+
+# regression: #56
+export def test_resolve_documents_dir_uses_env_cache [] {
+    with-temp-ygg { |home|
+        let docs = ($home | path join "CustomDocs")
+        with-env { YGG_DOCUMENTS_DIR: $docs } {
+            assert equal (resolve-documents-dir) $docs
+        }
+    }
+}

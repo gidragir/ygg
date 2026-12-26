@@ -7,7 +7,7 @@
 # module directories, private files). Module-specific private files are declared by modules themselves
 # in `[doctor] private_files` of their manifest.
 
-use state.nu [load-state, save-state, expand-target-path, check-pending-journal, fs-windows, to-win32-path, restrict-file-access]
+use state.nu [load-state, save-state, expand-target-path, resolve-documents-dir, check-pending-journal, fs-windows, to-win32-path, restrict-file-access]
 use manifest.nu [load-host-config, resolve-effective-plan]
 use link.nu [resolve-link-targets, compute-link-ops, is-link-or-junction, link-literal-target, normalize-case, remove-link-only]
 use env.nu [missing-secret-keys, classify-secret-value, load-secrets-env]
@@ -150,37 +150,56 @@ export def select-powershell [has_pwsh: bool, has_winps: bool]: nothing -> recor
     }
 }
 
-# Read ACL of a file as "SID|Rights|Type" lines via PowerShell; ok=false when it cannot be read
+# Read ACL of a single file as "SID|Rights|Type" lines via PowerShell; ok=false when it cannot be read
 export def read-windows-acl [path: string]: nothing -> record<ok: bool, out: string, err: string> {
+    let win = (to-win32-path $path)
+    read-windows-acls [$win] | get -o $win | default { ok: false, out: "", err: "missing from batch ACL output" }
+}
+
+# Batch-read ACLs for all candidate paths in a single PowerShell invocation (ADR-04).
+# Returns a record mapping each Win32 path to { ok: bool, out: string, err: string }.
+def read-windows-acls [win_paths: list<string>]: nothing -> record {
+    if ($win_paths | is-empty) {
+        return {}
+    }
+    let fail_all = { |err: string|
+        $win_paths | reduce -f {} { |p, acc| $acc | upsert $p { ok: false, out: "", err: $err } }
+    }
     if (($env.YGG_MOCK_WINDOWS_ACL_FAIL? | default "") == "1") {
-        return { ok: false, out: "", err: "" }
+        return (do $fail_all "")
     }
     let sel = (select-powershell (which pwsh | is-not-empty) (which powershell.exe | is-not-empty))
     if $sel.bin == "" {
-        return { ok: false, out: "", err: "PowerShell not found" }
+        return (do $fail_all "PowerShell not found")
     }
-    let script = "$p = $env:YGG_ACL_PATH; (Get-Acl -LiteralPath $p).Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value + '|' + $_.FileSystemRights + '|' + $_.AccessControlType }"
-    let win = (to-win32-path $path)
+    let script = "$paths = @(ConvertFrom-Json $env:YGG_ACL_PATHS); $out = @{}; foreach ($p in $paths) { try { $lines = (Get-Acl -LiteralPath $p).Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value + '|' + $_.FileSystemRights + '|' + $_.AccessControlType }; $out[$p] = @{ ok = $true; out = ($lines -join \"`n\"); err = '' } } catch { $out[$p] = @{ ok = $false; out = ''; err = $_.Exception.Message } } }; $out | ConvertTo-Json -Compress -Depth 3"
+    let paths_json = ($win_paths | to json --raw)
     let r = (try {
         do {
             if $sel.hide_module_path { hide-env -i PSModulePath }
-            with-env { YGG_ACL_PATH: $win } { ^($sel.bin) -NoProfile -NonInteractive -Command $script | complete }
+            with-env { YGG_ACL_PATHS: $paths_json } { ^($sel.bin) -NoProfile -NonInteractive -Command $script | complete }
         }
     } catch { |e| { exit_code: 1, stdout: "", stderr: $e.msg } })
     if $r.exit_code != 0 {
         let first_err = ($r.stderr | lines | where { |l| ($l | str trim) != "" } | get -o 0 | default "" | str trim)
-        { ok: false, out: "", err: $first_err }
-    } else {
-        { ok: true, out: $r.stdout, err: "" }
+        return (do $fail_all $first_err)
     }
+    let parsed = (try { $r.stdout | from json } catch { null })
+    if ($parsed == null) or (not (($parsed | describe) starts-with "record")) {
+        return (do $fail_all "invalid JSON from PowerShell ACL batch")
+    }
+    $parsed
 }
 
 # perm: private files must not be accessible by group/others (Unix) or Users/Everyone (Windows RFC-035)
 export def check-perms [ygg_home: string, plan: record, sb: string]: nothing -> list<record> {
     let is_windows = (fs-windows)
-    let private = ($plan.modules? | default [] | each { |m|
-        to-list ($m.manifest?.doctor?.private_files? | default []) | each { |p| expand-target-path $p --sandbox $sb }
-    } | flatten)
+    mut private = []
+    for m in ($plan.modules? | default []) {
+        for p in (to-list ($m.manifest?.doctor?.private_files? | default [])) {
+            $private = ($private | append (expand-target-path $p --sandbox $sb))
+        }
+    }
     let files = if $is_windows {
         let env_dir = ($ygg_home | path join ".state" "env")
         let env_files = (try { ls -a $env_dir | where { |it| $it.type == "file" and (($it.name | path basename) | str starts-with "env.") } | get name } catch { [] })
@@ -199,7 +218,7 @@ export def check-perms [ygg_home: string, plan: record, sb: string]: nothing -> 
         | append $private
         | uniq
     }
-    mut rows = []
+    mut existing = []
     for f in $files {
         if not ($f | path exists) {
             continue
@@ -208,9 +227,23 @@ export def check-perms [ygg_home: string, plan: record, sb: string]: nothing -> 
         if (($real | path type) != "file") {
             continue
         }
+        $existing = ($existing | append { orig: $f, real: $real, win: (if $is_windows { to-win32-path $real } else { "" }) })
+    }
+    if ($existing | is-empty) {
+        return []
+    }
+    let mock_insecure = (($env.YGG_MOCK_WINDOWS_INSECURE_ACL? | default "") == "1")
+    let mock_output = ($env.YGG_MOCK_WINDOWS_ICACLS_OUTPUT? | default "")
+    let acl_map = if $is_windows and (not $mock_insecure) and ($mock_output == "") {
+        read-windows-acls ($existing | get win | uniq)
+    } else {
+        {}
+    }
+    mut rows = []
+    for item in $existing {
+        let f = $item.orig
+        let real = $item.real
         if $is_windows {
-            let mock_insecure = (($env.YGG_MOCK_WINDOWS_INSECURE_ACL? | default "") == "1")
-            let mock_output = ($env.YGG_MOCK_WINDOWS_ICACLS_OUTPUT? | default "")
             mut unreadable = false
             mut unreadable_err = ""
             let is_insecure = if $mock_insecure {
@@ -218,10 +251,10 @@ export def check-perms [ygg_home: string, plan: record, sb: string]: nothing -> 
             } else if ($mock_output != "") {
                 is-windows-acl-insecure $mock_output
             } else {
-                let acl = (read-windows-acl $real)
+                let acl = ($acl_map | get -o $item.win | default { ok: false, out: "", err: "missing from batch ACL output" })
                 $unreadable = (not $acl.ok)
-                $unreadable_err = $acl.err
-                is-windows-acl-insecure $acl.out
+                $unreadable_err = ($acl.err? | default "")
+                is-windows-acl-insecure ($acl.out? | default "")
             }
             if $unreadable {
                 let msg = "cannot read Windows ACL (PowerShell failed or unavailable)" + (if $unreadable_err != "" { $": ($unreadable_err)" } else { "" })
@@ -460,31 +493,38 @@ export def run-doctor [
         { host_modules: $names, plan: $empty_plan, err: $e.msg }
     })
     let plan = $loaded.plan
-    let resolved = (resolve-link-targets $plan --sandbox $sb)
-    let targets = ($resolved.targets? | default [])
-    let ops = (compute-link-ops $ygg_home $resolved --sandbox $sb)
-
-    let plan_rows = if ($loaded.err != "") {
-        [(finding "plan" "error" ($ygg_home | path join "host.toml") $loaded.err "fix host.toml or the module manifest")]
+    let docs_env = if ($nu.os-info.family == "windows") and ($sb == "") and (($env.YGG_DOCUMENTS_DIR? | default "") == "") and (($plan | to json --raw) | str contains "$DOCUMENTS") {
+        { YGG_DOCUMENTS_DIR: (resolve-documents-dir) }
     } else {
-        []
+        {}
     }
+    with-env $docs_env {
+        let resolved = (resolve-link-targets $plan --sandbox $sb)
+        let targets = ($resolved.targets? | default [])
+        let ops = (compute-link-ops $ygg_home $resolved --sandbox $sb)
 
-    [
-        $plan_rows
-        (check-links $ops)
-        (check-orphan-links $state $targets $sb ([$ygg_home] | append ($plan.modules | each { |m| $m.dir? | default "" } | where { |d| $d != "" }) | append ($loaded.host_modules | each { |n| $ygg_home | path join "modules" $n })))
-        (check-state-orphans $state $loaded.host_modules)
-        (check-sync $state)
-        (check-perms $ygg_home $plan $sb)
-        (check-tools $plan)
-        (check-collisions $resolved)
-        (check-shadow $ygg_home $targets ($state.acks | get -o shadow | default []))
-        (check-secrets $ygg_home $plan)
-        (check-canonical $plan $targets)
-        (check-journal $ygg_home)
-        (check-containers $plan $state --sandbox $sb)
-    ] | flatten
+        let plan_rows = if ($loaded.err != "") {
+            [(finding "plan" "error" ($ygg_home | path join "host.toml") $loaded.err "fix host.toml or the module manifest")]
+        } else {
+            []
+        }
+
+        [
+            $plan_rows
+            (check-links $ops)
+            (check-orphan-links $state $targets $sb ([$ygg_home] | append ($plan.modules | each { |m| $m.dir? | default "" } | where { |d| $d != "" }) | append ($loaded.host_modules | each { |n| $ygg_home | path join "modules" $n })))
+            (check-state-orphans $state $loaded.host_modules)
+            (check-sync $state)
+            (check-perms $ygg_home $plan $sb)
+            (check-tools $plan)
+            (check-collisions $resolved)
+            (check-shadow $ygg_home $targets ($state.acks | get -o shadow | default []))
+            (check-secrets $ygg_home $plan)
+            (check-canonical $plan $targets)
+            (check-journal $ygg_home)
+            (check-containers $plan $state --sandbox $sb)
+        ] | flatten
+    }
 }
 
 # Automatically resolve deterministic safe findings (RFC-038).
