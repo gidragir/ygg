@@ -1245,6 +1245,8 @@ with tarfile.open(out, 'w:gz') as tf:
 with zipfile.ZipFile(sys.argv[1], 'w') as zf:
     zf.writestr('ok.txt', b'hi')
     si = zipfile.ZipInfo('escape')
+    # create_system=3 (UNIX) is required so libarchive/bsdtar honors S_IFLNK on Windows too
+    si.create_system = 3
     si.external_attr = (0o120777 << 16)
     zf.writestr(si, '/etc/passwd')
 "
