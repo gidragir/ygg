@@ -149,7 +149,7 @@ export def validate-secret-providers [ygg_home: string]: nothing -> list<string>
     }
     let kinds = ($sec_env
         | values
-        | where { |v| not (($v | describe) starts-with "record") and not (($v | describe) starts-with "table") }
+        | where { |v| not (($v | describe) starts-with "record") and not (($v | describe) starts-with "table") and not (($v | describe) starts-with "list") }
         | each { |v| (classify-secret-value ($v | into string)).kind }
         | uniq
     )

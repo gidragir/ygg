@@ -8,11 +8,11 @@ const DEFAULT_GITIGNORE_ENTRIES = ["*local*", "*.db*", "*.sqlite*", "__pycache__
 
 const LINKS_TOML_STUB = "# Declarative links and 3-way synced copies for this module.
 # Examples:
-# \"app.conf\" = \"~/.config/app/app.conf\"
+# \"tool.conf\" = \"~/.config/tool/tool.conf\"
 # \".config/app\" = { target = \"~/.config/app\", mode = \"dir\" }
 #
 # [scope.windows]
-# \"app.conf\" = \"$APPDATA/app/app.conf\"
+# \"tool.conf\" = \"$APPDATA/tool/tool.conf\"
 "
 
 const WIN_RESERVED_NAMES = [

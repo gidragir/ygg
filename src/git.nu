@@ -814,6 +814,15 @@ export def list-module-versions [
     }
 }
 
+# Strip embedded HTTP/HTTPS credentials (user:pass@ or token@) before persisting remote URLs in lockfiles.
+def sanitize-remote-url [url: string]: nothing -> string {
+    if ($url | str starts-with "https://") or ($url | str starts-with "http://") {
+        $url | str replace --regex '^(https?://)[^/@]+@' '$1'
+    } else {
+        $url
+    }
+}
+
 # Build lock data record ({ version: 1, modules: [...] }) from plan or host.toml module entries
 def build-ygg-lock-data [ygg_home: string, modules: list<record>]: nothing -> record {
     mut locked_mods = []
@@ -845,7 +854,7 @@ def build-ygg-lock-data [ygg_home: string, modules: list<record>]: nothing -> re
 
         let remote_res = (^git -C $mod_dir remote get-url origin | complete)
         let source = if $remote_res.exit_code == 0 {
-            $remote_res.stdout | str trim
+            sanitize-remote-url ($remote_res.stdout | str trim)
         } else {
             ""
         }

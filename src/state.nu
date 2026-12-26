@@ -441,6 +441,22 @@ export def has-wildcard [p: string]: nothing -> bool {
     ($p | str contains "*") or ($p | str contains "?")
 }
 
+# Return the directory path (expanding symlinks), or "" when missing, wildcarded, or not a directory.
+export def resolve-dir-path [p: string]: nothing -> string {
+    if (has-wildcard $p) {
+        return ""
+    }
+    let pt = (try { $p | path type } catch { null })
+    if ($pt == "dir") {
+        $p
+    } else if ($pt == "symlink") {
+        let real = (try { $p | path expand } catch { "" })
+        if ($real != "") and (try { ($real | path type) == "dir" } catch { false }) { $real } else { "" }
+    } else {
+        ""
+    }
+}
+
 # Convert a path to Windows form for cmd.exe arguments. Uses `path expand -n` so
 # symlinks are NOT resolved to their targets (Zero-Data-Loss for del/rmdir).
 export def to-win32-path [p: string]: nothing -> string {

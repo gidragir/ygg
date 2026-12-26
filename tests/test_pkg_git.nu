@@ -1423,50 +1423,94 @@ export def test_ygg_lock_is_deterministic_and_detects_dirty [] {
 # regression: #20
 export def test_ygg_lock_syncs_local_module_origin_and_insteadof [] {
     with-temp-ygg { |home|
-        let o = (make-origin $home)
-        let remote_mod = ($home | path join "modules" "remote-mod")
-        let local_mod = ($home | path join "modules" "local-mod")
-        mkdir $local_mod
-        ^git clone -q $o.origin $remote_mod | complete | ignore
+        let empty_cfg = ($home | path join ".gitconfig-empty")
+        "" | save -f $empty_cfg
+        with-env { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: $empty_cfg } {
+            let o = (make-origin $home)
+            let remote_mod = ($home | path join "modules" "remote-mod")
+            let local_mod = ($home | path join "modules" "local-mod")
+            mkdir $local_mod
+            ^git clone -q $o.origin $remote_mod | complete | ignore
 
-        let git_c = [-c user.email=t@t.local -c user.name=Tester]
-        ^git -C $local_mod init -q | complete | ignore
-        "name = 'local-mod'\nos = ['linux']\n" | save -f ($local_mod | path join "ygg.toml")
-        ^git -C $local_mod add . | complete | ignore
-        ^git ...$git_c -C $local_mod commit -q -m "local init" | complete | ignore
-        let c1 = (^git -C $local_mod rev-parse HEAD | str trim)
+            let git_c = [-c user.email=t@t.local -c user.name=Tester]
+            ^git -C $local_mod init -q | complete | ignore
+            "name = 'local-mod'\nos = ['linux']\n" | save -f ($local_mod | path join "ygg.toml")
+            ^git -C $local_mod add . | complete | ignore
+            ^git ...$git_c -C $local_mod commit -q -m "local init" | complete | ignore
+            let c1 = (^git -C $local_mod rev-parse HEAD | str trim)
 
-        let plan = {
-            modules: [
-                { name: "remote-mod", dir: $remote_mod, pin: true },
-                { name: "local-mod", dir: $local_mod }
-            ]
+            let plan = {
+                modules: [
+                    { name: "remote-mod", dir: $remote_mod, pin: true },
+                    { name: "local-mod", dir: $local_mod }
+                ]
+            }
+
+            # Initially local-mod has no origin; both modules are locked and remote-mod keeps its metadata
+            let lock1 = (generate-ygg-lock $home $plan)
+            let local1 = ($lock1.modules | where name == "local-mod" | first)
+            let remote1 = ($lock1.modules | where name == "remote-mod" | first)
+            assert equal $local1.source ""
+            assert equal $local1.commit $c1
+            assert equal $remote1.source $o.origin
+            assert equal $remote1.commit $o.second
+
+            # Add origin later using an insteadOf alias; lock records effective `git remote get-url origin`
+            ^git -C $local_mod config "url.https://example.com/.insteadOf" "ex:" | complete | ignore
+            ^git -C $local_mod remote add origin "ex:user/local-mod.git" | complete | ignore
+            let lock2 = (generate-ygg-lock $home $plan)
+            let local2 = ($lock2.modules | where name == "local-mod" | first)
+            let remote2 = ($lock2.modules | where name == "remote-mod" | first)
+            assert equal $local2.source "https://example.com/user/local-mod.git"
+            assert equal $local2.commit $c1
+            assert equal $remote2.source $o.origin
+            assert equal $remote2.commit $o.second
+
+            # Disk lockfile matches updated source even with unchanged commit
+            let disk = (open --raw ($home | path join "ygg.lock") | str replace --all "\r\n" "\n" | from toml)
+            assert equal (($disk.modules | where name == "local-mod" | first).source) "https://example.com/user/local-mod.git"
+            assert equal (verify-ygg-lock $home $plan) []
         }
+    }
+}
 
-        # Initially local-mod has no origin; both modules are locked and remote-mod keeps its metadata
-        let lock1 = (generate-ygg-lock $home $plan)
-        let local1 = ($lock1.modules | where name == "local-mod" | first)
-        let remote1 = ($lock1.modules | where name == "remote-mod" | first)
-        assert equal $local1.source ""
-        assert equal $local1.commit $c1
-        assert equal $remote1.source $o.origin
-        assert equal $remote1.commit $o.second
-
-        # Add origin later using an insteadOf alias; lock records effective `git remote get-url origin`
-        ^git -C $local_mod config "url.https://example.com/.insteadOf" "ex:" | complete | ignore
-        ^git -C $local_mod remote add origin "ex:user/local-mod.git" | complete | ignore
-        let lock2 = (generate-ygg-lock $home $plan)
-        let local2 = ($lock2.modules | where name == "local-mod" | first)
-        let remote2 = ($lock2.modules | where name == "remote-mod" | first)
-        assert equal $local2.source "https://example.com/user/local-mod.git"
-        assert equal $local2.commit $c1
-        assert equal $remote2.source $o.origin
-        assert equal $remote2.commit $o.second
-
-        # Disk lockfile matches updated source even with unchanged commit
-        let disk = (open --raw ($home | path join "ygg.lock") | str replace --all "\r\n" "\n" | from toml)
-        assert equal (($disk.modules | where name == "local-mod" | first).source) "https://example.com/user/local-mod.git"
-        assert equal (verify-ygg-lock $home $plan) []
+export def test_ygg_lock_sanitizes_http_userinfo_and_preserves_ssh [] {
+    with-temp-ygg { |home|
+        let empty_cfg = ($home | path join ".gitconfig-empty")
+        "" | save -f $empty_cfg
+        with-env { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: $empty_cfg } {
+            let git_c = [-c user.email=t@t.local -c user.name=Tester]
+            let mods = [
+                { name: "https-cred", url: "https://user:secret_tok@example.com/org/repo.git", expected: "https://example.com/org/repo.git" },
+                { name: "http-tok", url: "http://ghp_onlytoken@example.com/org/repo.git", expected: "http://example.com/org/repo.git" },
+                { name: "insteadof-cred", url: "cred:org/repo.git", expected: "https://example.com/org/repo.git", insteadof: "url.https://bot:tok@example.com/.insteadOf" },
+                { name: "ssh-scp", url: "git@github.com:org/repo.git", expected: "git@github.com:org/repo.git" },
+                { name: "ssh-url", url: "ssh://git@github.com/org/repo.git", expected: "ssh://git@github.com/org/repo.git" },
+            ]
+            mut plan_mods = []
+            for m in $mods {
+                let d = ($home | path join "modules" $m.name)
+                mkdir $d
+                ^git -C $d init -q | complete | ignore
+                $"name = '($m.name)'\nos = ['linux']\n" | save -f ($d | path join "ygg.toml")
+                ^git -C $d add . | complete | ignore
+                ^git ...$git_c -C $d commit -q -m "init" | complete | ignore
+                if ($m.insteadof? != null) {
+                    ^git -C $d config $m.insteadof "cred:" | complete | ignore
+                }
+                ^git -C $d remote add origin $m.url | complete | ignore
+                $plan_mods = ($plan_mods | append { name: $m.name, dir: $d })
+            }
+            let lock = (generate-ygg-lock $home { modules: $plan_mods })
+            for m in $mods {
+                let got = ($lock.modules | where name == $m.name | first).source
+                assert equal $got $m.expected $"unexpected sanitized source for ($m.name)"
+            }
+            let raw = (open --raw ($home | path join "ygg.lock"))
+            assert (not ($raw | str contains "secret_tok"))
+            assert (not ($raw | str contains "ghp_onlytoken"))
+            assert (not ($raw | str contains "bot:tok"))
+        }
     }
 }
 

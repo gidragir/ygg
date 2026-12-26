@@ -1368,14 +1368,11 @@ def resolve-host-module-dir [ygg_home: string, mod_entry: record]: nothing -> st
 
 # Safely load a module manifest for completion metadata (returns null if missing/invalid)
 def try-load-manifest-for-complete [mod_dir: string]: nothing -> any {
-    if (has-wildcard $mod_dir) {
+    let real_dir = (resolve-dir-path $mod_dir)
+    if $real_dir == "" {
         return null
     }
-    let real_type = (try { $mod_dir | path expand | path type } catch { null })
-    if $real_type != "dir" {
-        return null
-    }
-    try { load-module-manifest $mod_dir } catch { null }
+    try { load-module-manifest $real_dir } catch { null }
 }
 
 # Collect module completion items: { value, description }

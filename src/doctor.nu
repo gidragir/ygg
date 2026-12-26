@@ -7,7 +7,7 @@
 # module directories, private files). Module-specific private files are declared by modules themselves
 # in `[doctor] private_files` of their manifest.
 
-use state.nu [load-state, save-state, expand-target-path, resolve-documents-dir, check-pending-journal, fs-windows, to-win32-path, restrict-file-access, has-wildcard]
+use state.nu [load-state, save-state, expand-target-path, resolve-documents-dir, check-pending-journal, fs-windows, to-win32-path, restrict-file-access, has-wildcard, resolve-dir-path]
 use manifest.nu [load-host-config, resolve-effective-plan]
 use link.nu [resolve-link-targets, compute-link-ops, is-link-or-junction, link-literal-target, normalize-case, remove-link-only]
 use env.nu [secret-keys, missing-secret-keys, classify-secret-value, load-secrets-env]
@@ -69,21 +69,6 @@ def path-is-present [p: string]: nothing -> bool {
         try { $p | path exists } catch { false }
     } else {
         true
-    }
-}
-
-def resolve-dir-path [p: string]: nothing -> string {
-    if (has-wildcard $p) {
-        return ""
-    }
-    let pt = (try { $p | path type } catch { null })
-    if ($pt == "dir") {
-        $p
-    } else if ($pt == "symlink") {
-        let real = (try { $p | path expand } catch { "" })
-        if ($real != "") and (try { ($real | path type) == "dir" } catch { false }) { $real } else { "" }
-    } else {
-        ""
     }
 }
 
@@ -672,7 +657,7 @@ def check-secrets [ygg_home: string, plan: record]: nothing -> list<record> {
         let sec_env = (try { load-secrets-env $ygg_home } catch { {} })
         let has_external = ($sec_env
             | values
-            | where { |v| not (($v | describe) starts-with "record") and not (($v | describe) starts-with "table") }
+            | where { |v| not (($v | describe) starts-with "record") and not (($v | describe) starts-with "table") and not (($v | describe) starts-with "list") }
             | any { |v| (classify-secret-value ($v | into string)).kind != "literal" }
         )
         if $has_external {

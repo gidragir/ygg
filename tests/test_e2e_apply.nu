@@ -604,8 +604,10 @@ export def test_cli_apply_syncs_local_module_origin_to_lockfile [] {
         "[[modules]]\nname = 'local-mod'\n" | save -f ($home | path join "host.toml")
         let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
         let lock_path = ($home | path join "ygg.lock")
+        let empty_cfg = ($home | path join ".gitconfig-empty")
+        "" | save -f $empty_cfg
 
-        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: "linux" } {
+        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: "linux", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: $empty_cfg } {
             # 1. apply records local git module with empty source and current commit
             let a1 = (^nu $ygg_bin apply --sandbox $sb | complete)
             assert equal $a1.exit_code 0 $a1.stderr

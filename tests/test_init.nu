@@ -1,5 +1,6 @@
 use std/assert
 use ../src/init.nu [AI_SKILL_DIRS, init-module, scaffold-ai-skills]
+use ../src/lint.nu [run-lint]
 use ../src/manifest.nu [load-host-config, save-host-config]
 use helpers.nu [with-temp-ygg, write-mock-cli]
 
@@ -300,5 +301,52 @@ export def test_init_in_modules_requires_name_and_respects_spaces [] {
         assert equal (load-host-config $ygg_home).modules.0.name "my space mod"
         let lint_res = (^nu $ygg_bin lint $mod_dir --json | complete)
         assert equal $lint_res.exit_code 0 $lint_res.stderr
+    }
+}
+
+export def test_init_template_stubs_pass_lint_when_uncommented [] {
+    with-temp-ygg { |ygg_home|
+        let mod_dir = ($ygg_home | path join "stub-check")
+        init-module $ygg_home $mod_dir "stub-check" --templates | ignore
+
+        # Uncomment example entries in links.toml and packages.toml
+        let links_file = ($mod_dir | path join "links.toml")
+        let links_uncommented = (
+            open --raw $links_file
+            | lines
+            | each { |l|
+                if (($l | str starts-with "# ") and (($l | str contains "=") or ($l | str starts-with "# [scope."))) {
+                    $l | str substring 2..
+                } else {
+                    $l
+                }
+            }
+            | str join "\n"
+        ) + "\n"
+        $links_uncommented | save -f $links_file
+
+        let pkg_file = ($mod_dir | path join "packages.toml")
+        let pkg_uncommented = (
+            open --raw $pkg_file
+            | lines
+            | each { |l|
+                if (($l | str starts-with "# ") and (($l == "# [packages]") or ($l | str contains "="))) {
+                    $l | str substring 2..
+                } else {
+                    $l
+                }
+            }
+            | str join "\n"
+        ) + "\n"
+        $pkg_uncommented | save -f $pkg_file
+
+        # Create dummy source targets referenced by LINKS_TOML_STUB examples
+        "" | save -f ($mod_dir | path join "tool.conf")
+        mkdir ($mod_dir | path join ".config" "app")
+        "" | save -f ($mod_dir | path join ".config" "app" "dummy")
+
+        let findings = (run-lint $mod_dir)
+        let errors = ($findings | where severity == "error")
+        assert ($errors | is-empty) $"template stubs must pass lint without errors, got: ($errors | to json -r)"
     }
 }
