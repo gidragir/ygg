@@ -151,7 +151,7 @@ export def select-powershell [has_pwsh: bool, has_winps: bool]: nothing -> recor
 }
 
 # Read ACL of a file as "SID|Rights|Type" lines via PowerShell; ok=false when it cannot be read
-def read-windows-acl [path: string]: nothing -> record<ok: bool, out: string, err: string> {
+export def read-windows-acl [path: string]: nothing -> record<ok: bool, out: string, err: string> {
     if (($env.YGG_MOCK_WINDOWS_ACL_FAIL? | default "") == "1") {
         return { ok: false, out: "", err: "" }
     }

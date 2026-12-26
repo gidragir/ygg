@@ -1,6 +1,7 @@
 # tests/test_state.nu
 use std/assert
 use ../src/state.nu *
+use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
 use helpers.nu [with-temp-ygg, test-link-dir, stat-mode, write-mock-cli]
 
 export def test_state_roundtrip_and_dirs [] {
@@ -495,6 +496,9 @@ export def test_restrict_file_access_whoami_fallback_and_empty_user [] {
         # On real Windows System32/icacls.exe takes precedence over PATH .cmd mocks; run mock test on Unix with Windows FS override
         if ($nu.os-info.family == "windows") {
             assert (restrict-file-access $target)
+            let acl = (read-windows-acl $target)
+            assert $acl.ok $acl.err
+            assert (not (is-windows-acl-insecure $acl.out)) $acl.out
             return
         }
 

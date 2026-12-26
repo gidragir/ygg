@@ -421,8 +421,8 @@ export def restrict-file-access [path: string]: nothing -> bool {
             return false
         }
         let win_path = (to-win32-path $path)
-        let env_user = ($env.USERNAME? | default "")
-        let raw_user = if ($env_user != "") { $env_user } else { ($env.USER? | default "") }
+        let env_user = ($env.USERNAME? | default "" | str trim)
+        let raw_user = if ($env_user != "") { $env_user } else { ($env.USER? | default "" | str trim) }
         let user = if ($raw_user != "") {
             $raw_user
         } else {

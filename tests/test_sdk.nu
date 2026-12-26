@@ -3,6 +3,7 @@ use ../src/state.nu *
 use ../src/manifest.nu *
 use ../src/link.nu *
 use ../src/sdk.nu *
+use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
 use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli]
 
 export def test_onchange_skips_recovers_missing_target_and_rolls_back_on_error [] {
@@ -943,7 +944,12 @@ export def test_sdk_atomic_private_writes_abort_on_acl_failure [] {
         }
         assert equal (ls -a $home | where { |f| ($f.name | path basename) | str contains ".tmp." } | length) 0
 
-        if ($nu.os-info.family == "windows") { return }
+        if ($nu.os-info.family == "windows") {
+            let acl = (read-windows-acl $env_out)
+            assert $acl.ok $acl.err
+            assert (not (is-windows-acl-insecure $acl.out)) $acl.out
+            return
+        }
 
         # Simulate failing icacls under Windows FS override
         rm -f $env_out

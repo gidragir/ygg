@@ -2198,3 +2198,42 @@ export def test_stage_module_rejects_leading_dash_url [] {
         assert (not ($home | path join ".state" "tmp" | path exists))
     }
 }
+
+# regression: #55
+export def test_register_staged_module_fs_windows_emulation_and_failure [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let src = ($home | path join "winmod-src")
+        mkdir $src
+        "name = \"winmod\"\nos = [\"linux\", \"windows\", \"macos\"]\n" | save -f ($src | path join "ygg.toml")
+        let prep = { name: "winmod", path: $src, scopes: [], tmp_clone: "" }
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows" } {
+            let reg = (register-staged-module $home $prep)
+            let mod_dest = ($home | path join "modules" "winmod")
+            assert equal $reg.path $mod_dest
+            assert (is-link-or-junction $mod_dest) "Expected registered module to be a link or junction"
+            let cfg = (load-host-config $home)
+            assert (($cfg.modules? | default [] | where name == "winmod" | length) == 1)
+        }
+
+        # On Unix with Windows FS override, a failing ln must raise and NOT register the module
+        if ($nu.os-info.family != "windows") {
+            let bin_dir = ($home | path join "mock-bin")
+            write-mock-cli $bin_dir "ln" "echo 'ln denied' >&2; exit 1" "exit /b 1"
+            let fail_src = ($home | path join "failmod-src")
+            mkdir $fail_src
+            "name = \"failmod\"\nos = [\"linux\", \"windows\", \"macos\"]\n" | save -f ($fail_src | path join "ygg.toml")
+            let fail_prep = { name: "failmod", path: $fail_src, scopes: [], tmp_clone: "" }
+            let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+            let sub_path = (($env | get $path_key) | prepend $bin_dir | str join (char esep))
+            let err = (with-env ({ YGG_HOST_OS_OVERRIDE: "windows" } | insert $path_key $sub_path) {
+                try { register-staged-module $home $fail_prep; "" } catch { |e| $e.msg }
+            })
+            assert ($err | str contains "Failed to link module 'failmod'") $"Unexpected error: ($err)"
+            assert (($home | path join "modules" "failmod" | path type) == null)
+            let cfg2 = (load-host-config $home)
+            assert (($cfg2.modules? | default [] | where name == "failmod" | length) == 0)
+        }
+    }
+}

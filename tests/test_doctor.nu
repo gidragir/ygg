@@ -862,11 +862,18 @@ export def test_doctor_container_findings_read_only [] {
 
 # regression: #55
 export def test_doctor_perm_checks_journal_json_on_unix [] {
-    if ($nu.os-info.family == "windows") { return }
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         let jfile = ($home | path join ".state" "journal.json")
         '{"version":2}' | save -f $jfile
+
+        # Windows branch (mocked insecure ACL) checks journal.json
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_WINDOWS_INSECURE_ACL: "1" } {
+            let win_res = (check-perms $home { modules: [] } "")
+            assert ($win_res | any { |f| ($f.check == "perm") and ($f.target == $jfile) }) "Expected journal.json perm finding on Windows"
+        }
+
+        if ($nu.os-info.family == "windows") { return }
         ^chmod 0644 $jfile
         let res = (check-perms $home { modules: [] } "")
         assert ($res | any { |f| ($f.check == "perm") and ($f.target == $jfile) }) "Expected journal.json perm finding on Unix"
