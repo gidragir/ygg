@@ -44,7 +44,7 @@ export def set-ygg-version [content: string, version: string]: nothing -> string
     $content | str replace --regex '(?m)^const YGG_VERSION = "[^"]+"' $'const YGG_VERSION = "($version)"'
 }
 
-# `content` of .github/workflows/module-check.yml with inputs.ygg-version.default set to `v<version>`
+# `content` of a reusable workflow YAML (module-check.yml, module-release.yml) with inputs.ygg-version.default set to `v<version>`
 export def set-workflow-ygg-version [content: string, version: string]: nothing -> string {
     let ver = ($version | str trim | str replace --regex '^v' '')
     let default_pat = r#'^([ \t]+default:[ \t]*)['"]?v[^#'"\r\n]+['"]?([ \t]*(?:#.*)?\r?)$'#
@@ -85,6 +85,16 @@ export def set-workflow-ygg-version [content: string, version: string]: nothing 
         error make { msg: "ygg-version default not found in workflow" }
     }
     $out | str join "\n"
+}
+
+# `content` of .github/workflows/module-release.yml with nested module-check.yml `uses:` ref set to `@v<version>`
+export def set-workflow-module-check-ref [content: string, version: string]: nothing -> string {
+    let ver = ($version | str trim | str replace --regex '^v' '')
+    let pat = '(?m)^([ \t]+uses:[ \t]*gidragir/ygg/\.github/workflows/module-check\.yml@)v[^\s#]+'
+    if not ($content =~ $pat) {
+        error make { msg: "module-check.yml uses ref not found in workflow" }
+    }
+    $content | str replace --regex $pat ('${1}' + $"v($ver)")
 }
 
 def repo-root []: nothing -> string {
@@ -180,7 +190,7 @@ def "main prepare" [
     if $dry_run {
         print "  would set YGG_VERSION in bin/ygg.nu"
         print "  would set ygg-version default in .github/workflows/module-check.yml"
-        print "  would set ygg-version default in .github/workflows/module-release.yml"
+        print "  would set ygg-version default and module-check ref in .github/workflows/module-release.yml"
         print $"  would regenerate CHANGELOG.md with git-cliff --tag ($tag)"
         print $"  would commit 'chore\(release\): ($tag)'"
         if $branch == "main" { print $"  would create tag ($tag)" }
@@ -189,7 +199,7 @@ def "main prepare" [
 
     let updated_bin = (set-ygg-version (open --raw $ygg_bin) $next)
     let updated_wf = (set-workflow-ygg-version (open --raw $workflow_file) $next)
-    let updated_release_wf = (set-workflow-ygg-version (open --raw $release_wf_file) $next)
+    let updated_release_wf = (set-workflow-module-check-ref (set-workflow-ygg-version (open --raw $release_wf_file) $next) $next)
     $updated_bin | save --force $ygg_bin
     $updated_wf | save --force $workflow_file
     $updated_release_wf | save --force $release_wf_file

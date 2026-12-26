@@ -53,7 +53,7 @@ concurrency:
 jobs:
   check:
     name: Module check
-    uses: ./.github/workflows/module-check.yml
+    uses: gidragir/ygg/.github/workflows/module-check.yml@v0.3.0
     with:
       ygg-version: ${{ inputs.ygg-version }}
       module-path: ${{ inputs.module-path }}
@@ -72,6 +72,7 @@ jobs:
       has-container: ${{ steps.plan.outputs.has-container }}
       has-mise: ${{ steps.plan.outputs.has-mise }}
       has-paru: ${{ steps.plan.outputs.has-paru }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
       - name: Checkout module
         uses: actions/checkout@v5
@@ -89,6 +90,23 @@ jobs:
         uses: hustcer/setup-nu@v3
         with:
           version: '0.116.1'
+
+      - name: Verify tag format
+        id: tag
+        if: ${{ github.ref_type == 'tag' }}
+        shell: nu {0}
+        env:
+          TAG: ${{ github.ref_name }}
+          TAG_PATTERN: ${{ inputs.tag-pattern }}
+        run: |
+          let tag = $env.TAG
+          let pat = $env.TAG_PATTERN
+          if ($pat != "") and (not ($tag =~ $pat)) {
+            print -e $"::error::Tag '($tag)' does not match required pattern '($pat)'"
+            exit 1
+          }
+          let prerelease = ($tag =~ '^v[^-]+-.+')
+          $"prerelease=($prerelease)\n" | save --append $env.GITHUB_OUTPUT
 
       - name: Compute install matrix
         id: plan
@@ -399,7 +417,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v paru >/dev/null 2>&1; then
-            sudo -u yggbuilder bash -euo pipefail -c '
+            sudo -H -u yggbuilder bash -euo pipefail -c '
               tmp="$(mktemp -d)"
               trap "rm -rf \"$tmp\"" EXIT
               git clone --depth 1 https://aur.archlinux.org/paru-bin.git "$tmp/paru-bin"
@@ -419,6 +437,8 @@ jobs:
         run: |
           set -euo pipefail
           mod_rel="${YGG_MODULE_PATH//\\//}"
+          mod_rel="${mod_rel#"${mod_rel%%[![:space:]]*}"}"
+          mod_rel="${mod_rel%"${mod_rel##*[![:space:]]}"}"
           case "$mod_rel" in
             ""|".") mod_dir="$(pwd)/module" ;;
             *) mod_dir="$(pwd)/module/${mod_rel}" ;;
@@ -462,27 +482,6 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Setup Nushell
-        uses: hustcer/setup-nu@v3
-        with:
-          version: '0.116.1'
-
-      - name: Verify tag format
-        id: tag
-        shell: nu {0}
-        env:
-          TAG: ${{ github.ref_name }}
-          TAG_PATTERN: ${{ inputs.tag-pattern }}
-        run: |
-          let tag = $env.TAG
-          let pat = $env.TAG_PATTERN
-          if ($pat != "") and (not ($tag =~ $pat)) {
-            print -e $"::error::Tag '($tag)' does not match required pattern '($pat)'"
-            exit 1
-          }
-          let prerelease = ($tag =~ '^v[^-]+-.+')
-          $"prerelease=($prerelease)\n" | save --append $env.GITHUB_OUTPUT
-
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
@@ -521,7 +520,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          PRERELEASE: ${{ steps.tag.outputs.prerelease }}
+          PRERELEASE: ${{ needs.matrix.outputs.prerelease }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $TAG already exists, nothing to do"

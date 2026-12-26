@@ -2,7 +2,7 @@
 # Tests for scripts/release.nu: tag/version consistency checked by the release workflow
 
 use std/assert
-use ../scripts/release.nu [read-ygg-version, release-tag-error, is-prerelease, normalize-version, set-ygg-version, set-workflow-ygg-version]
+use ../scripts/release.nu [read-ygg-version, release-tag-error, is-prerelease, normalize-version, set-ygg-version, set-workflow-ygg-version, set-workflow-module-check-ref]
 use helpers.nu [with-temp-ygg]
 
 export def test_read_ygg_version_parses_const [] {
@@ -109,11 +109,19 @@ export def test_set_workflow_ygg_version [] {
     let rel_wf_path = ($root | path join ".github" "workflows" "module-release.yml")
     let rel_wf_raw = (open --raw $rel_wf_path)
     assert ($rel_wf_raw | str contains $"default: 'v($ygg_ver)'") "module-release.yml default ygg-version must match YGG_VERSION"
+    assert ($rel_wf_raw | str contains $"uses: gidragir/ygg/.github/workflows/module-check.yml@v($ygg_ver)") "module-release.yml nested module-check ref must match YGG_VERSION"
+
+    let ref_sample = "jobs:\n  check:\n    uses: gidragir/ygg/.github/workflows/module-check.yml@v0.3.0\n"
+    let ref_updated = (set-workflow-module-check-ref $ref_sample "0.4.0")
+    assert ($ref_updated | str contains "module-check.yml@v0.4.0")
+    let ref_missing = (try { set-workflow-module-check-ref "jobs:\n  check:\n    uses: ./.github/workflows/module-check.yml\n" "0.4.0"; false } catch { true })
+    assert $ref_missing "relative or missing module-check ref must be rejected"
 }
 
 # regression: #39
 export def test_module_release_workflow_structure_and_guards [] {
     let root = ($env.FILE_PWD | path join ".." | path expand)
+    let ygg_ver = (read-ygg-version ($root | path join "bin" "ygg.nu"))
     let wf_path = ($root | path join ".github" "workflows" "module-release.yml")
     let wf_raw = (open --raw $wf_path)
     let wf = ($wf_raw | from yaml)
@@ -122,12 +130,18 @@ export def test_module_release_workflow_structure_and_guards [] {
     assert ($wf.on.workflow_call? != null) "module-release.yml must be triggered via workflow_call"
     assert equal $wf.permissions.contents "read"
 
-    # check job reuses module-check.yml with forwarded inputs
-    assert equal $wf.jobs.check.uses "./.github/workflows/module-check.yml"
+    # check job reuses module-check.yml via explicit repo@ref (required for cross-repo callers)
+    assert equal $wf.jobs.check.uses $"gidragir/ygg/.github/workflows/module-check.yml@v($ygg_ver)"
     assert equal $wf.jobs.check.with."ygg-version" "${{ inputs.ygg-version }}"
     assert equal $wf.jobs.check.with."module-path" "${{ inputs.module-path }}"
     assert equal $wf.jobs.check.with.packages "${{ inputs.packages }}"
     assert equal $wf.jobs.check.with.os "${{ inputs.os }}"
+
+    # Verify tag format fails fast inside matrix BEFORE install jobs run
+    let matrix_tag_steps = ($wf.jobs.matrix.steps | where { |s| ($s.id? | default "") == "tag" })
+    assert equal ($matrix_tag_steps | length) 1
+    assert equal ($matrix_tag_steps | first | get if) "${{ github.ref_type == 'tag' }}"
+    assert equal $wf.jobs.matrix.outputs.prerelease "${{ steps.tag.outputs.prerelease }}"
 
     # DAG ordering: matrix waits on check; installs wait on check + matrix; release waits on all
     assert equal $wf.jobs.matrix.needs "check"
@@ -168,6 +182,7 @@ export def test_module_release_workflow_structure_and_guards [] {
     let ctr_steps = ($wf.jobs.install-container.steps | to yaml)
     assert ($ctr_steps | str contains "useradd -m")
     assert ($ctr_steps | str contains "NOPASSWD: ALL")
+    assert ($ctr_steps | str contains "sudo -H -u yggbuilder")
     assert ($ctr_steps | str contains "sudo -u yggbuilder")
     assert ($ctr_steps | str contains "paru-bin")
 
@@ -260,5 +275,26 @@ export def test_module_release_workflow_matrix_dedup_and_flags [] {
         })
         assert equal ($ovr_kv."host-matrix" | from json | get runner) ["windows-latest"]
         assert equal ($ovr_kv."container-matrix" | from json | get container) ["archlinux:latest"]
+
+        # 5. Scoped [scope.<name>.packages] detects has-mise and has-paru
+        let d_scoped = ($home | path join "modules" "rel-scoped")
+        mkdir $d_scoped
+        ([
+            'name = "rel-scoped"'
+            'os = ["arch", "linux"]'
+            '[scope.work.packages]'
+            'mise = ["node@22"]'
+            '[scope.arch.packages]'
+            'paru = ["some-aur-pkg"]'
+        ] | str join "\n") | save -f ($d_scoped | path join "ygg.toml")
+        let out_scoped = ($home | path join "gh-out-scoped.txt")
+        "" | save -f $out_scoped
+        let r_scoped = (with-env { YGG_MATRIX_MOD_DIR: $d_scoped, YGG_OS_INPUT: "", YGG_INCLUDE_MACOS: "true", GITHUB_OUTPUT: $out_scoped } {
+            ^nu -I $src_dir -c $inner_script | complete
+        })
+        assert equal $r_scoped.exit_code 0 $r_scoped.stderr
+        let scoped_txt = (open --raw $out_scoped)
+        assert ($scoped_txt | str contains "has-mise=true")
+        assert ($scoped_txt | str contains "has-paru=true")
     }
 }
