@@ -1027,3 +1027,256 @@ on_change = "echo retargeted"
         }
     }
 }
+
+def make-file-url [p: string]: nothing -> string {
+    let norm = ($p | path expand | str replace --all '\' '/' | str replace --all ' ' '%20')
+    if ($norm | str starts-with "/") {
+        $"file://($norm)"
+    } else {
+        $"file:///($norm)"
+    }
+}
+
+def make-test-zip [src_dir: string, out_zip: string]: nothing -> bool {
+    if (which "bsdtar" | is-not-empty) {
+        let r = (^bsdtar --format=zip -cf $out_zip -C $src_dir "." | complete)
+        if $r.exit_code == 0 { return true }
+    }
+    if (which "tar" | is-not-empty) {
+        let ver = (try { ^tar --version | complete } catch { { stdout: "", stderr: "" } })
+        let vt = ($ver.stdout + $ver.stderr | str lowercase)
+        if ($vt | str contains "bsdtar") or ($vt | str contains "libarchive") {
+            let r = (^tar --format=zip -cf $out_zip -C $src_dir "." | complete)
+            if $r.exit_code == 0 { return true }
+        }
+    }
+    if (which "python3" | is-not-empty) {
+        let py = "import os, sys, zipfile
+src, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(src):
+        for name in files:
+            full = os.path.join(root, name)
+            zf.write(full, os.path.relpath(full, src))
+"
+        let r = (^python3 -c $py $src_dir $out_zip | complete)
+        if $r.exit_code == 0 { return true }
+    }
+    false
+}
+
+# regression: #24
+export def test_fetch_archive_tar_gz_version_idempotency_and_force [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "src-pkg")
+        mkdir ($src_dir | path join "bin")
+        "v1-data\n" | save -f ($src_dir | path join "bin" "hello.txt")
+        "secret-dot\n" | save -f ($src_dir | path join ".hidden")
+        let archive = ($home | path join "pkg v1.tar.gz")
+        let tr = (^tar -czf $archive -C $src_dir "." | complete)
+        assert equal $tr.exit_code 0 $tr.stderr
+
+        let dest = ($home | path join "installed")
+        let url = (make-file-url $archive)
+
+        # 1. Initial extract via file:// URL (with %20 space encoding)
+        fetch-archive $url $dest --version "1.0.0"
+        assert equal (open --raw ($dest | path join "bin" "hello.txt")) "v1-data\n"
+        assert equal (open --raw ($dest | path join ".hidden")) "secret-dot\n"
+        assert equal (open --raw ($dest | path join ".version") | str trim) "1.0.0"
+
+        # 2. Second call with matching version skips re-extraction
+        "keep-me\n" | save -f ($dest | path join "sentinel.txt")
+        fetch-archive $url $dest --version "1.0.0"
+        assert (($dest | path join "sentinel.txt") | path exists)
+
+        # 3. --force re-extracts even with matching version
+        fetch-archive $url $dest --version "1.0.0" --force
+        assert (not (($dest | path join "sentinel.txt") | path exists))
+        assert equal (open --raw ($dest | path join "bin" "hello.txt")) "v1-data\n"
+
+        # 4. Bumped --version re-extracts from local filesystem path
+        "v2-data\n" | save -f ($src_dir | path join "bin" "hello.txt")
+        let archive_v2 = ($home | path join "pkg-v2.tar.gz")
+        let tr2 = (^tar -czf $archive_v2 -C $src_dir "." | complete)
+        assert equal $tr2.exit_code 0 $tr2.stderr
+        "stale\n" | save -f ($dest | path join "stale.txt")
+        fetch-archive $archive_v2 $dest --version "2.0.0"
+        assert equal (open --raw ($dest | path join "bin" "hello.txt")) "v2-data\n"
+        assert equal (open --raw ($dest | path join ".version") | str trim) "2.0.0"
+        assert (not (($dest | path join "stale.txt") | path exists))
+
+        # 5. Trailing slash on dest and leftover staging files check
+        fetch-archive $archive_v2 $"($dest)/" --version "2.0.0" --force
+        let leftover = (ls -a $home | where { |f| let b = ($f.name | path basename); ($b | str contains ".tmp.") or ($b | str contains ".old.") })
+        assert equal ($leftover | length) 0
+    }
+}
+
+# regression: #24
+export def test_fetch_archive_zip_extraction [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "zip-src")
+        mkdir ($src_dir | path join "app-1.0" "assets")
+        "zip-content\n" | save -f ($src_dir | path join "app-1.0" "assets" "widget.txt")
+        let zip_path = ($home | path join "widget.zip")
+        assert (make-test-zip $src_dir $zip_path) "no tool available to build test .zip archive"
+
+        let dest = ($home | path join "zip-dest")
+        fetch-archive (make-file-url $zip_path) $dest --version "1.0" --subpath "app-1.0/assets"
+        assert equal (open --raw ($dest | path join "widget.txt")) "zip-content\n"
+        assert equal (open --raw ($dest | path join ".version") | str trim) "1.0"
+    }
+}
+
+# regression: #24
+export def test_fetch_archive_sha256_match_and_mismatch [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "sha-src")
+        mkdir $src_dir
+        "payload\n" | save -f ($src_dir | path join "data.txt")
+        let archive = ($home | path join "sha.tar.gz")
+        let tr = (^tar -czf $archive -C $src_dir "." | complete)
+        assert equal $tr.exit_code 0 $tr.stderr
+        let good_sha = (open --raw $archive | hash sha256 | str uppercase)
+        let bad_sha = ("0" | fill --width 64 --character "0")
+
+        let dest = ($home | path join "sha-dest")
+        mkdir $dest
+        "existing\n" | save -f ($dest | path join "keep.txt")
+
+        # 1. Invalid sha256 format rejected early
+        let e_fmt = (try { fetch-archive $archive $dest --sha256 "not-hex"; "" } catch { |e| $e.msg })
+        assert ($e_fmt | str contains "invalid --sha256")
+        assert equal (open --raw ($dest | path join "keep.txt")) "existing\n"
+
+        # 2. Mismatched sha256 fails without modifying dest or writing .version
+        let e_mis = (try { fetch-archive $archive $dest --version "9.9" --sha256 $bad_sha; "" } catch { |e| $e.msg })
+        assert ($e_mis | str contains "sha256 mismatch")
+        assert equal (open --raw ($dest | path join "keep.txt")) "existing\n"
+        assert (not (($dest | path join ".version") | path exists))
+
+        # 3. Matching sha256 (uppercase with surrounding whitespace) succeeds
+        fetch-archive $archive $dest --version "1.0" --sha256 $"  ($good_sha)  "
+        assert equal (open --raw ($dest | path join "data.txt")) "payload\n"
+        assert equal (open --raw ($dest | path join ".version") | str trim) "1.0"
+        assert (not (($dest | path join "keep.txt") | path exists))
+    }
+}
+
+# regression: #24
+export def test_fetch_archive_subpath_and_traversal_rejection [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "sub-src")
+        mkdir ($src_dir | path join "pkg-1.0" "bin") ($src_dir | path join "pkg-1.0" "docs")
+        "tool-bin\n" | save -f ($src_dir | path join "pkg-1.0" "bin" "mytool")
+        "readme\n" | save -f ($src_dir | path join "pkg-1.0" "docs" "README.md")
+        let archive = ($home | path join "sub.tar.gz")
+        let tr = (^tar -czf $archive -C $src_dir "." | complete)
+        assert equal $tr.exit_code 0 $tr.stderr
+
+        # 1. Directory subpath
+        let dest_dir = ($home | path join "sub-dir-dest")
+        fetch-archive $archive $dest_dir --subpath "pkg-1.0/bin"
+        assert equal (open --raw ($dest_dir | path join "mytool")) "tool-bin\n"
+        assert (not (($dest_dir | path join "docs") | path exists))
+
+        # 2. Single-file subpath
+        let dest_file = ($home | path join "sub-file-dest")
+        fetch-archive $archive $dest_file --subpath "pkg-1.0/bin/mytool" --version "1.0"
+        assert equal (open --raw ($dest_file | path join "mytool")) "tool-bin\n"
+        assert equal (open --raw ($dest_file | path join ".version") | str trim) "1.0"
+
+        # 3. Path traversal in --subpath rejected
+        for bad in ["../escape", "pkg-1.0/../../escape", "/etc/passwd", "C:/Windows"] {
+            let e = (try { fetch-archive $archive ($home | path join "bad-dest") --subpath $bad; "" } catch { |e| $e.msg })
+            assert ($e != "") $"expected error for --subpath '($bad)'"
+        }
+
+        # 4. Missing subpath fails cleanly without creating dest
+        let dest_missing = ($home | path join "missing-sub")
+        let e_miss = (try { fetch-archive $archive $dest_missing --subpath "pkg-1.0/nope"; "" } catch { |e| $e.msg })
+        assert ($e_miss | str contains "not found in archive")
+        assert (not ($dest_missing | path exists))
+
+        # 5. Malicious archive member with '..' traversal rejected before extraction
+        if (which "python3" | is-not-empty) {
+            let evil_tar = ($home | path join "evil.tar.gz")
+            let py = "import io, sys, tarfile
+with tarfile.open(sys.argv[1], 'w:gz') as tf:
+    data = b'pwned'
+    info = tarfile.TarInfo('../evil.txt')
+    info.size = len(data)
+    tf.addfile(info, io.BytesIO(data))
+"
+            let pr = (^python3 -c $py $evil_tar | complete)
+            assert equal $pr.exit_code 0 $pr.stderr
+            let evil_dest = ($home | path join "evil-dest")
+            let e_evil = (try { fetch-archive $evil_tar $evil_dest; "" } catch { |e| $e.msg })
+            assert ($e_evil | str contains "unsafe path traversal")
+            assert (not (($home | path join "evil.txt") | path exists))
+            assert (not ($evil_dest | path exists))
+        }
+    }
+}
+
+# regression: #24
+export def test_fetch_archive_dry_run_makes_no_changes [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "dry-src")
+        mkdir $src_dir
+        "new\n" | save -f ($src_dir | path join "f.txt")
+        let archive = ($home | path join "dry.tar.gz")
+        let tr = (^tar -czf $archive -C $src_dir "." | complete)
+        assert equal $tr.exit_code 0 $tr.stderr
+
+        let dest = ($home | path join "dry-dest")
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+
+        # 1. --dry-run flag
+        let r1 = (^nu $ygg_bin fetch-archive $archive $dest --version "1.0" --dry-run | complete)
+        assert equal $r1.exit_code 0 $r1.stderr
+        assert equal ($r1.stderr | str trim) ""
+        assert (not ($dest | path exists))
+
+        # 2. YGG_DRY_RUN=1
+        let r2 = (with-env { YGG_DRY_RUN: "1" } { ^nu $ygg_bin fetch-archive $archive $dest --version "1.0" | complete })
+        assert equal $r2.exit_code 0 $r2.stderr
+        assert equal ($r2.stderr | str trim) ""
+        assert (not ($dest | path exists))
+
+        # 3. YGG_DRY_RUN=true
+        with-env { YGG_DRY_RUN: "true" } {
+            fetch-archive $archive $dest --version "1.0"
+        }
+        assert (not ($dest | path exists))
+
+        # 4. Invalid --subpath still fails in dry-run
+        let e = (try { fetch-archive $archive $dest --subpath "../escape" --dry-run; "" } catch { |e| $e.msg })
+        assert ($e | str contains "path traversal")
+    }
+}
+
+# regression: #24
+export def test_fetch_archive_cli_and_temp_cleanup [] {
+    with-temp-ygg { |home|
+        let tmp_dir = ($home | path join "tmp-iso")
+        let src_dir = ($home | path join "cli-src")
+        mkdir $tmp_dir $src_dir
+        "cli-ok\n" | save -f ($src_dir | path join "item.txt")
+        let archive = ($home | path join "cli.tar.gz")
+        let tr = (^tar -czf $archive -C $src_dir "." | complete)
+        assert equal $tr.exit_code 0 $tr.stderr
+        let sha = (open --raw $archive | hash sha256)
+        let dest = ($home | path join "cli-dest")
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+
+        let res = (with-env { TMPDIR: $tmp_dir, TEMP: $tmp_dir, TMP: $tmp_dir } {
+            ^nu $ygg_bin fetch-archive (make-file-url $archive) $dest --version "3.2.1" --sha256 $sha | complete
+        })
+        assert equal $res.exit_code 0 $res.stderr
+        assert equal (open --raw ($dest | path join "item.txt")) "cli-ok\n"
+        assert equal (open --raw ($dest | path join ".version") | str trim) "3.2.1"
+        assert equal (ls -a $tmp_dir | where { |f| ($f.name | path basename) | str starts-with "ygg-fetch-" } | length) 0
+    }
+}
