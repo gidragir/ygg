@@ -2,7 +2,8 @@ use std/assert
 use ../src/state.nu [ensure-ygg-dirs]
 use ../src/link.nu [is-link-or-junction]
 use ../scripts/release.nu [read-ygg-version]
-use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link]
+use ../src/pkg.nu [KNOWN_PKG_MANAGERS]
+use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli]
 
 def extern-flags [text: string, cmd: string]: nothing -> list<string> {
     let head = ('export extern "ygg ' + $cmd + '" [')
@@ -382,6 +383,178 @@ export def test_completions_generators_reuse_complete_helper [] {
             let ps_cmd = "$errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('" + $esc_ps1 + "', [ref]$null, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
             let ps_res = (^pwsh -NoProfile -NonInteractive -Command $ps_cmd | complete)
             assert equal $ps_res.exit_code 0 $ps_res.stderr
+        }
+    }
+}
+
+# regression: #40
+export def test_completions_carapace_spec_structure [] {
+    with-temp-ygg { |home|
+        let empty_home = ($home | path join "fresh-home")
+        let sb = ($home | path join "sb")
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let src = ($ygg_bin | path dirname | path dirname | path join "src")
+        let table = (^nu -I $src -c $"source '($ygg_bin)'; cli-signature-table | to json" | from json)
+
+        with-env { YGG_HOME: $empty_home, YGG_SANDBOX: $sb } {
+            let res1 = (^nu $ygg_bin completions carapace | complete)
+            assert equal $res1.exit_code 0 $res1.stderr
+            assert equal $res1.stderr ""
+            let res2 = (^nu $ygg_bin completions carapace | complete)
+            assert equal $res2.exit_code 0 $res2.stderr
+            assert equal $res1.stdout $res2.stdout "carapace output must be deterministic"
+            assert equal ($empty_home | path type) null "completions carapace must not create YGG_HOME"
+            assert equal ($sb | path type) null "completions carapace must not create sandbox dir"
+
+            assert ($res1.stdout | str starts-with "# yaml-language-server: $schema=https://carapace.sh/schemas/command.json\n")
+            let spec = ($res1.stdout | from yaml)
+            assert equal $spec.name "ygg"
+            assert ("-v, --version" in ($spec.flags | columns))
+
+            let spec_cmds = ($spec.commands | get name | sort)
+            let expected_cmds = ($table | get command | sort)
+            assert equal $spec_cmds $expected_cmds
+            assert ("__complete" not-in $spec_cmds)
+            assert ("onchange" not-in $spec_cmds)
+
+            # Every subcommand's flags must match the RFC-052 CLI signature table
+            for row in $table {
+                let cmd = ($spec.commands | where name == $row.command | first)
+                let actual_flags = (
+                    $cmd.flags?
+                    | default {}
+                    | columns
+                    | each { |k| $k | str replace --regex '^-[A-Za-z], ' '' | str replace --regex '^--' '' | str replace --regex '=$' '' }
+                    | sort
+                )
+                let expected_flags = ($row.flags | get long | sort)
+                assert equal $actual_flags $expected_flags $row.command
+            }
+
+            # Dynamic completion macros must stay shell-neutral (valid in both sh and pwsh)
+            assert ($res1.stdout | str contains "$(ygg __complete modules)")
+            assert ($res1.stdout | str contains "$(ygg __complete scopes)")
+            assert (not ($res1.stdout | str contains "2>/dev/null"))
+
+            for mod_cmd in ["remove", "pin", "unpin", "versions", "rollback"] {
+                let cmd = ($spec.commands | where name == $mod_cmd | first)
+                assert equal ($cmd.completion.positional.0) ["$(ygg __complete modules)"] $mod_cmd
+            }
+
+            let add_cmd = ($spec.commands | where name == "add" | first)
+            assert equal ($add_cmd.completion.flag.scope) ["$uniquelist(,)", "$(ygg __complete scopes)"]
+            assert equal ($add_cmd.completion.positional.0) ["$files"]
+
+            for pkg_cmd in ["add", "apply", "diff"] {
+                let cmd = ($spec.commands | where name == $pkg_cmd | first)
+                let pkg_vals = ($cmd.completion.flag.pkg)
+                assert equal ($pkg_vals | first) "$uniquelist(,)" $pkg_cmd
+                for mgr in $KNOWN_PKG_MANAGERS {
+                    assert ($mgr in $pkg_vals) $"($pkg_cmd) --pkg missing ($mgr)"
+                }
+            }
+
+            let lint_cmd = ($spec.commands | where name == "lint" | first)
+            assert equal ($lint_cmd.completion.positional.0) ["$files"]
+
+            let comp_cmd = ($spec.commands | where name == "completions" | first)
+            assert ("carapace" in $comp_cmd.completion.positional.0)
+
+            let nu_out = (^nu $ygg_bin completions nu | complete)
+            assert equal $nu_out.exit_code 0 $nu_out.stderr
+            assert ($nu_out.stdout | str contains '"carapace"') "nu-complete ygg-shells must include carapace"
+        }
+    }
+}
+
+# regression: #40
+export def test_completions_carapace_executes_with_carapace_cli [] {
+    if (which carapace | is-empty) {
+        return
+    }
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let xdg = ($home | path join "xdg")
+        let spec_dir = ($xdg | path join "carapace" "specs")
+        let mock_bin = ($home | path join "bin")
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        mkdir $spec_dir
+
+        let mod_alpha = ($home | path join "modules" "alpha")
+        mkdir $mod_alpha
+        ([
+            'name = "alpha"'
+            'os = ["linux", "windows"]'
+            '[scope.work.env]'
+            'WORK = "1"'
+            '[scope.desktop.env]'
+            'DESKTOP = "1"'
+        ] | str join "\n") | save -f ($mod_alpha | path join "ygg.toml")
+
+        ([
+            '[[modules]]'
+            'name = "alpha"'
+            ''
+            '[[modules]]'
+            'name = "beta"'
+        ] | str join "\n") | save -f ($home | path join "host.toml")
+
+        write-mock-cli $mock_bin "ygg" (
+            "exec nu '" + ($ygg_bin | str replace --all "'" "'\\''") + "' \"$@\""
+        ) (
+            "nu \"" + ($ygg_bin | str replace --all "/" "\\") + "\" %*"
+        )
+
+        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb } {
+            ^nu $ygg_bin completions carapace | save -f ($spec_dir | path join "ygg.yaml")
+        }
+
+        let path_key = ($env | columns | where { |k| ($k | str lowercase) == "path" } | get -o 0 | default "PATH")
+        let cur_path = ($env | get $path_key)
+        let new_path = if (($cur_path | describe) starts-with "list") {
+            [$mock_bin] | append $cur_path
+        } else {
+            $mock_bin + (char esep) + $cur_path
+        }
+        let run_env = (
+            { YGG_HOME: $home, YGG_SANDBOX: $sb, XDG_CONFIG_HOME: $xdg, APPDATA: $xdg }
+            | insert $path_key $new_path
+        )
+
+        with-env $run_env {
+            let root = (^carapace ygg export ygg "" | complete)
+            assert equal $root.exit_code 0 $root.stderr
+            let root_json = ($root.stdout | from json)
+            assert equal $root_json.messages []
+            let sub_names = ($root_json.values | get value)
+            assert (("add" in $sub_names) and ("apply" in $sub_names) and ("completions" in $sub_names))
+            assert ("__complete" not-in $sub_names)
+
+            let mods = (^carapace ygg export ygg remove "" | complete)
+            assert equal $mods.exit_code 0 $mods.stderr
+            let mods_json = ($mods.stdout | from json)
+            assert equal $mods_json.messages []
+            assert equal ($mods_json.values | get value) ["alpha", "beta"]
+
+            let scopes = (^carapace ygg export ygg add --scope "work," | complete)
+            assert equal $scopes.exit_code 0 $scopes.stderr
+            let scopes_json = ($scopes.stdout | from json)
+            assert equal $scopes_json.messages []
+            assert equal ($scopes_json.values | get value) ["work,desktop"]
+
+            let pkgs = (^carapace ygg export ygg apply --pkg "pacman," | complete)
+            assert equal $pkgs.exit_code 0 $pkgs.stderr
+            let pkgs_json = ($pkgs.stdout | from json)
+            assert equal $pkgs_json.messages []
+            let pkg_vals = ($pkgs_json.values | get value)
+            assert ("pacman,winget" in $pkg_vals)
+            assert ("pacman,pacman" not-in $pkg_vals)
+
+            let shells = (^carapace ygg export ygg completions "" | complete)
+            assert equal $shells.exit_code 0 $shells.stderr
+            let shells_json = ($shells.stdout | from json)
+            assert equal $shells_json.messages []
+            assert ("carapace" in ($shells_json.values | get value))
         }
     }
 }
