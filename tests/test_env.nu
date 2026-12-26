@@ -629,6 +629,8 @@ export def test_lazy_provider_quotes_mixed_quotes_round_trip [] {
             compile-environment $home (resolve-effective-plan $home) --sandbox $sb
             let env_dir = ($home | path join ".state" "env")
             if (which pwsh | is-not-empty) {
+                # Syntax-only validation via PowerShell AST ParseFile (runs on all OSes;
+                # runtime round-trip of raw ';' and mixed quotes below is Unix-only because cmd.exe cannot pass them via %~2)
                 let esc_ps1 = (($env_dir | path join "env.ps1") | str replace --all "'" "''")
                 let ps_cmd = "$errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('" + $esc_ps1 + "', [ref]$null, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
                 let ps_res = (^pwsh -NoProfile -NonInteractive -Command $ps_cmd | complete)
@@ -653,6 +655,24 @@ export def test_lazy_provider_quotes_mixed_quotes_round_trip [] {
         }
         assert (not ($marker | path exists))
     }
+}
+
+export def test_no_broken_crlf_trim_order_in_sources [] {
+    let repo_root = ($env.FILE_PWD | path dirname)
+    let pattern = 'str trim\s+(?:-r|--right)\s+(?:-c|--char)\s+["'']\\r["'']\s*\|\s*str trim\s+(?:-r|--right)\s+(?:-c|--char)\s+["'']\\n["'']'
+    let files = (
+        (glob ($repo_root | path join "src" "*.nu" | str replace --all '\' '/'))
+        | append (glob ($repo_root | path join "bin" "*.nu" | str replace --all '\' '/'))
+    )
+    assert ($files | is-not-empty) "expected source files under src/ and bin/"
+    mut hits = []
+    for f in $files {
+        let content = (open --raw $f)
+        if ($content =~ $pattern) {
+            $hits = ($hits | append ($f | path basename))
+        }
+    }
+    assert equal $hits [] $"broken CRLF trim order \(leaves trailing \\r on CRLF\) found in: ($hits | str join ', '); use str replace --regex '[\\r\\n]+$' ''"
 }
 
 export def test_env_non_ascii_path_with_spaces [] {

@@ -768,35 +768,35 @@ export def fetch-archive [
             }
         }
 
-        let extract_dir = ($tmp_root | path join "extract")
-        mkdir $extract_dir
-        extract-archive-to-dir $archive_path $format $extract_dir $url
-
-        let source_root = if ($subpath_parts | is-empty) {
-            $extract_dir
-        } else {
-            let candidate = ($subpath_parts | reduce --fold $extract_dir { |seg, acc| $acc | path join $seg })
-            if (($candidate | path type) == null) {
-                error make { msg: $"fetch-archive: subpath '($subpath)' not found in archive '($url)'" }
-            }
-            let base_expanded = ($extract_dir | path expand)
-            let cand_expanded = ($candidate | path expand)
-            let base_cmp = if (fs-windows) { $base_expanded | str lowercase } else { $base_expanded }
-            let cand_cmp = if (fs-windows) { $cand_expanded | str lowercase } else { $cand_expanded }
-            let base_prefix = ($base_cmp | str trim --right --char '/' | str trim --right --char '\') + (char path_sep)
-            if ($cand_cmp != $base_cmp) and (not ($cand_cmp | str starts-with $base_prefix)) {
-                error make { msg: $"fetch-archive: subpath '($subpath)' escapes extraction directory" }
-            }
-            $candidate
-        }
-
         let dest_parent = ($target_dest | path dirname)
         mkdir $dest_parent
         let nonce = (random chars --length 8)
+        let extract_dir = $"($target_dest).extract.($nonce)"
         let staged_next = $"($target_dest).tmp.($nonce)"
         let old_backup = $"($target_dest).old.($nonce)"
 
         try {
+            mkdir $extract_dir
+            extract-archive-to-dir $archive_path $format $extract_dir $url
+
+            let source_root = if ($subpath_parts | is-empty) {
+                $extract_dir
+            } else {
+                let candidate = ($subpath_parts | reduce --fold $extract_dir { |seg, acc| $acc | path join $seg })
+                if (($candidate | path type) == null) {
+                    error make { msg: $"fetch-archive: subpath '($subpath)' not found in archive '($url)'" }
+                }
+                let base_expanded = ($extract_dir | path expand)
+                let cand_expanded = ($candidate | path expand)
+                let base_cmp = if (fs-windows) { $base_expanded | str lowercase } else { $base_expanded }
+                let cand_cmp = if (fs-windows) { $cand_expanded | str lowercase } else { $cand_expanded }
+                let base_prefix = ($base_cmp | str trim --right --char '/' | str trim --right --char '\') + (char path_sep)
+                if ($cand_cmp != $base_cmp) and (not ($cand_cmp | str starts-with $base_prefix)) {
+                    error make { msg: $"fetch-archive: subpath '($subpath)' escapes extraction directory" }
+                }
+                $candidate
+            }
+
             let src_type = ($source_root | path type)
             if $src_type == "dir" {
                 # mv avoids dereferencing symlinks and redundant copies
@@ -807,6 +807,7 @@ export def fetch-archive [
             } else {
                 error make { msg: $"fetch-archive: subpath '($subpath)' is not a file or directory" }
             }
+            cleanup-staging-path $extract_dir
 
             if $want_version != "" {
                 $want_version | save -f ($staged_next | path join ".version")
@@ -828,6 +829,7 @@ export def fetch-archive [
                 cleanup-staging-path $old_backup --warn
             }
         } catch { |stage_err|
+            cleanup-staging-path $extract_dir
             cleanup-staging-path $staged_next
             error make { msg: $stage_err.msg }
         }

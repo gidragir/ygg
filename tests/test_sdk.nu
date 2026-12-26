@@ -1335,3 +1335,40 @@ export def test_fetch_archive_cli_and_temp_cleanup [] {
         assert equal (ls -a $tmp_dir | where { |f| ($f.name | path basename) | str starts-with "ygg-fetch-" } | length) 0
     }
 }
+
+# regression: #24
+export def test_fetch_archive_staging_extract_cleaned_next_to_dest [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "stage-src")
+        let sub_dir = ($src_dir | path join "pkg")
+        mkdir $sub_dir
+        "ok\n" | save -f ($sub_dir | path join "hello.txt")
+        "sibling\n" | save -f ($src_dir | path join "extra.txt")
+        let archive = ($home | path join "stage.tar.gz")
+        let tr = (^tar -czf $archive -C $src_dir "." | complete)
+        assert equal $tr.exit_code 0 $tr.stderr
+
+        let parent = ($home | path join "out")
+        mkdir $parent
+        let dest = ($parent | path join "tool")
+
+        # 1. Success with --subpath leaves no *.extract.* or *.tmp.* next to dest
+        fetch-archive (make-file-url $archive) $dest --subpath "pkg" --version "1.0"
+        assert equal (open --raw ($dest | path join "hello.txt")) "ok\n"
+        let leftovers_ok = (ls -a $parent | where { |f|
+            let b = ($f.name | path basename)
+            ($b | str contains ".extract.") or ($b | str contains ".tmp.")
+        })
+        assert equal ($leftovers_ok | length) 0 $"leftover staging dirs after success: ($leftovers_ok)"
+
+        # 2. Failure on missing --subpath leaves no *.extract.* or *.tmp.* next to dest
+        let dest_fail = ($parent | path join "missing-sub")
+        let err = (try { fetch-archive (make-file-url $archive) $dest_fail --subpath "no-such-dir"; "" } catch { |e| $e.msg })
+        assert ($err | str contains "not found")
+        let leftovers_err = (ls -a $parent | where { |f|
+            let b = ($f.name | path basename)
+            ($b | str contains ".extract.") or ($b | str contains ".tmp.")
+        })
+        assert equal ($leftovers_err | length) 0 $"leftover staging dirs after failure: ($leftovers_err)"
+    }
+}

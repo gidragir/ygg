@@ -1438,3 +1438,31 @@ export def test_secrets_status_malformed_toml_and_non_bool_materialize [] {
         }
     }
 }
+
+# regression: #51
+export def test_doctor_psgallery_missing_mentions_pwsh [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        ensure-ygg-dirs $home
+        let mod_dir = ($home | path join "modules" "psmod")
+        mkdir $mod_dir
+        'name = "psmod"
+os = ["windows"]
+[packages]
+psgallery = ["PSReadLine"]' | save -f ($mod_dir | path join "ygg.toml")
+        write-host $home ["psmod"]
+
+        let log = ($home | path join "pkg.log")
+        with-env {
+            YGG_HOST_OS_OVERRIDE: "windows",
+            YGG_MOCK_PKG_LOG: $log,
+            YGG_MOCK_PKG_MISSING: "psgallery"
+        } {
+            let rows = (rows-of (run-doctor $home --sandbox $sb) "tool" | where target == "psgallery")
+            assert equal ($rows | length) 1 $"expected 1 psgallery tool finding, got: ($rows)"
+            assert equal ($rows.0.severity) "error"
+            assert ($rows.0.detail | str contains "pwsh") $"expected 'pwsh' in detail: ($rows.0.detail)"
+            assert ($rows.0.fix | str contains "pwsh") $"expected 'pwsh' in fix: ($rows.0.fix)"
+        }
+    }
+}

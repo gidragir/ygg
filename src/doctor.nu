@@ -11,7 +11,7 @@ use state.nu [load-state, save-state, expand-target-path, resolve-documents-dir,
 use manifest.nu [load-host-config, resolve-effective-plan]
 use link.nu [resolve-link-targets, compute-link-ops, is-link-or-junction, link-literal-target, normalize-case, remove-link-only]
 use env.nu [secret-keys, missing-secret-keys, classify-secret-value, load-secrets-env]
-use pkg.nu [missing-package-managers]
+use pkg.nu [missing-package-managers, pkg-bin]
 use git.nu [copy-sync-status, is-canonicalizable]
 use container.nu [detect-container-runtime, list-running-projects]
 
@@ -455,7 +455,12 @@ def check-tools [plan: record]: nothing -> list<record> {
         $rows = ($rows | append (finding "tool" "error" "git" "git is not on PATH" "install git"))
     }
     for mgr in (missing-package-managers $plan) {
-        $rows = ($rows | append (finding "tool" "error" $mgr $"package manager '($mgr)' has packages in the plan but is not on PATH" $"install ($mgr) or remove its packages"))
+        let bin = (pkg-bin $mgr)
+        if ($bin == $mgr) {
+            $rows = ($rows | append (finding "tool" "error" $mgr $"package manager '($mgr)' has packages in the plan but is not on PATH" $"install ($mgr) or remove its packages"))
+        } else {
+            $rows = ($rows | append (finding "tool" "error" $mgr $"package manager '($mgr)' \(requires '($bin)'\) has packages in the plan but '($bin)' is not on PATH" $"install ($bin) or remove ($mgr) packages"))
+        }
     }
     $rows
 }

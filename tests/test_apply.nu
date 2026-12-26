@@ -52,6 +52,7 @@ os = ["linux", "windows", "macos", "cachyos"]
 
             apply-plan --sandbox $sb
             assert ($dest | path exists) "apply-plan must deploy link"
+            assert equal ($home | path join ".state" "host.lock" | path type) null "host.lock must be cleaned up"
             assert equal ($home | path join ".state" "journal.json" | path type) null "journal must be cleaned up"
 
             # Re-run is idempotent

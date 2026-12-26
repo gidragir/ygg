@@ -39,7 +39,7 @@ const HTTP_PROBE_MGRS = ["paru", "cargo", "pnpm", "uv"]
 const PS_VER_PART = '[0-9]+(?:\.[0-9]+){0,3}(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?'
 
 # Executable name used to invoke or check presence of a package manager
-def pkg-bin [mgr: string]: nothing -> string {
+export def pkg-bin [mgr: string]: nothing -> string {
     if ($mgr == "psgallery") { "pwsh" } else { $mgr }
 }
 
@@ -193,7 +193,9 @@ def pkg-argv-list [mgr: string, pkgs: list<string>]: nothing -> list<list<string
     }
 }
 
-# Packages addressed by one argv invocation (per-package managers carry the last argument)
+# Packages addressed by one argv invocation (per-package managers carry the last argument).
+# Note: `psgallery` is handled per-entry in `install-packages` (`argv_entries`) because its last
+# argv element is a PowerShell command string, not a package name.
 def argv-pkgs [mgr: string, argv: list<string>, pkgs: list<string>]: nothing -> list<string> {
     if ($mgr in ["winget", "scoop", "uv"]) { [($argv | last)] } else { $pkgs }
 }

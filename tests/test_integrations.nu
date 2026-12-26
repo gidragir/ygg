@@ -174,7 +174,7 @@ export def test_television_apply_pkg_extraction [] {
             os: ["linux", "windows", "macos"],
             packages: { cargo: ["ripgrep"] },
             scope: {
-                windows: { packages: { winget: ["Git.Git"] } }
+                windows: { packages: { winget: ["Git.Git"], psgallery: ["PSReadLine"] } }
             }
         } | to toml | save -f ($mod_dir | path join "ygg.toml")
         ([
@@ -205,8 +205,26 @@ export def test_television_apply_pkg_extraction [] {
         assert (not ("scope" in $passed_mgrs)) $"'scope' leaked into --pkg: ($out)"
         assert (not ("note" in $passed_mgrs)) $"'note' leaked into --pkg: ($out)"
         assert (not ("unknown_mgr" in $passed_mgrs)) $"'unknown_mgr' leaked into --pkg: ($out)"
-        for expected in ["pacman", "mise", "paru", "brew", "cargo", "winget"] {
+        for expected in ["pacman", "mise", "cargo"] {
             assert ($expected in $passed_mgrs) $"Expected manager '($expected)' in: ($passed_mgrs | to nuon)"
+        }
+        if $nu.os-info.family == "windows" {
+            for expected in ["winget", "psgallery"] {
+                assert ($expected in $passed_mgrs) $"Expected Windows manager '($expected)' in: ($passed_mgrs | to nuon)"
+            }
+            for excluded in ["paru", "brew"] {
+                assert (not ($excluded in $passed_mgrs)) $"Inactive OS manager '($excluded)' leaked on Windows: ($passed_mgrs | to nuon)"
+            }
+        } else if $nu.os-info.name == "macos" {
+            assert ("brew" in $passed_mgrs) $"Expected macOS manager 'brew' in: ($passed_mgrs | to nuon)"
+            for excluded in ["winget", "psgallery", "paru"] {
+                assert (not ($excluded in $passed_mgrs)) $"Inactive OS manager '($excluded)' leaked on macOS: ($passed_mgrs | to nuon)"
+            }
+        } else {
+            assert ("paru" in $passed_mgrs) $"Expected Linux manager 'paru' in: ($passed_mgrs | to nuon)"
+            for excluded in ["winget", "psgallery", "brew"] {
+                assert (not ($excluded in $passed_mgrs)) $"Inactive OS manager '($excluded)' leaked on Linux: ($passed_mgrs | to nuon)"
+            }
         }
     }
 }

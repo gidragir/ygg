@@ -42,10 +42,14 @@ def write-mock-cli [bin_dir: string, name: string, sh_body: string, cmd_body: st
 
 # Дочерний ^nu: имя переменной — унаследованное (на Windows `Path`). Второе написание (`PATH` + `Path`)
 # уходит в процесс отдельной переменной, порядок случаен, и на Windows может победить старое значение.
-let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
-let sub_path = ($env | get $path_key | prepend $bin_dir | str join (char esep))
-with-env ({} | insert $path_key $sub_path) { ^($nu.current-exe) ... }
+# Готовый хелпер в `tests/helpers.nu`: `prepend-path-env $bin_dir` возвращает record с нужным именем ключа.
+with-env (prepend-path-env $bin_dir) { ^($nu.current-exe) ... }
 ```
+
+Дополнительные правила для кроссплатформенных тестов и моков:
+* **Проверка ограниченных прав (`assert-restricted $p` из `tests/helpers.nu`):** на Unix сверяет `rw-------`, на Windows читает ACL через `read-windows-acl`, проверяет непустой вывод и `!is-windows-acl-insecure`.
+* **Python `zipfile` с симлинками для Windows (`bsdtar`/`unzip`):** при создании `ZipInfo` для симлинка явно выставляй `si.create_system = 3` (Unix), иначе на Windows Python записывает `0` (FAT) и `bsdtar`/`unzip` игнорируют биты `S_IFLNK`.
+* **Разбор аргументов в `.cmd`-моках:** вместо `echo %cmd% | findstr ...` (ломается на пайпах `|` и при минимальном `PATH`) используй `setlocal enabledelayedexpansion` и подстановку `!cmd:SubStr=!` для проверки подстроки.
 
 ### 2. Тестирование контракта «продюсер → потребитель»
 Запрещено тестировать функции-потребители (`run-service-actions`, `run-link-hooks`, `format-apply-summary`) только на синтетических `record` с угаданными полями (например, выдуманный `op: "COPY_UPDATE"` — реальный `compute-link-ops` / `plan-copy-sync` возвращает `op: "COPY"` с `detail: "pushed_to_host" | "seeded_host"` и обязательным полем `key`):
