@@ -1582,3 +1582,131 @@ os = ["linux", "windows", "macos", "cachyos"]
         }
     }
 }
+
+# regression: #18
+export def test_retarget_link_moved_between_modules [] {
+    # 1. Live directory link moved from mod_a to mod_b (symlink on Unix, junction on Windows)
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let mod_a = ($home | path join "modules" "mod_a")
+        let mod_b = ($home | path join "modules" "mod_b")
+        let dest = ($sb | path join ".config" "scripts")
+        mkdir ($mod_a | path join "scripts") $mod_b ($sb | path join ".config")
+        "echo a\n" | save -f ($mod_a | path join "scripts" "run.sh")
+        "name = \"mod_a\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n[links]\nscripts = \"~/.config/scripts\"\n" | save -f ($mod_a | path join "ygg.toml")
+        "[[modules]]\nname = \"mod_a\"\n" | save -f ($home | path join "host.toml")
+
+        let p0 = (resolve-effective-plan $home)
+        apply-links $home $p0 --sandbox $sb | ignore
+        assert (is-link-or-junction $dest)
+
+        # Move scripts from mod_a to mod_b
+        mkdir ($mod_b | path join "scripts")
+        "echo b\n" | save -f ($mod_b | path join "scripts" "run.sh")
+        "name = \"mod_a\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n" | save -f ($mod_a | path join "ygg.toml")
+        "name = \"mod_b\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n[links]\nscripts = \"~/.config/scripts\"\n" | save -f ($mod_b | path join "ygg.toml")
+        "[[modules]]\nname = \"mod_a\"\n[[modules]]\nname = \"mod_b\"\n" | save -f ($home | path join "host.toml")
+
+        let p1 = (resolve-effective-plan $home)
+        let r1 = (resolve-link-targets $p1 --sandbox $sb)
+        let ops = (compute-link-ops $home $r1 --sandbox $sb)
+        assert equal ($ops | get op) ["RETARGET"]
+        assert equal ($ops | first | get detail) "from mod_a"
+        assert equal ($ops | first | get module) "mod_b"
+        assert ((preflight-check $home $p1 $r1 $ops --sandbox $sb) | is-empty)
+
+        # Producer -> consumer: feed real compute-link-ops output into apply-links (no backup)
+        let res = (apply-links $home $p1 --sandbox $sb --resolved $r1 --ops $ops --skip-preflight)
+        assert ($res.failed | is-empty)
+        assert equal $res.applied [$dest]
+        assert (ls -a ($home | path join ".state" "backups") | is-empty)
+        assert (link-target-matches $dest ($mod_b | path join "scripts"))
+        assert equal ((load-state $home).links | get $dest | get module) "mod_b"
+
+        let ops_after = (compute-link-ops $home $r1 --sandbox $sb)
+        assert equal ($ops_after | get op) ["OK"]
+    }
+
+    # 2. Dangling link into removed mod_a/scripts still plans RETARGET (no backup)
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let mod_a = ($home | path join "modules" "mod_a")
+        let mod_b = ($home | path join "modules" "mod_b")
+        let dest = ($sb | path join ".config" "scripts")
+        mkdir ($mod_b | path join "scripts") ($sb | path join ".config")
+        "echo b\n" | save -f ($mod_b | path join "scripts" "run.sh")
+        test-dangling-link ($mod_a | path join "scripts") $dest
+        "name = \"mod_b\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n[links]\nscripts = \"~/.config/scripts\"\n" | save -f ($mod_b | path join "ygg.toml")
+        "[[modules]]\nname = \"mod_b\"\n" | save -f ($home | path join "host.toml")
+
+        let plan = (resolve-effective-plan $home)
+        let resolved = (resolve-link-targets $plan --sandbox $sb)
+        let ops = (compute-link-ops $home $resolved --sandbox $sb)
+        assert equal ($ops | get op) ["RETARGET"]
+        assert equal ($ops | first | get detail) "from mod_a"
+        assert ((preflight-check $home $plan $resolved $ops --sandbox $sb) | is-empty)
+
+        let res = (apply-links $home $plan --sandbox $sb --resolved $resolved --ops $ops --skip-preflight)
+        assert ($res.failed | is-empty)
+        assert (ls -a ($home | path join ".state" "backups") | is-empty)
+        assert (link-target-matches $dest ($mod_b | path join "scripts"))
+    }
+
+    # 3. Same-module rename and modules-other prefix stay RELINK (not RETARGET)
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let mod_b = ($home | path join "modules" "mod_b")
+        let other = ($home | path join "modules-other" "mod_a" "scripts")
+        let dest_same = ($sb | path join ".config" "same")
+        let dest_prefix = ($sb | path join ".config" "prefix")
+        mkdir ($mod_b | path join "old") ($mod_b | path join "new") $other ($sb | path join ".config")
+        test-link-dir ($mod_b | path join "old") $dest_same
+        test-link-dir $other $dest_prefix
+        "name = \"mod_b\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n[links]\n\"new\" = \"~/.config/same\"\n\"old\" = \"~/.config/prefix\"\n" | save -f ($mod_b | path join "ygg.toml")
+        "[[modules]]\nname = \"mod_b\"\n" | save -f ($home | path join "host.toml")
+
+        let plan = (resolve-effective-plan $home)
+        let resolved = (resolve-link-targets $plan --sandbox $sb)
+        let ops = (compute-link-ops $home $resolved --sandbox $sb)
+        assert equal ($ops | where dest == $dest_same | first | get op) "RELINK"
+        assert equal ($ops | where dest == $dest_prefix | first | get op) "RELINK"
+    }
+
+    # 4. Windows strategy: dir link retargets with no backup; single-file link replacing another module's link retargets cleanly
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let mod_a = ($home | path join "modules" "mod_a")
+        let mod_b = ($home | path join "modules" "mod_b")
+        let dest_dir = ($sb | path join ".config" "scripts")
+        let dest_file = ($sb | path join ".config" "tool.conf")
+        mkdir ($mod_a | path join "scripts") ($mod_b | path join "scripts") ($sb | path join ".config")
+        "old\n" | save -f ($mod_a | path join "scripts" "x.txt")
+        "new\n" | save -f ($mod_b | path join "scripts" "x.txt")
+        "cfg\n" | save -f ($mod_b | path join "tool.conf")
+        test-link-dir ($mod_a | path join "scripts") $dest_dir
+        test-dangling-link ($mod_a | path join "tool.conf") $dest_file
+        "name = \"mod_b\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n[links]\nscripts = \"~/.config/scripts\"\n\"tool.conf\" = \"~/.config/tool.conf\"\n" | save -f ($mod_b | path join "ygg.toml")
+        "[[modules]]\nname = \"mod_b\"\n" | save -f ($home | path join "host.toml")
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows" } {
+            let plan = (resolve-effective-plan $home)
+            let resolved = (resolve-link-targets $plan --sandbox $sb)
+            let ops = (compute-link-ops $home $resolved --sandbox $sb)
+            assert equal ($ops | where dest == $dest_dir | first | get op) "RETARGET"
+            assert equal ($ops | where dest == $dest_dir | first | get detail) "from mod_a"
+            assert equal ($ops | where dest == $dest_file | first | get op) "RETARGET"
+            assert equal ($ops | where dest == $dest_file | first | get detail) "from mod_a"
+
+            let res = (apply-links $home $plan --sandbox $sb --resolved $resolved --ops $ops --skip-preflight)
+            assert ($res.failed | is-empty)
+            assert (ls -a ($home | path join ".state" "backups") | is-empty)
+            assert (link-target-matches $dest_dir ($mod_b | path join "scripts"))
+            assert equal ($dest_file | path type) "file"
+            assert equal (open --raw $dest_file) "cfg\n"
+        }
+    }
+}

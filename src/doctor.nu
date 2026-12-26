@@ -195,12 +195,15 @@ def check-local-examples [plan: record, targets: table]: nothing -> list<record>
     $rows
 }
 
-# link / link_pending: managed links that are broken, point elsewhere or are replaced (RFC-011 ops)
+# link / link_pending: managed links that are broken, point elsewhere, pending retarget, or are replaced (RFC-011 ops)
 def check-links [ops: table]: nothing -> list<record> {
     mut rows = []
     for o in $ops {
         if ($o.op == "RELINK") {
             $rows = ($rows | append (finding "link" "error" $o.dest $"link is dangling or points elsewhere \(expected -> '($o.src)', module '($o.module)'\)" "ygg apply"))
+        } else if ($o.op == "RETARGET") {
+            let from = if ($o.detail != "") { $" \(($o.detail)\)" } else { "" }
+            $rows = ($rows | append (finding "link_pending" "warn" $o.dest $"pending retarget($from) to '($o.src)' \(module '($o.module)'\)" "ygg apply"))
         } else if ($o.op == "BACKUP_REPLACE") {
             $rows = ($rows | append (finding "link" "error" $o.dest $"a real file or directory is in place of the link to '($o.src)' \(module '($o.module)'\)" "ygg apply (the existing path is moved to .state/backups/)"))
         } else if ($o.op == "LINK") {

@@ -975,3 +975,55 @@ export def test_sdk_atomic_private_writes_abort_on_acl_failure [] {
         assert equal (ls -a $home | where { |f| ($f.name | path basename) | str contains ".tmp." } | length) 0
     }
 }
+
+# regression: #18
+export def test_retarget_op_triggers_hooks_and_services [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let log = ($home | path join "events.log")
+        let mod_a = ($home | path join "modules" "mod_a")
+        let mod_b = ($home | path join "modules" "mod_b")
+        let dest = ($sb | path join ".config" "scripts")
+        mkdir ($mod_a | path join "scripts") ($mod_b | path join "scripts") ($sb | path join ".config")
+        "echo same\n" | save -f ($mod_a | path join "scripts" "run.sh")
+        "echo same\n" | save -f ($mod_b | path join "scripts" "run.sh")
+        "name = \"mod_a\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n" | save -f ($mod_a | path join "ygg.toml")
+        'name = "mod_b"
+os = ["linux", "windows", "macos", "cachyos"]
+[links.scripts]
+target = "~/.config/scripts"
+on_change = "echo retargeted"
+[services.systemd.user.restart_on_change]
+"scripts.service" = ["scripts"]' | save -f ($mod_b | path join "ygg.toml")
+        "[[modules]]\nname = \"mod_a\"\n[[modules]]\nname = \"mod_b\"\n" | save -f ($home | path join "host.toml")
+
+        let plan = (resolve-effective-plan $home)
+        let resolved = (resolve-link-targets $plan --sandbox $sb)
+
+        with-env { YGG_MOCK_PKG_LOG: $log } {
+            # Prime state hashes by applying mod_b once
+            apply-links $home $plan --sandbox $sb | ignore
+            let ops_ok = (compute-link-ops $home $resolved --sandbox $sb)
+            run-link-hooks $home $resolved.targets $ops_ok --sandbox $sb --modules $plan.modules | ignore
+            run-service-actions $home $plan $ops_ok --sandbox $sb | ignore
+            # Verify idle when OK
+            assert equal (run-link-hooks $home $resolved.targets $ops_ok --sandbox $sb --modules $plan.modules) []
+            assert equal (run-service-actions $home $plan $ops_ok --sandbox $sb) []
+
+            # Now replace link so it points into mod_a/scripts while mod_b/scripts content is unchanged
+            remove-link-only $dest
+            test-link-dir ($mod_a | path join "scripts") $dest
+            let ops_retarget = (compute-link-ops $home $resolved --sandbox $sb)
+            assert equal ($ops_retarget | get op) ["RETARGET"]
+
+            let h = (run-link-hooks $home $resolved.targets $ops_retarget --sandbox $sb --modules $plan.modules)
+            assert equal ($h | length) 1
+            assert equal ($h | first | get status) "ok"
+            let s = (run-service-actions $home $plan $ops_retarget --sandbox $sb)
+            assert equal ($s | length) 1
+            assert equal ($s | first | get action) "restart"
+            assert equal ($s | first | get status) "ok"
+        }
+    }
+}

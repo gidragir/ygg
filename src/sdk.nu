@@ -441,7 +441,7 @@ def module-dir-map [modules: list<record>]: nothing -> record {
 
 # RFC-015: run `on_change` hooks of resolved link targets as the last step of `apply`.
 # A hook fires when the hash of its sources changed, when its key got a LINK / RELINK /
-# BACKUP_REPLACE / COPY op, or with --force. An identical command runs once per call; the hashes of all
+# RETARGET / BACKUP_REPLACE / COPY op, or with --force. An identical command runs once per call; the hashes of all
 # its keys (state.hashes."on_change:<module>:<key>") are recorded only on success.
 # --dry-run: nothing runs or is recorded (status "dry_run"). YGG_MOCK_PKG_LOG: "hook: <cmd>" is
 # logged instead of running (YGG_MOCK_HOOK_FAIL: comma-separated commands that fail in the mock).
@@ -464,7 +464,7 @@ export def run-link-hooks [
     let mock_fail = ($env.YGG_MOCK_HOOK_FAIL? | default "" | split row "," | each { |c| $c | str trim } | where { |c| $c != "" })
     let hashes = ((load-state $ygg_home).hashes? | default {})
     let mod_dirs = (module-dir-map $modules)
-    let changed_ops = ["LINK", "RELINK", "BACKUP_REPLACE", "COPY"]
+    let changed_ops = ["LINK", "RELINK", "RETARGET", "BACKUP_REPLACE", "COPY"]
 
     # 1-3. One group per (module, key, command); keep the groups that have to fire
     mut fired = []
@@ -637,7 +637,7 @@ export def run-service-actions [
         return []
     }
 
-    let changed_ops_names = ["LINK", "RELINK", "BACKUP_REPLACE", "COPY"]
+    let changed_ops_names = ["LINK", "RELINK", "RETARGET", "BACKUP_REPLACE", "COPY"]
     let all_ops = ($ops | default [])
 
     let configs = (parse-services-tree $services)
