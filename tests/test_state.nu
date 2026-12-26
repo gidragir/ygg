@@ -499,7 +499,7 @@ export def test_restrict_file_access_whoami_fallback_and_empty_user [] {
         }
 
         write-mock-cli $bin "icacls" $"printf '%s\\n' \"$*\" >> '($log)'" "exit /b 0"
-        write-mock-cli $bin "whoami" "echo 'DOMAIN\\alice'" "echo DOMAIN\\alice"
+        write-mock-cli $bin "whoami" "printf '%s\\n' 'DOMAIN\\alice'" "echo DOMAIN\\alice"
         let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
         let sub_path = (($env | get $path_key) | prepend $bin | str join (char esep))
 
