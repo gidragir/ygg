@@ -1233,3 +1233,44 @@ os = ["linux", "windows", "macos"]
         }
     }
 }
+
+# regression: #18
+export def test_doctor_retarget_is_pending_not_error [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        let mod_a = ($home | path join "modules" "mod_a")
+        let mod_b = ($home | path join "modules" "mod_b")
+        let cfg = ($sb | path join ".config")
+        let scripts = ($cfg | path join "scripts")
+        let real_dir = ($cfg | path join "real")
+        let same_mod = ($cfg | path join "same")
+        mkdir ($mod_a | path join "scripts") ($mod_b | path join "scripts") ($mod_b | path join "real") ($mod_b | path join "same") $real_dir
+        "echo b\n" | save -f ($mod_b | path join "scripts" "run.sh")
+        "host\n" | save -f ($real_dir | path join "keep.txt")
+
+        # Live link/junction pointing into mod_a, real dir in place of link, and dangling link into same mod_b
+        test-link-dir ($mod_a | path join "scripts") $scripts
+        test-dangling-link ($mod_b | path join "old-same") $same_mod
+        "name = \"mod_a\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n" | save -f ($mod_a | path join "ygg.toml")
+        "name = \"mod_b\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n[links]\nscripts = \"~/.config/scripts\"\nreal = \"~/.config/real\"\nsame = \"~/.config/same\"\n" | save -f ($mod_b | path join "ygg.toml")
+        "[[modules]]\nname = \"mod_a\"\n[[modules]]\nname = \"mod_b\"\n" | save -f ($home | path join "host.toml")
+
+        let rep = (run-doctor $home --sandbox $sb)
+        let pending = (rows-of $rep "link_pending" | where target == $scripts)
+        assert equal ($pending | length) 1
+        assert equal ($pending | first | get severity) "warn"
+        assert (($pending | first | get detail) | str contains "pending retarget")
+        assert (($pending | first | get detail) | str contains "mod_a")
+        assert equal ($pending | first | get fix) "ygg apply"
+
+        let errors = (rows-of $rep "link")
+        assert equal ($errors | where target == $scripts | length) 0
+        assert equal ($errors | where target == $real_dir | length) 1
+        assert equal ($errors | where target == $same_mod | length) 1
+
+        # After applying the retarget, doctor reports neither error nor pending for scripts
+        apply-links $home (resolve-effective-plan $home) --sandbox $sb --force | ignore
+        let rep_after = (run-doctor $home --sandbox $sb)
+        assert equal ($rep_after | where { |r| ($r.check in ["link", "link_pending"]) and ($r.target == $scripts) } | length) 0
+    }
+}

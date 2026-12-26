@@ -487,6 +487,66 @@ def expand-save-targets [save_targets: list]: nothing -> list {
     } | flatten
 }
 
+# Extract the module name (preserving original casing) when `target_path` lies strictly inside `modules_dir/*`; "" otherwise.
+def module-owner-from-target [target_path: string, modules_dir: string, sep: string]: nothing -> string {
+    if ($target_path == "") or (has-wildcard $target_path) {
+        return ""
+    }
+    let clean_path = { |p: string|
+        if ($nu.os-info.family == "windows") {
+            $p | str replace --regex '^\\\\\?\\(UNC\\)?' '' | str replace -a "/" "\\" | str trim -r -c "\\"
+        } else {
+            $p | str trim -r -c "/"
+        }
+    }
+    let mod_root_raw = (do $clean_path ($modules_dir | path expand -n))
+    let target_raw = (do $clean_path ($target_path | path expand -n))
+    let prefix = ((normalize-case $mod_root_raw) + $sep)
+    let tn = (normalize-case $target_raw)
+    if not ($tn | str starts-with $prefix) {
+        return ""
+    }
+    let root_segs = ($mod_root_raw | split row $sep | length)
+    let target_segs = ($target_raw | split row $sep)
+    if ($target_segs | length) <= $root_segs {
+        return ""
+    }
+    $target_segs | get -o $root_segs | default ""
+}
+
+# Module name owning the symlink/junction `dest` when it points inside `$ygg_home/modules/*`; "" otherwise.
+# Uses `is-link-or-junction` so NTFS junctions on Windows non-admin are recognized, and tries builtin
+# `path expand` before `link-literal-target` (ADR-04: avoid spawning PowerShell on live junctions).
+def link-module-owner [ygg_home: string, dest: string]: nothing -> string {
+    if not (is-link-or-junction $dest) {
+        return ""
+    }
+    let modules_dir = ($ygg_home | path join "modules")
+    let sep = if ($nu.os-info.family == "windows") { "\\" } else { "/" }
+    if ($dest | path exists) and ($modules_dir | path exists) {
+        let resolved_target = (try { $dest | path expand } catch { "" })
+        let resolved_root = (try { $modules_dir | path expand } catch { "" })
+        if ($resolved_target != "") and ($resolved_root != "") {
+            let owner = (module-owner-from-target $resolved_target $resolved_root $sep)
+            if ($owner != "") {
+                return $owner
+            }
+        }
+    }
+    let literal = (link-literal-target $dest)
+    module-owner-from-target $literal $modules_dir $sep
+}
+
+# Return `{ op: "RETARGET", detail: "from <prev_mod>" }` when `dest` is a link into another module, else `fallback`.
+def retarget-or [ygg_home: string, dest: string, module_name: string, fallback: record]: nothing -> record<op: string, detail: string> {
+    let prev_mod = (link-module-owner $ygg_home $dest)
+    if ($prev_mod != "") and ((normalize-case $prev_mod) != (normalize-case $module_name)) {
+        { op: "RETARGET", detail: $"from ($prev_mod)" }
+    } else {
+        $fallback
+    }
+}
+
 # Build the operation plan (RFC-011). Only reads the filesystem and state.
 # Rows: PRUNE first (stale state.links / state.copies), then one row per resolved.targets entry
 # (same order), then one row per expanded [save] destination.
@@ -545,7 +605,9 @@ export def compute-link-ops [
         } else if ($existing_type == "dir_copy") and ($ptype == "dir") and not (is-link-or-junction $dest) and not (link-target-matches $dest $t.src) {
             { op: "OK", detail: "dir_copy preserved" }
         } else if $is_windows and not $t.is_dir {
-            if (is-link-or-junction $dest) or ($ptype == "dir") {
+            if (is-link-or-junction $dest) {
+                retarget-or $ygg_home $dest $t.module { op: "BACKUP_REPLACE", detail: "copy" }
+            } else if ($ptype == "dir") {
                 { op: "BACKUP_REPLACE", detail: "copy" }
             } else {
                 let tracked = ($dest in ($state.copies | columns))
@@ -560,7 +622,7 @@ export def compute-link-ops [
         } else if (link-target-matches $dest $t.src) and ($dest | path exists) {
             { op: "OK", detail: "" }
         } else if (is-link-or-junction $dest) {
-            { op: "RELINK", detail: "" }
+            retarget-or $ygg_home $dest $t.module { op: "RELINK", detail: "" }
         } else if ($ptype != null) {
             { op: "BACKUP_REPLACE", detail: "" }
         } else {
@@ -824,7 +886,7 @@ export def apply-links [
             $active_copies = ($active_copies | append $dest)
             let dir_target = $is_windows and (($dest | path type) == "dir") and not (is-link-or-junction $dest)
             let res = (try {
-                if ($op == "BACKUP_REPLACE") {
+                if ($op in ["BACKUP_REPLACE", "RETARGET"]) {
                     if (is-link-or-junction $dest) {
                         remove-link-only $dest
                     } else {
@@ -834,7 +896,7 @@ export def apply-links [
                 mkdir ($dest | path dirname)
                 let cmd_shim = (write-cmd-shim $dest --if-missing=($op == "OK"))
                 let pre_src = if (($row.src_hash? | default "") != "") { $row.src_hash } else { null }
-                let pre_dest = if ($op == "BACKUP_REPLACE") {
+                let pre_dest = if ($op in ["BACKUP_REPLACE", "RETARGET"]) {
                     ""
                 } else if (($row.dest_hash? | default "") != "") {
                     $row.dest_hash
@@ -884,12 +946,12 @@ export def apply-links [
                     }
                 }
                 if $is_windows {
-                    if ($op == "RELINK") {
+                    if ($op in ["RELINK", "RETARGET"]) {
                         remove-link-only $dest
                     }
                     mkdir ($dest | path dirname)
                     create-windows-dir-link $src_path $dest
-                } else if ($op == "RELINK") {
+                } else if ($op in ["RELINK", "RETARGET"]) {
                     swap-symlink-atomic $src_path $dest
                     { ok: true, type: "symlink", stderr: "" }
                 } else {
