@@ -69,14 +69,10 @@ export def save-state [ygg_home: string, state: record]: nothing -> nothing {
         mkdir $state_dir
     }
     let state_file = ($state_dir | path join "state.json")
-    let rand_id = (random chars --length 8)
-    let tmp_file = ($state_dir | path join $"state.json.tmp.($rand_id)")
-
-    $state | to json --indent 2 | save -f $tmp_file
     if ($state_file | path exists) {
         cp -f $state_file ($state_dir | path join "state.json.bak")
     }
-    mv -f $tmp_file $state_file
+    atomic-save $state_file ($state | to json --indent 2)
 }
 
 # Physical filesystem strategy (RFC-006): 3-way copies for files, junctions for directories, ACL
@@ -281,7 +277,7 @@ export def expand-target-path [raw_path: string, --sandbox: string = ""]: nothin
 
 # Generate a unique backup run identifier (RFC-063)
 export def new-backup-id []: nothing -> string {
-    date now | format date "%Y%m%d_%H%M%S_%f"
+    date now | date to-timezone utc | format date "%Y%m%d_%H%M%S_%f"
 }
 
 # Move regular file or directory to centralized backup directory
@@ -336,11 +332,12 @@ export def backup-existing [
         backup: $dest_path,
         type: $ptype
     }
-    {
+    let index_content = ({
         id: $bid,
         created_at: $created_at,
         entries: ($prev_entries | append $entry)
-    } | to json -i 2 | save -f $index_file
+    } | to json -i 2)
+    atomic-save $index_file $index_content
 
     $dest_path
 }
@@ -408,20 +405,100 @@ export def to-win32-path [p: string]: nothing -> string {
 export def restrict-file-access [path: string]: nothing -> bool {
     let is_windows = (fs-windows)
     if $is_windows {
-        let win_path = (to-win32-path $path)
-        let user = ($env.USERNAME? | default ($env.USER? | default ""))
-        let cmd = if (which icacls.exe | is-not-empty) { "icacls.exe" } else { "icacls" }
-        let res = (try {
-            if ($user != "") {
-                ^$cmd $win_path /inheritance:r $"/grant:r" $"($user):F" | complete
-            } else {
-                ^$cmd $win_path /inheritance:r | complete
+        let cmd = if (which icacls.exe | is-not-empty) {
+            "icacls.exe"
+        } else if (which icacls | is-not-empty) {
+            "icacls"
+        } else {
+            ""
+        }
+        if ($cmd == "") {
+            if ($nu.os-info.family != "windows") {
+                # Emulating Windows on Unix without icacls: still enforce 0600
+                let res = (try { ^chmod 0600 $path | complete } catch { { exit_code: 1 } })
+                return ($res.exit_code == 0)
             }
+            return false
+        }
+        let win_path = (to-win32-path $path)
+        let env_user = ($env.USERNAME? | default "" | str trim)
+        let raw_user = if ($env_user != "") { $env_user } else { ($env.USER? | default "" | str trim) }
+        let user = if ($raw_user != "") {
+            $raw_user
+        } else {
+            try {
+                let w = (^whoami | complete)
+                if $w.exit_code == 0 { $w.stdout | str trim } else { "" }
+            } catch { "" }
+        }
+        if ($user == "") {
+            # Never run /inheritance:r without /grant:r: empty DACL locks out the owner (ADR-03)
+            return false
+        }
+        let res = (try {
+            ^$cmd $win_path /inheritance:r $"/grant:r" $"($user):F" | complete
         } catch { { exit_code: 1 } })
         $res.exit_code == 0
     } else {
         let res = (try { ^chmod 0600 $path | complete } catch { { exit_code: 1 } })
         $res.exit_code == 0
+    }
+}
+
+# Create and populate a temporary file next to dest, ready for atomic move.
+# With --private, creates an empty temp file and restricts permissions (0600 / Windows ACL)
+# BEFORE writing content, eliminating the TOCTOU exposure window (ADR-03).
+export def stage-atomic-file [
+    dest: string,
+    content: string,
+    --private,
+    --mode: string = ""
+]: nothing -> string {
+    let dir = ($dest | path dirname)
+    if ($dir != "") and (($dir | path type) == null) {
+        mkdir $dir
+    }
+    let tmp_file = $"($dest).tmp.(random chars --length 8)"
+    try {
+        if $private {
+            "" | save -f $tmp_file
+            if not (restrict-file-access $tmp_file) {
+                error make { msg: $"Failed to restrict permissions on temporary file '($tmp_file)'" }
+            }
+        }
+        $content | save -f $tmp_file
+        if (not $private) and ($mode != "") and (not (fs-windows)) {
+            let r = (try { ^chmod $mode $tmp_file | complete } catch { { exit_code: 1 } })
+            if $r.exit_code != 0 {
+                error make { msg: $"Failed to chmod ($mode) temporary file '($tmp_file)'" }
+            }
+        }
+        $tmp_file
+    } catch { |err|
+        if (($tmp_file | path type) != null) {
+            try { rm -f $tmp_file } catch { }
+        }
+        error make { msg: $err.msg }
+    }
+}
+
+# Atomically save content to dest via a temp file in the same directory.
+# With --private, creates an empty temp file and restricts permissions (0600 / Windows ACL)
+# BEFORE writing content, eliminating the TOCTOU exposure window (ADR-03).
+export def atomic-save [
+    dest: string,
+    content: string,
+    --private,
+    --mode: string = ""
+]: nothing -> nothing {
+    let tmp_file = (stage-atomic-file $dest $content --private=$private --mode=$mode)
+    try {
+        mv -f $tmp_file $dest
+    } catch { |err|
+        if (($tmp_file | path type) != null) {
+            try { rm -f $tmp_file } catch { }
+        }
+        error make { msg: $err.msg }
     }
 }
 
@@ -495,7 +572,7 @@ export def acquire-host-lock [ygg_home: string, command: string, --no-lock]: not
 
     let payload = {
         pid: $nu.pid,
-        timestamp: (date now | format date "%Y-%m-%dT%H:%M:%SZ"),
+        timestamp: (date now | date to-timezone utc | format date "%Y-%m-%dT%H:%M:%SZ"),
         command: $command,
         user: ($env.USER? | default ($env.USERNAME? | default "")),
         host: $my_host
@@ -506,6 +583,9 @@ export def acquire-host-lock [ygg_home: string, command: string, --no-lock]: not
     let result = (try {
         mut taken = (hard-link-file $tmp $lock_file)
         if not $taken {
+            if (($lock_file | path type) == null) {
+                error make { msg: $"Failed to acquire host lock '($lock_file)': hard link creation failed \(filesystem may not support hard links or directory permissions denied\)." }
+            }
             let lock_data = (try { open $lock_file | from json | if (($in | describe) starts-with "record") { $in } else { {} } } catch { {} })
             let lock_pid = (coerce-pid ($lock_data.pid? | default 0))
             let lock_host = ($lock_data.host? | default $my_host)
@@ -569,19 +649,14 @@ export def begin-journal-transaction [ygg_home: string, plan: record, command: s
         version: 2,
         pid: $nu.pid,
         command: $command,
-        started: (date now | format date "%Y-%m-%dT%H:%M:%SZ"),
+        started: (date now | date to-timezone utc | format date "%Y-%m-%dT%H:%M:%SZ"),
         plan_hash: $plan_hash,
         status: "in_progress",
         failed_step: "",
         error: "",
         steps: $steps
     }
-    let rand_id = (random chars --length 8)
-    let tmp_file = ($state_dir | path join $"journal.json.tmp.($rand_id)")
-    $payload | to json --indent 2 | save -f $tmp_file
-    restrict-file-access $tmp_file | ignore
-    mv -f $tmp_file $journal_file
-    restrict-file-access $journal_file | ignore
+    atomic-save $journal_file ($payload | to json --indent 2) --private
     $journal_file
 }
 
@@ -599,12 +674,7 @@ export def record-journal-step [ygg_home: string, step_name: string, status: str
     let steps = ($loaded.steps? | default {})
     let updated_steps = ($steps | upsert $step_name $status)
     let updated_payload = ($loaded | upsert steps $updated_steps)
-    let rand_id = (random chars --length 8)
-    let tmp_file = ($state_dir | path join $"journal.json.tmp.($rand_id)")
-    $updated_payload | to json --indent 2 | save -f $tmp_file
-    restrict-file-access $tmp_file | ignore
-    mv -f $tmp_file $journal_file
-    restrict-file-access $journal_file | ignore
+    atomic-save $journal_file ($updated_payload | to json --indent 2) --private
 }
 
 # Fail transaction journal by recording failure status, failed step, and error message (RFC-043)
@@ -653,12 +723,7 @@ export def fail-journal-transaction [ygg_home: string, error_msg: string]: nothi
         | upsert steps $updated_steps
     )
 
-    let rand_id = (random chars --length 8)
-    let tmp_file = ($state_dir | path join $"journal.json.tmp.($rand_id)")
-    $updated_payload | to json --indent 2 | save -f $tmp_file
-    restrict-file-access $tmp_file | ignore
-    mv -f $tmp_file $journal_file
-    restrict-file-access $journal_file | ignore
+    atomic-save $journal_file ($updated_payload | to json --indent 2) --private
 }
 
 # Commit transaction journal by removing $YGG_HOME/.state/journal.json (RFC-043)

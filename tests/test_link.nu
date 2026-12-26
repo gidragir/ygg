@@ -336,6 +336,8 @@ os = ["windows"]
             assert ($target_nu | path exists)
             assert ($target_cmd | path exists)
             let cmd_content = (open --raw $target_cmd)
+            # regression: #55
+            assert ($cmd_content | str contains "setlocal")
             assert ($cmd_content | str contains "nu \"%~dp0hello.nu\" %*")
 
             # Unlink removes both target script and .cmd shim

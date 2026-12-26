@@ -3,7 +3,7 @@
 
 use manifest.nu [load-container-settings, load-host-config, save-host-config, load-module-manifest, validate-module-os, collect-scope-container-files, resolve-effective-plan]
 use link.nu [unlink-module, is-link-or-junction, remove-link-only, backup-with-notice, link-target-matches, resolve-link-targets, compute-link-ops, normalize-case]
-use state.nu [detect-host-os, load-state, ensure-ygg-dirs, to-win32-path]
+use state.nu [detect-host-os, load-state, ensure-ygg-dirs, to-win32-path, fs-windows]
 use container.nu [down-module-stacks, discover-stacks, detect-container-runtime, list-running-projects, container-status-label]
 use pkg.nu [run-with-timeout]
 
@@ -142,11 +142,24 @@ export def register-staged-module [ygg_home: string, prep: record, --force]: not
             }
 
             if $is_local {
-                if ($nu.os-info.family == "windows") {
-                    # RFC-025: a failed junction must not register the module
-                    let res = (^cmd /c mklink /J (to-win32-path $mod_dest) (to-win32-path $prep.path) | complete)
-                    if $res.exit_code != 0 {
-                        error make { msg: $"Failed to link module '($prep.name)' to '($prep.path)': ($res.stdout | str trim) ($res.stderr | str trim)" }
+                if (fs-windows) {
+                    if ($nu.os-info.family != "windows") {
+                        # Emulating Windows on Unix: symlink emulates the junction (RFC-006)
+                        let r = (^ln -sfn $prep.path $mod_dest | complete)
+                        if $r.exit_code != 0 {
+                            error make { msg: $"Failed to link module '($prep.name)' to '($prep.path)': ($r.stderr | str trim)" }
+                        }
+                    } else {
+                        # RFC-025: try junction first, then directory symlink (e.g. UNC); do not register on failure
+                        let win_dest = (to-win32-path $mod_dest)
+                        let win_src = (to-win32-path $prep.path)
+                        let res_j = (try { ^cmd /c mklink /J $win_dest $win_src | complete } catch { |e| { exit_code: 1, stdout: "", stderr: $e.msg } })
+                        if $res_j.exit_code != 0 {
+                            let res_d = (try { ^cmd /c mklink /D $win_dest $win_src | complete } catch { |e| { exit_code: 1, stdout: "", stderr: $e.msg } })
+                            if $res_d.exit_code != 0 {
+                                error make { msg: $"Failed to link module '($prep.name)' to '($prep.path)': ($res_j.stdout | str trim) ($res_j.stderr | str trim) | ($res_d.stdout | str trim) ($res_d.stderr | str trim)" }
+                            }
+                        }
                     }
                 } else {
                     ^ln -s $prep.path $mod_dest

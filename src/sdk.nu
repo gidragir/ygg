@@ -1,7 +1,7 @@
 # src/sdk.nu
 # Yggdrasil configuration manager — Reactive SDK & setup.nu runner
 
-use state.nu [get-ygg-home, load-state, save-state, expand-target-path, fs-windows]
+use state.nu [get-ygg-home, load-state, save-state, expand-target-path, fs-windows, atomic-save, stage-atomic-file]
 use pkg.nu [run-with-timeout, sudo-available, prepare-sudo-for-progress]
 use progress.nu [progress-clear-line]
 use link.nu [parse-services-tree, is-link-or-junction, remove-link-only, link-target-matches, swap-symlink-atomic, create-windows-dir-link, backup-with-notice]
@@ -202,23 +202,16 @@ export def merge-json [
     # 4. Merge deep: existing host data + declarative module fragment
     let merged = ($existing_record | merge deep $fragment)
 
-    # 5. Atomic write: write to tmp file in same directory, chmod, then mv -f
-    let tmp_file = $"($dest).tmp.(random chars --length 8)"
+    # 5. Atomic write: create & restrict tmp file in same directory before writing content, then mv -f
+    let tmp_file = (stage-atomic-file $dest ($merged | to json --indent 2) --private=($mode == "0600") --mode=$mode)
     try {
-        $merged | to json --indent 2 | save -f $tmp_file
-        if ($nu.os-info.family != "windows") {
-            try { ^chmod $mode $tmp_file | complete | ignore } catch { }
-        }
         if $is_link {
             remove-link-only $dest
         }
         mv -f $tmp_file $dest
-        if ($nu.os-info.family != "windows") {
-            try { ^chmod $mode $dest | complete | ignore } catch { }
-        }
     } catch { |err|
-        if ($tmp_file | path exists) {
-            rm -f $tmp_file
+        if (($tmp_file | path type) != null) {
+            try { rm -f $tmp_file } catch { }
         }
         error make { msg: $err.msg }
     }
@@ -290,11 +283,7 @@ export def export-secrets [
     }
 
     let content = if ($lines | is-empty) { "" } else { ($lines | str join "\n") + "\n" }
-    $content | save -f $dest
-
-    if ($nu.os-info.family != "windows") {
-        try { ^chmod 0600 $dest | complete | ignore } catch { }
-    }
+    atomic-save $dest $content --private
 }
 
 # Run a module's setup.nu procedural script in an isolated subshell with standard YGG environment variables.

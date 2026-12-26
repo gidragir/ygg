@@ -1,7 +1,7 @@
 # src/env.nu
 # Yggdrasil configuration manager — Environment, Aliases & Secrets Compiler
 
-use state.nu [detect-host-os, expand-target-path, restrict-file-access]
+use state.nu [detect-host-os, expand-target-path, restrict-file-access, atomic-save]
 use manifest.nu [load-host-config]
 
 # Format consolidated PowerShell script to update Windows User Environment (HKCU\Environment)
@@ -187,13 +187,7 @@ def quote-lazy-arg [shell: string, arg: string]: nothing -> string {
     match $shell {
         "fish" => { $"'($arg | str replace --all '\' '\\' | str replace --all "'" "\\'")'" }
         "ps1" => { $"'($arg | str replace --all "'" "''")'" }
-        "nu" => {
-            if not ($arg | str contains "'") {
-                $"'($arg)'"
-            } else {
-                $"\"($arg | str replace --all '\' '\\' | str replace --all '"' '\"')\""
-            }
-        }
+        "nu" => { $arg | to nuon --raw }
         _ => { $"'($arg | str replace --all "'" "'\\''")'" }
     }
 }
@@ -304,6 +298,16 @@ export def resolve-secret-value [raw: string]: nothing -> string {
     }
 }
 
+# Validate and trim an alias body for raw-body shells (nu, ps1).
+# Rejects ';' and '}' which could break out of a function wrapper or start a new statement.
+def sanitize-alias-body [name: string, raw: string]: nothing -> string {
+    let body = ($raw | str replace --all --regex '\r?\n' ' ' | str trim)
+    if ($body | str contains ";") or ($body | str contains "}") {
+        error make { msg: $"Alias '($name)' contains forbidden character \(';' or '}'\) in body" }
+    }
+    $body
+}
+
 # Compile environment variables, secrets, and aliases across active modules and hosts
 export def compile-environment [
     ygg_home: string,
@@ -341,6 +345,11 @@ export def compile-environment [
     # 2. Build environment items { key, kind, value_or_argv }
     let plan_env = ($plan.env? | default {})
     let merged_aliases = ($plan.aliases? | default {})
+
+    # Validate and sanitize alias bodies once before writing any files so failures stay atomic
+    let sanitized_aliases = ($merged_aliases | transpose k v | reduce -f {} { |it, acc|
+        $acc | upsert $it.k (sanitize-alias-body $it.k ($it.v | into string))
+    })
 
     mut env_map = {}
     for row in ($plan_env | transpose k v) {
@@ -406,7 +415,7 @@ export def compile-environment [
         $nu_lines = ($nu_lines | append $"$env.PATH = \($env.PATH | prepend \(($path_entries | to nuon)) | uniq)")
     }
     let env_nu_content = ($nu_lines | str join "\n") + "\n"
-    $env_nu_content | save -f $env_nu_path
+    atomic-save $env_nu_path $env_nu_content --private
 
     # 5. Generate env.zsh
     let env_zsh_path = ($env_dir | path join "env.zsh")
@@ -426,7 +435,7 @@ export def compile-environment [
         $zsh_lines = ($zsh_lines | append $"path=\(($zp) $path\)")
     }
     let env_zsh_content = if ($zsh_lines | is-empty) { "" } else { ($zsh_lines | str join "\n") + "\n" }
-    $env_zsh_content | save -f $env_zsh_path
+    atomic-save $env_zsh_path $env_zsh_content --private
 
     # 6. Generate env.ps1
     let env_ps1_path = ($env_dir | path join "env.ps1")
@@ -441,7 +450,7 @@ export def compile-environment [
         }
     }
     let env_ps1_content = if ($ps1_lines | is-empty) { "" } else { ($ps1_lines | str join "\n") + "\n" }
-    $env_ps1_content | save -f $env_ps1_path
+    atomic-save $env_ps1_path $env_ps1_content --private
 
     # 6b. Generate env.fish
     let env_fish_path = ($env_dir | path join "env.fish")
@@ -461,18 +470,17 @@ export def compile-environment [
         $fish_lines = ($fish_lines | append $"fish_add_path -g ($fp)")
     }
     let env_fish_content = if ($fish_lines | is-empty) { "" } else { ($fish_lines | str join "\n") + "\n" }
-    $env_fish_content | save -f $env_fish_path
+    atomic-save $env_fish_path $env_fish_content --private
 
     # 7. Generate aliases.nu
     let aliases_nu_path = ($env_dir | path join "aliases.nu")
     mut nu_alias_lines = []
-    for k in ($merged_aliases | columns) {
-        # nu alias bodies are raw command text; a line break would start a new statement
-        let v = ($merged_aliases | get $k | into string | str replace --all --regex '\r?\n' ' ')
+    for k in ($sanitized_aliases | columns) {
+        let v = ($sanitized_aliases | get $k)
         $nu_alias_lines = ($nu_alias_lines | append $"alias ($k) = ($v)")
     }
     let aliases_nu_content = if ($nu_alias_lines | is-empty) { "" } else { ($nu_alias_lines | str join "\n") + "\n" }
-    $aliases_nu_content | save -f $aliases_nu_path
+    atomic-save $aliases_nu_path $aliases_nu_content --private
 
     # 8. Generate aliases.zsh
     let aliases_zsh_path = ($env_dir | path join "aliases.zsh")
@@ -483,7 +491,7 @@ export def compile-environment [
         $zsh_alias_lines = ($zsh_alias_lines | append $"alias ($k)='($esc)'")
     }
     let aliases_zsh_content = if ($zsh_alias_lines | is-empty) { "" } else { ($zsh_alias_lines | str join "\n") + "\n" }
-    $aliases_zsh_content | save -f $aliases_zsh_path
+    atomic-save $aliases_zsh_path $aliases_zsh_content --private
 
     # 8b. Generate aliases.fish
     let aliases_fish_path = ($env_dir | path join "aliases.fish")
@@ -494,13 +502,13 @@ export def compile-environment [
         $fish_alias_lines = ($fish_alias_lines | append $"alias ($k) '($esc)'")
     }
     let aliases_fish_content = if ($fish_alias_lines | is-empty) { "" } else { ($fish_alias_lines | str join "\n") + "\n" }
-    $aliases_fish_content | save -f $aliases_fish_path
+    atomic-save $aliases_fish_path $aliases_fish_content --private
 
     # 9. Generate aliases.ps1 (function wrapper with recursion guard)
     let aliases_ps1_path = ($env_dir | path join "aliases.ps1")
     mut ps1_alias_lines = []
-    for k in ($merged_aliases | columns) {
-        let cmd = ($merged_aliases | get $k | into string)
+    for k in ($sanitized_aliases | columns) {
+        let cmd = ($sanitized_aliases | get $k)
         let parts = ($cmd | split row -r '\s+' | where { |it| $it != "" })
         let first_word = ($parts | first | default "")
         if ($first_word == $k) {
@@ -514,31 +522,17 @@ export def compile-environment [
         }
     }
     let aliases_ps1_content = if ($ps1_alias_lines | is-empty) { "" } else { ($ps1_alias_lines | str join "\n") + "\n" }
-    $aliases_ps1_content | save -f $aliases_ps1_path
+    atomic-save $aliases_ps1_path $aliases_ps1_content --private
 
-    # 10. Ensure local.nu exists (never overwrite existing)
+    # 10. Ensure local.nu exists with restricted permissions (never overwrite existing)
     let local_nu_path = ($env_dir | path join "local.nu")
     if not ($local_nu_path | path exists) {
-        "" | save -f $local_nu_path
+        atomic-save $local_nu_path "" --private
+    } else {
+        restrict-file-access $local_nu_path | ignore
     }
 
-    # 11. Restrict permissions (0600 on Unix, inheritance reset & owner:F on Windows) (RFC-049)
-    let env_files = [
-        $env_nu_path,
-        $env_zsh_path,
-        $env_ps1_path,
-        $env_fish_path,
-        $aliases_nu_path,
-        $aliases_zsh_path,
-        $aliases_ps1_path,
-        $aliases_fish_path,
-        $local_nu_path
-    ]
-    for f in $env_files {
-        restrict-file-access $f | ignore
-    }
-
-    # 12. Linux systemd environment.d/99-ygg.conf (static receivers filter kind != "literal", RFC-042)
+    # 11. Linux systemd environment.d/99-ygg.conf (static receivers filter kind != "literal", RFC-042)
     let skipped_external = ($items | where kind != "literal")
     for it in $skipped_external {
         print -e $"[ygg] Warning: external secret '($it.key)' skipped for static environment receivers"
@@ -547,7 +541,7 @@ export def compile-environment [
     let static_env = ($items | where kind == "literal" | reduce -f {} { |it, acc| $acc | upsert $it.key $it.value_or_argv })
 
     let host_os = (detect-host-os)
-    if ($host_os.os == "linux") or ($nu.os-info.family != "windows") or ($sb != "") {
+    if ($host_os.os == "linux") or (($sb != "") and ($host_os.os != "macos")) {
         let conf_path = (expand-target-path "~/.config/environment.d/99-ygg.conf" --sandbox $sb)
         let conf_dir = ($conf_path | path dirname)
         if not ($conf_dir | path exists) {
@@ -564,8 +558,7 @@ export def compile-environment [
             $conf_lines = ($conf_lines | append $"($k)=\"($esc_val)\"")
         }
         let conf_content = if ($conf_lines | is-empty) { "" } else { ($conf_lines | str join "\n") + "\n" }
-        $conf_content | save -f $conf_path
-        restrict-file-access $conf_path | ignore
+        atomic-save $conf_path $conf_content --private
     }
 
     # 13. System session updates (strictly skipped under sandbox)

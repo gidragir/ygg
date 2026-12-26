@@ -3,7 +3,8 @@ use ../src/state.nu *
 use ../src/manifest.nu *
 use ../src/link.nu *
 use ../src/sdk.nu *
-use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link]
+use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
+use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli]
 
 export def test_onchange_skips_recovers_missing_target_and_rolls_back_on_error [] {
     with-temp-ygg { |home|
@@ -921,5 +922,56 @@ on_change = "reload-ext"' | save -f ($custom_dir | path join "ygg.toml")
             let h2 = ((load-state $home).hashes | get "on_change:extmod:a.conf")
             assert ($h1 != $h2)
         }
+    }
+}
+
+# regression: #55
+export def test_sdk_atomic_private_writes_abort_on_acl_failure [] {
+    with-temp-ygg { |home|
+        let bin = ($home | path join "mock-bin")
+        let sec = ($home | path join "secrets.toml")
+        "[env]\nTOKEN = \"s3cr3t\"\n" | save -f $sec
+        let env_out = ($home | path join "out.env")
+        let frag = ($home | path join "frag.json")
+        '{"k":"v"}' | save -f $frag
+        let json_out = ($home | path join "cfg.json")
+
+        # export-secrets leaves no temp files on normal write
+        export-secrets $env_out --keys ["TOKEN"]
+        assert ($env_out | path exists)
+        if ($nu.os-info.family != "windows") {
+            assert equal (ls -l $env_out | get 0.mode) "rw-------"
+        }
+        assert equal (ls -a $home | where { |f| ($f.name | path basename) | str contains ".tmp." } | length) 0
+
+        if ($nu.os-info.family == "windows") {
+            let acl = (read-windows-acl $env_out)
+            assert $acl.ok $acl.err
+            assert (not (is-windows-acl-insecure $acl.out)) $acl.out
+            return
+        }
+
+        # Simulate failing icacls under Windows FS override
+        rm -f $env_out
+        write-mock-cli $bin "icacls" "exit 1" "exit /b 1"
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+        let sub_path = (($env | get $path_key) | prepend $bin | str join (char esep))
+        with-env ({ YGG_HOST_OS_OVERRIDE: "windows", USERNAME: "alice" } | insert $path_key $sub_path) {
+            let e1 = (try { export-secrets $env_out --keys ["TOKEN"]; false } catch { true })
+            assert $e1 "export-secrets must fail if ACL restriction fails"
+            assert (not ($env_out | path exists))
+
+            let e2 = (try { merge-json $frag $json_out --mode "0600"; false } catch { true })
+            assert $e2 "merge-json --mode 0600 must fail if ACL restriction fails"
+            assert (not ($json_out | path exists))
+
+            # Existing symlink target must remain intact when merge-json fails before rename
+            let link_dest = ($home | path join "link.json")
+            test-dangling-link ($home | path join "nonexistent") $link_dest
+            let e3 = (try { merge-json $frag $link_dest --mode "0600"; false } catch { true })
+            assert $e3 "merge-json on symlink must fail if ACL restriction fails"
+            assert equal ($link_dest | path type) "symlink"
+        }
+        assert equal (ls -a $home | where { |f| ($f.name | path basename) | str contains ".tmp." } | length) 0
     }
 }
