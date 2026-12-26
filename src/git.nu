@@ -1,11 +1,13 @@
 # src/git.nu
 # Yggdrasil configuration manager — Module Git Manager & local directory linker
 
-use manifest.nu [load-container-settings, load-host-config, save-host-config, load-module-manifest, validate-module-os]
-use link.nu [unlink-module, is-link-or-junction, remove-link-only, backup-with-notice, link-target-matches]
+use manifest.nu [load-container-settings, load-host-config, save-host-config, load-module-manifest, validate-module-os, collect-scope-container-files, resolve-effective-plan]
+use link.nu [unlink-module, is-link-or-junction, remove-link-only, backup-with-notice, link-target-matches, resolve-link-targets, compute-link-ops, normalize-case]
 use state.nu [detect-host-os, load-state, ensure-ygg-dirs, to-win32-path]
 use container.nu [down-module-stacks, discover-stacks, detect-container-runtime, list-running-projects, container-status-label]
 use pkg.nu [run-with-timeout]
+
+const GIT_NET_TIMEOUT_SEC = 120
 
 # Raise when a real (non-link) Git module directory has uncommitted changes.
 # Shared guard of `add` (replacing the module) and `remove`.
@@ -72,6 +74,9 @@ def stage-module [ygg_home: string, source: string, scopes: list<string>, force:
         } else {
             $source
         }
+        if ($source | str starts-with "-") or ($git_url | str starts-with "-") {
+            error make { msg: $"Invalid git URL '($source)': must not start with '-'" }
+        }
 
         # read-only (add --dry-run): clone into a system temp dir, YGG_HOME stays untouched.
         # Built-in (uutils) mktemp: atomic and cross-platform, no Unix `mktemp` on PATH required
@@ -84,9 +89,9 @@ def stage-module [ygg_home: string, source: string, scopes: list<string>, force:
         }
 
         let clone_res = if $read_only {
-            run-with-timeout ["git" "clone" $git_url $tmp_clone] 0
+            run-with-timeout ["git" "clone" "--" $git_url $tmp_clone] $GIT_NET_TIMEOUT_SEC
         } else {
-            run-with-timeout ["git" "clone" "--progress" $git_url $tmp_clone] 0 --label $"[git] clone ($source)"
+            run-with-timeout ["git" "clone" "--progress" "--" $git_url $tmp_clone] $GIT_NET_TIMEOUT_SEC --label $"[git] clone ($source)"
         }
         if $clone_res.exit_code != 0 {
             discard-staged-module { tmp_clone: $tmp_clone }
@@ -247,7 +252,7 @@ export def checkout-module-ref [mod_path: string, ref: string, rev: string]: not
         return { status: "error", message: $"module has uncommitted changes in '($mod_path)'", head: (do $head_of) }
     }
     let mod_label = ($mod_path | path basename)
-    let fetch = (run-with-timeout ["git" "-C" $mod_path "fetch" "--progress" "--all" "--tags"] 0 --label $"[git] fetch ($mod_label)")
+    let fetch = (run-with-timeout ["git" "-C" $mod_path "fetch" "--progress" "--all" "--tags"] $GIT_NET_TIMEOUT_SEC --label $"[git] fetch ($mod_label)")
     if $fetch.exit_code != 0 {
         return { status: "error", message: $"git fetch failed: ($fetch.stderr | str trim)", head: (do $head_of) }
     }
@@ -260,7 +265,7 @@ export def checkout-module-ref [mod_path: string, ref: string, rev: string]: not
     }
     for step in $steps {
         let res = if ($step | first) == "pull" {
-            run-with-timeout ["git" "-C" $mod_path "pull" "--progress" "--rebase"] 0 --label $"[git] pull ($mod_label)"
+            run-with-timeout ["git" "-C" $mod_path "pull" "--progress" "--rebase"] $GIT_NET_TIMEOUT_SEC --label $"[git] pull ($mod_label)"
         } else {
             ^git -C $mod_path ...$step | complete
         }
@@ -332,7 +337,7 @@ export def update-module [ygg_home: string, name: string]: nothing -> record {
         let r = (checkout-module-ref $mod_path $pin_ref $pin_rev)
         { ok: ($r.status == "ok"), stderr: $r.message }
     } else {
-        let r = (run-with-timeout ["git" "-C" $mod_path "pull" "--progress" "--rebase"] 0 --label $"[git] pull ($mod_path | path basename)")
+        let r = (run-with-timeout ["git" "-C" $mod_path "pull" "--progress" "--rebase"] $GIT_NET_TIMEOUT_SEC --label $"[git] pull ($mod_path | path basename)")
         { ok: ($r.exit_code == 0), stderr: $r.stderr }
     }
     if not $upd.ok {
@@ -441,28 +446,52 @@ export def modules-status [ygg_home: string]: nothing -> table {
     let host_cfg = (load-host-config $ygg_home)
     let state = (load-state $ygg_home)
     let sync = (copy-sync-status $state)
+    let host_os = (detect-host-os)
     let has_git = (which git | is-not-empty)
     let state_containers = ($state.containers? | default [])
     let cfg_mods = ($host_cfg.modules? | default [])
 
-    # Discover base/auto stacks per module without resolve-effective-plan (broken modules show "?")
-    let mod_stacks_list = ($cfg_mods | each { |mod|
-        let name = $mod.name
-        let mod_path = if ($mod.path? != null) and ($mod.path != "") {
-            $mod.path
-        } else {
-            ($ygg_home | path join "modules" $name)
-        }
-        let enabled_flag = (($mod.containers? | default null) == true)
-        try {
-            let manifest = (load-module-manifest $mod_path)
-            let stacks = (discover-stacks $name $mod_path ($manifest.containers? | default {}) []
-                | each { |st| $st | upsert enabled $enabled_flag })
-            { ok: true, stacks: $stacks }
-        } catch {
-            { ok: false, stacks: [] }
-        }
+    # Resolve the full plan once (same read-only pipeline as doctor) for both scoped container stacks
+    # and planned link checks; fall back to per-module discovery when any manifest is broken ("?").
+    let plan_ctx = (try {
+        let plan = (resolve-effective-plan $ygg_home)
+        let resolved = (resolve-link-targets $plan)
+        let ops = (compute-link-ops $ygg_home $resolved)
+        let target_keys = ($resolved.targets? | default [] | each { |t| $"($t.module)\u{0}(normalize-case $t.dest)" })
+        let link_issue_mods = ($ops | where { |o|
+            ($o.op not-in ["OK", "PRUNE"]) and ($"($o.module)\u{0}(normalize-case $o.dest)" in $target_keys)
+        } | get -o module | default [] | uniq)
+        { ok: true, containers: ($plan.containers? | default []), link_issue_mods: $link_issue_mods }
+    } catch {
+        { ok: false, containers: [], link_issue_mods: [] }
     })
+
+    # Reuse plan.containers on the happy path; fall back per module so broken modules still show "?"
+    let mod_stacks_list = if $plan_ctx.ok {
+        $cfg_mods | each { |mod|
+            { ok: true, stacks: ($plan_ctx.containers | where { |st| $st.module == $mod.name }) }
+        }
+    } else {
+        $cfg_mods | each { |mod|
+            let name = $mod.name
+            let mod_path = if ($mod.path? != null) and ($mod.path != "") {
+                $mod.path
+            } else {
+                ($ygg_home | path join "modules" $name)
+            }
+            let enabled_flag = (($mod.containers? | default null) == true)
+            let active_scopes = ($host_os.auto_scopes | append ($mod.scopes? | default []) | uniq)
+            try {
+                let manifest = (load-module-manifest $mod_path)
+                let scope_files = (collect-scope-container-files $manifest $active_scopes)
+                let stacks = (discover-stacks $name $mod_path ($manifest.containers? | default {}) $scope_files
+                    | each { |st| $st | upsert enabled $enabled_flag })
+                { ok: true, stacks: $stacks }
+            } catch {
+                { ok: false, stacks: [] }
+            }
+        }
+    }
 
     let has_enabled_stacks = ($mod_stacks_list | any { |e| $e.ok and ($e.stacks | any { |st| $st.enabled }) })
     let rt = if $has_enabled_stacks {
@@ -512,7 +541,8 @@ export def modules-status [ygg_home: string]: nothing -> table {
         }
 
         let mod_links = ($state.links | columns | where { |k| (($state.links | get $k | get -o module) == $name) })
-        let links_ok = ($mod_links | all { |dest| link-entry-ok $dest ($state.links | get $dest) })
+        let state_links_ok = ($mod_links | all { |dest| link-entry-ok $dest ($state.links | get $dest) })
+        let links_ok = ($state_links_ok and ($name not-in $plan_ctx.link_issue_mods))
         let mod_sync = ($sync | where { |r| $r.module == $name })
         let containers_col = if (not $mod_entry.ok) {
             "?"

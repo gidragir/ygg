@@ -566,6 +566,31 @@ def native-rel [rel: string]: nothing -> string {
     $rel | str replace --all "/" (char path_sep) | str replace --all "\\" (char path_sep)
 }
 
+# Collect container stack file paths declared under active [scope.<expr>.containers].files (RFC-059)
+export def collect-scope-container-files [manifest: record, active_scopes: list<string>]: nothing -> list<string> {
+    mut files = []
+    let manifest_scopes = ($manifest.scope? | default {})
+    let scope_keys = if (($manifest_scopes | describe) starts-with "record") {
+        $manifest_scopes | columns
+    } else {
+        []
+    }
+    for scope_key in $scope_keys {
+        if (eval-scope-expression $scope_key $active_scopes) {
+            let scope_data = ($manifest_scopes | get -o $scope_key)
+            if ($scope_data != null) and ($scope_data.containers?.files? != null) {
+                let cf = if (($scope_data.containers.files | describe) starts-with "list") {
+                    $scope_data.containers.files
+                } else {
+                    [$scope_data.containers.files]
+                }
+                $files = ($files | append $cf | uniq)
+            }
+        }
+    }
+    $files
+}
+
 # Resolve effective plan across active modules and scopes
 # --extra-modules: virtual { name, path, scopes } entries (RFC-012, `ygg add` preview / pre-flight);
 # an entry replaces the host.toml module of the same name and goes last, as a real `add` would.
@@ -664,7 +689,7 @@ export def resolve-effective-plan [
         # Collect module's aliases
         mut mod_aliases = $manifest.aliases
         # Collect module's path
-        mut mod_scope_container_files = []
+        let mod_scope_container_files = (collect-scope-container-files $manifest $active_scopes)
         mut mod_path = ($manifest.path? | default [])
         if not (($mod_path | describe) starts-with "list") {
             $mod_path = [$mod_path]
@@ -690,11 +715,6 @@ export def resolve-effective-plan [
                             let added = ($scope_data.packages | get $mgr)
                             $mod_packages = ($mod_packages | upsert $mgr ($cur | append $added | uniq))
                         }
-                    }
-                    # container stacks in scope (kept apart from base files, RFC-059)
-                    if ($scope_data.containers?.files? != null) {
-                        let cf = if (($scope_data.containers.files | describe) starts-with "list") { $scope_data.containers.files } else { [$scope_data.containers.files] }
-                        $mod_scope_container_files = ($mod_scope_container_files | append $cf | uniq)
                     }
                     # links in scope
                     if ($scope_data.links? != null) {
