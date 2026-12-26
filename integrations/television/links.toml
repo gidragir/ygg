@@ -1,0 +1,5 @@
+[scope.unix]
+"cable/*" = "~/.config/television/cable/*"
+
+[scope.windows]
+"cable/*" = "$LOCALAPPDATA/television/config/cable/*"

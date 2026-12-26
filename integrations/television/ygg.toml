@@ -1,0 +1,3 @@
+name = "television"
+os = ["linux", "windows", "macos"]
+description = "Television (tv) cable channels for ygg modules, doctor findings, and command palette"

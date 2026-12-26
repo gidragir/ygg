@@ -1,0 +1,23 @@
+[metadata]
+name = "ygg-commands"
+description = "Command palette for ygg subcommands (excludes free-text add/init)"
+requirements = ["ygg", "nu"]
+
+[source]
+shell = "nu"
+command = '''let res = (^ygg __complete commands --json | complete); if ($res.exit_code != 0) or (($res.stdout | str trim) == "") { "" } else { $res.stdout | from json | where { |c| $c.value not-in ["add", "init"] } | each { |c| let val = ($c.value | str replace --all --regex '[\r\n\t]+' ' '); let desc = ($c.description | str replace --all --regex '[\r\n\t]+' ' '); $"($val)\t($desc)" } | str join (char nl) }'''
+display = '{split:\t:0}  {split:\t:1}'
+output = '{split:\t:0}'
+
+[preview]
+shell = "nu"
+command = 'ygg {split:\t:0} --help'
+
+[keybindings]
+enter = "actions:run"
+
+[actions.run]
+description = "Run the selected ygg subcommand (hands over terminal)"
+command = 'ygg {split:\t:0}'
+mode = "execute"
+shell = "nu"

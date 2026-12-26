@@ -1,0 +1,23 @@
+[metadata]
+name = "ygg-doctor"
+description = "Browse ygg doctor findings and run doctor --fix"
+requirements = ["ygg", "nu"]
+
+[source]
+shell = "nu"
+command = '''let res = (^ygg doctor --json | complete); if (($res.stdout | str trim) == "") { "" } else { let rows = (try { $res.stdout | from json } catch { [] }); $rows | each { |r| let sev = ($r.severity | str replace --all --regex '[\r\n\t]+' ' '); let chk = ($r.check | str replace --all --regex '[\r\n\t]+' ' '); let tgt = ($r.target | str replace --all --regex '[\r\n\t]+' ' '); let det = ($r.detail | str replace --all --regex '[\r\n\t]+' ' '); let fix = ($r.fix | str replace --all --regex '[\r\n\t]+' ' '); $"($sev)\t($chk)\t($tgt)\t($det)\t($fix)" } | str join (char nl) }'''
+display = '[{split:\t:0}] {split:\t:1}  {split:\t:2}'
+output = '{split:\t:2}'
+
+[preview]
+shell = "nu"
+command = '''print ("Severity: " + r###'{split:\t:0}'###); print ("Check:    " + r###'{split:\t:1}'###); print ("Target:   " + r###'{split:\t:2}'###); print ""; print "Detail:"; print ("  " + r###'{split:\t:3}'###); print ""; print "Fix:"; print ("  " + r###'{split:\t:4}'###)'''
+
+[keybindings]
+ctrl-f = "actions:fix"
+
+[actions.fix]
+description = "Run ygg doctor --fix interactively (hands over terminal)"
+command = "ygg doctor --fix"
+mode = "execute"
+shell = "nu"
