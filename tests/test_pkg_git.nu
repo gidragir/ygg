@@ -2529,7 +2529,7 @@ export def test_cli_pin_unpin_versions_rollback_e2e [] {
             let apply0 = (^nu $ygg_bin apply --sandbox $sb | complete)
             assert equal $apply0.exit_code 0 $apply0.stderr
             let dest = ($sb | path join ".config" "demo" "cfg.txt")
-            assert equal (open --raw $dest) "v110\n"
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v110\n"
 
             # No history yet -> rollback exits non-zero
             let rb_empty = (^nu $ygg_bin rollback --sandbox $sb | complete)
@@ -2544,13 +2544,13 @@ export def test_cli_pin_unpin_versions_rollback_e2e [] {
             # pin --dry-run does not modify host.toml or deployed file
             let pin_dr = (^nu $ygg_bin pin demo v1.0.0 --dry-run --sandbox $sb | complete)
             assert equal $pin_dr.exit_code 0 $pin_dr.stderr
-            assert equal (open --raw $dest) "v110\n"
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v110\n"
             assert equal ((load-host-config $home | get modules | where name == "demo" | first).ref? | default "") ""
 
             # real pin checks out v1.0.0, sets ref in host.toml, and applies
             let pin_ok = (^nu $ygg_bin pin demo v1.0.0 --sandbox $sb | complete)
             assert equal $pin_ok.exit_code 0 $pin_ok.stderr
-            assert equal (open --raw $dest) "v10\n"
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v10\n"
             assert equal ((load-host-config $home | get modules | where name == "demo" | first).ref? | default "") "v1.0.0"
 
             # unpin clears ref in host.toml and returns module to main (no manual git checkout needed)
@@ -2559,7 +2559,7 @@ export def test_cli_pin_unpin_versions_rollback_e2e [] {
             assert ("ref" not-in ((load-host-config $home | get modules | where name == "demo" | first) | columns))
             let clone = ($home | path join "modules" "demo")
             assert equal (^git -C $clone branch --show-current | str trim) "main"
-            assert equal (open --raw $dest) "v110\n"
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v110\n"
 
             # Advance upstream and run ygg update directly after unpin
             "vnext\n" | save -f ($u.work | path join "cfg.txt")
@@ -2568,7 +2568,7 @@ export def test_cli_pin_unpin_versions_rollback_e2e [] {
 
             let upd1 = (^nu $ygg_bin update | complete)
             assert equal $upd1.exit_code 0 $upd1.stderr
-            assert equal (open --raw $dest) "vnext\n"
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "vnext\n"
             assert equal (list-lock-snapshots $home | length) 1
 
             # Second no-op update must NOT overwrite history with a duplicate snapshot
@@ -2581,7 +2581,7 @@ export def test_cli_pin_unpin_versions_rollback_e2e [] {
             assert equal $rb_dr.exit_code 0 $rb_dr.stderr
             assert ($rb_dr.stdout | str contains "packages")
             assert ($rb_dr.stdout | str contains "setup.nu")
-            assert equal (open --raw $dest) "vnext\n"
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "vnext\n"
 
             # real rollback restores c110, deployed file, note, and valid ygg.lock
             let rb_ok = (^nu $ygg_bin rollback --sandbox $sb | complete)
@@ -2589,7 +2589,7 @@ export def test_cli_pin_unpin_versions_rollback_e2e [] {
             assert ($rb_ok.stdout | str contains "packages")
             assert ($rb_ok.stdout | str contains "setup.nu")
             assert equal (^git -C $clone rev-parse HEAD | str trim) $u.c110
-            assert equal (open --raw $dest) "v110\n"
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v110\n"
 
             let locked = (^nu $ygg_bin apply --locked --sandbox $sb | complete)
             assert equal $locked.exit_code 0 $locked.stderr
