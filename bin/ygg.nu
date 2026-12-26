@@ -49,7 +49,7 @@ def main [
     print "  ygg doctor [--json] [--fix] [-y] [--ack-shadow]  Host audit & self-healing (exit code 1 on errors)"
     print "  ygg lint [path] [--packages] [--os <os>] [--json]  Validate module manifest, links, scopes and setup"
     print "  ygg self-update [--channel <c>] [--check] [--no-lock]  Update the ygg engine to the latest release (or main)"
-    print "  ygg completions <shell>                  Generate shell completions (nu, zsh, bash, fish, ps1)"
+    print "  ygg completions <shell>                  Generate shell completions (nu, zsh, bash, fish, ps1, carapace)"
     print "  ygg version                              Print version (also --version / -v)"
     print ""
     print "SDK Subcommands (for setup.nu scripts):"
@@ -1261,7 +1261,7 @@ const SDK_SUBCOMMANDS = ["onchange", "merge-json", "export-secrets", "safe-link"
 const HIDDEN_SUBCOMMANDS = ["__complete"]
 const COMPLETE_KINDS = ["modules", "scopes", "commands"]
 const DQ = '"'
-const COMPLETION_SHELLS = ["nu", "zsh", "bash", "fish", "ps1", "powershell"]
+const COMPLETION_SHELLS = ["nu", "zsh", "bash", "fish", "ps1", "powershell", "carapace"]
 
 # Flags of one `scope commands` signature: table<long, short, takes_value, description>
 def signature-flags [signatures: record]: nothing -> table {
@@ -1333,6 +1333,7 @@ def completion-kind [command: string, positional: string]: nothing -> string {
 def flag-completion-kind [command: string, flag_name: string]: nothing -> string {
     match ($command + " --" + $flag_name) {
         "add --scope" => "scopes"
+        "add --pkg" | "apply --pkg" | "diff --pkg" => "pkg-managers"
         _ => ""
     }
 }
@@ -1482,9 +1483,9 @@ def "nu-complete ygg-scopes" [] {
 }
 
 def "nu-complete ygg-shells" [] {
-    ["nu", "zsh", "bash", "fish", "ps1", "powershell"]
+    __YGG_SHELLS__
 }
-'# | str trim --left
+'# | str trim --left | str replace "__YGG_SHELLS__" ("[" + ($COMPLETION_SHELLS | each { |s| $DQ + $s + $DQ } | str join ", ") + "]")
     let flag_line = { |cmd, f|
         let short = if ($f.short != "") { "(-" + $f.short + ")" } else { "" }
         let comp = match (flag-completion-kind $cmd $f.long) {
@@ -1709,7 +1710,7 @@ def generate-completions-ps1 []: nothing -> string {
     let dynamic_flags = ($table | each { |c|
         $c.flags | each { |f|
             let kind = (flag-completion-kind $c.command $f.long)
-            if ($kind != "") {
+            if ($kind in ["modules", "scopes"]) {
                 flag-spellings $f | each { |sp| "        [pscustomobject]@{ Cmd = '" + $c.command + "'; Flag = '" + $sp + "'; Kind = '" + $kind + "' }" }
             } else { [] }
         } | flatten
@@ -1789,6 +1790,66 @@ def "main __complete" [
     }
 }
 
+# Build a carapace-spec YAML completion file from the RFC-052 CLI signature table
+def generate-completions-carapace []: nothing -> string {
+    let format_flags = { |rows|
+        $rows | sort-by long | reduce --fold {} { |f, acc|
+            let eq = if $f.takes_value { "=" } else { "" }
+            let key = if ($f.short != "") {
+                "-" + $f.short + ", --" + $f.long + $eq
+            } else {
+                "--" + $f.long + $eq
+            }
+            $acc | insert $key $f.description
+        }
+    }
+    let root_flags = (do $format_flags (cli-root-flags))
+    let commands = (cli-signature-table | sort-by command | each { |c|
+        let flags = (do $format_flags $c.flags)
+        let flag_comp = ($c.flags | sort-by long | reduce --fold {} { |f, acc|
+            if not $f.takes_value {
+                $acc
+            } else {
+                let actions = match (flag-completion-kind $c.command $f.long) {
+                    "modules" => ["$(ygg __complete modules)"]
+                    "scopes" => ["$uniquelist(,)", "$(ygg __complete scopes)"]
+                    "pkg-managers" => (["$uniquelist(,)"] | append $KNOWN_PKG_MANAGERS)
+                    _ => []
+                }
+                if ($actions | is-empty) {
+                    $acc
+                } else {
+                    $acc | insert $f.long $actions
+                }
+            }
+        })
+        let pos_comp = ($c.positionals | each { |p|
+            match (completion-kind $c.command $p) {
+                "modules" => ["$(ygg __complete modules)"]
+                "shells" => $COMPLETION_SHELLS
+                "path" => ["$files"]
+                _ => []
+            }
+        })
+        let has_pos_comp = ($pos_comp | any { |items| $items | is-not-empty })
+        let comp = (
+            {}
+            | if ($flag_comp | is-not-empty) { insert flag $flag_comp } else { $in }
+            | if $has_pos_comp { insert positional $pos_comp } else { $in }
+        )
+        { name: $c.command, description: $c.description }
+        | if ($flags | is-not-empty) { insert flags $flags } else { $in }
+        | if ($comp | is-not-empty) { insert completion $comp } else { $in }
+    })
+    let spec = {
+        name: "ygg"
+        description: "Minimalist cross-platform modular configuration manager"
+        flags: $root_flags
+        commands: $commands
+    }
+    "# yaml-language-server: $schema=https://carapace.sh/schemas/command.json\n" + ($spec | to yaml | str trim --right)
+}
+
 # Generate shell completions (RFC-039)
 def "main completions" [
     shell: string
@@ -1810,8 +1871,12 @@ def "main completions" [
         "ps1" | "powershell" => {
             print (generate-completions-ps1)
         }
+        "carapace" => {
+            print (generate-completions-carapace)
+        }
         _ => {
-            error make { msg: $"Unsupported shell: '($shell)'. Supported shells: nu, zsh, bash, fish, ps1, powershell" }
+            let valid = ($COMPLETION_SHELLS | str join ", ")
+            error make { msg: $"Unsupported shell: '($shell)'. Supported shells: ($valid)" }
         }
     }
 }

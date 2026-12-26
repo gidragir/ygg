@@ -95,7 +95,32 @@ ygg <command> [options]
 | **`self-update`** | `[--channel stable\|main] [--check] [--no-lock]` | Update the ygg engine itself to the latest stable release tag (default) or the tip of `main`. `--check` only reports whether a newer release exists. |
 | **`save`** | `[--sandbox <path>]` | Synchronize modified host files defined in `[save]` back to their source module repos. |
 | **`status`** | `[--json]` | Display module status table (Git branch, dirty state, links, packages). Use `--json` for machine-readable output. |
+| **`completions`** | `<shell>` | Generate shell completions (`nu`, `zsh`, `bash`, `fish`, `ps1`, `powershell`, `carapace`). |
 | **`version`** | `[-v, --version]` | Output current `ygg` engine version and Git commit hash. |
+
+### Shell Completions (Carapace)
+
+`ygg completions carapace` emits a [carapace-spec](https://carapace-sh.github.io/carapace-spec/) YAML file with dynamic values via `ygg __complete modules` / `ygg __complete scopes` and comma-separated package manager completion (`$uniquelist(,)`). Save it to your carapace user specs directory:
+
+| OS | User specs path |
+| :--- | :--- |
+| **Linux** | `~/.config/carapace/specs/ygg.yaml` |
+| **macOS** | `~/Library/Application Support/carapace/specs/ygg.yaml` |
+| **Windows** | `%APPDATA%\carapace\specs\ygg.yaml` |
+
+```nu
+# Linux
+mkdir ~/.config/carapace/specs
+ygg completions carapace | save -f ~/.config/carapace/specs/ygg.yaml
+
+# macOS
+mkdir ($"($nu.home-dir)/Library/Application Support/carapace/specs")
+ygg completions carapace | save -f ($"($nu.home-dir)/Library/Application Support/carapace/specs/ygg.yaml")
+
+# Windows (PowerShell / Nushell)
+mkdir ($env.APPDATA | path join "carapace" "specs")
+ygg completions carapace | save -f ($env.APPDATA | path join "carapace" "specs" "ygg.yaml")
+```
 
 ### Procedural SDK Helpers (For `setup.nu` and Scripts)
 
