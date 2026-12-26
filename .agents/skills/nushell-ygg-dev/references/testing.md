@@ -30,6 +30,8 @@ with-temp-ygg { |tmp|
 
 ```nushell
 # ✅ КОПИПАСТ-РЕЦЕПТ: кроссплатформенный мок бинарника в $bin_dir
+# В sh_body при обратных слэшах используй printf '%s\n' вместо echo (Ubuntu dash интерпретирует \a и др.).
+# На Windows System32\icacls.exe перекрывает .cmd-мок из PATH — для подсчёта вызовов restrict-file-access используй YGG_MOCK_ICACLS_LOG.
 def write-mock-cli [bin_dir: string, name: string, sh_body: string, cmd_body: string] {
     mkdir $bin_dir
     let sh_path = ($bin_dir | path join $name)

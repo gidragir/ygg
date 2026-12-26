@@ -48,9 +48,11 @@ export def test_full_cli_lifecycle [] {
             ^nu $ygg_bin add $mod_src
             assert (($sb | path join ".config/niri/config.kdl" | path exists))
 
-            # 3. Check status output
-            let st = (^nu $ygg_bin status)
-            assert ($st | str contains "my-dotfiles")
+            # 3. Check status output (structured JSON avoids non-TTY 80-col table wrapping)
+            let st_res = (^nu $ygg_bin status --json | complete)
+            assert equal $st_res.exit_code 0 $st_res.stderr
+            let st_rows = ($st_res.stdout | from json)
+            assert ("my-dotfiles" in ($st_rows | get name)) $"expected my-dotfiles in ($st_rows | to json --raw)"
 
             # 4. Remove module unlinks from sandbox while keeping source dir intact
             ^nu $ygg_bin remove "my-dotfiles"

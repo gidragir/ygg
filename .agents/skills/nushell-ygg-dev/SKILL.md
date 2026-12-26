@@ -35,7 +35,8 @@ description: Use when writing, reviewing, refactoring or debugging any Nushell (
 | Необязательное поле | `get -o` или `$rec.field?`; `get -i` устарел | [syntax](references/syntax.md) §3 |
 | `$it` в `where { }` | явный параметр `{ \|it\| ... }` | [syntax](references/syntax.md) §4 |
 | Длина/срез UTF-8 и относительный путь | `--grapheme-clusters` для UI; `path relative-to` для путей; `str trim` до среза слов | [syntax](references/syntax.md) §5 |
-| Захват `mut` внутри `with-env` / замыкания | `let x = $x` до блока, иначе `Capture of mutable variable` | [syntax](references/syntax.md) §6 |
+| Захват `mut` внутри `with-env` / `catch` / замыкания | `let x = $x` до блока или step-level `try/catch`, возвращающий неизменяемое значение, иначе `Capture of mutable variable` | [syntax](references/syntax.md) §6 |
+| `def --env` внутри `each { ... }` | Изменения `$env` из `def --env` не выходят наружу из `each` — используй цикл `for` | [syntax](references/syntax.md) §6 |
 | Добавление/изменение поля в возвращаемом `record` | Обновить `: nothing -> record<...>` (проверяется в рантайме!) и всех потребителей через `rg` | [syntax](references/syntax.md) §7 |
 | Секрет в env.nu / zsh / ps1 / dotenv и литералы Nu | `to nuon --raw` для Nu; обычные `"..."` (без `$`) не интерполируют, `r#'...'#` ломается на `'#` | [data](references/data.md) §2 |
 | ISO-8601 UTC-метка с суффиксом `Z` | `date to-timezone utc` до `format date`, иначе время локальное | [data](references/data.md) §3 |

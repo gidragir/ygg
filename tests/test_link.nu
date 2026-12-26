@@ -1537,3 +1537,48 @@ export def test_link_target_matches_fast_path_without_powershell [] {
         assert (not ($log_file | path exists)) "link-target-matches must not spawn powershell when path expand matches"
     }
 }
+
+# regression: batch-1-retro
+export def test_apply_links_reports_copy_write_failure [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let mod_dir = ($home | path join "modules" "cpfail")
+        mkdir $mod_dir
+        "payload\n" | save -f ($mod_dir | path join "app.conf")
+        'name = "cpfail"
+os = ["linux", "windows", "macos", "cachyos"]
+[save]
+"app.conf" = "~/.config/cpfail/app.conf"
+' | save -f ($mod_dir | path join "ygg.toml")
+        "[[modules]]\nname = \"cpfail\"\n" | save -f ($home | path join "host.toml")
+
+        let dest_dir = ($sb | path join ".config" "cpfail")
+        let dest = ($dest_dir | path join "app.conf")
+        mkdir $dest_dir
+        let plan = (resolve-effective-plan $home)
+
+        if $nu.os-info.family == "windows" {
+            "existing\n" | save -f $dest
+            ^attrib +R $dest | ignore
+            let res = (try {
+                apply-links $home $plan --sandbox $sb --force
+            } catch { |e|
+                ^attrib -R $dest | ignore
+                error make { msg: $e.msg }
+            })
+            ^attrib -R $dest | ignore
+            assert (($res.failed | length) == 1) $"expected 1 failed copy op, got ($res.failed | to json --raw)"
+        } else {
+            ^chmod 555 $dest_dir
+            let res = (try {
+                apply-links $home $plan --sandbox $sb
+            } catch { |e|
+                ^chmod 755 $dest_dir
+                error make { msg: $e.msg }
+            })
+            ^chmod 755 $dest_dir
+            assert (($res.failed | length) == 1) $"expected 1 failed copy op, got ($res.failed | to json --raw)"
+        }
+    }
+}

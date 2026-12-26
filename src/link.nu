@@ -399,11 +399,11 @@ def run-copy-sync [p: record]: nothing -> nothing {
     match $p.detail {
         "seeded_host" | "pushed_to_host" | "force_to_host" => {
             mkdir ($dest | path dirname)
-            cp -f $src $dest
+            open --raw $src | save -f $dest
         }
         "seeded_module" | "pulled_to_module" | "force_to_module" => {
             mkdir ($src | path dirname)
-            cp -f $dest $src
+            open --raw $dest | save -f $src
         }
         _ => { }
     }
