@@ -1,7 +1,7 @@
 # src/lint.nu
 # Yggdrasil configuration manager — Static analysis, plan simulation & package probes for `ygg lint` (RFC-062)
 
-use manifest.nu [load-module-manifest, eval-scope-expression, list-module-scopes, resolve-effective-plan, YGG_MANIFEST_KEYS, KNOWN_OS_VALUES, DISTRO_AUTO_SCOPES]
+use manifest.nu [load-module-manifest, eval-scope-expression, list-module-scopes, extract-scope-tokens, resolve-effective-plan, YGG_MANIFEST_KEYS, KNOWN_OS_VALUES, DISTRO_AUTO_SCOPES]
 use link.nu [resolve-link-targets, compute-link-ops, preflight-check]
 use state.nu [detect-host-os, has-wildcard]
 use pkg.nu [KNOWN_PKG_MANAGERS, probe-packages]
@@ -572,23 +572,6 @@ export def lint-compose [mod_dir: string, manifest: record]: nothing -> list<rec
         }
         $findings
     }
-}
-
-def extract-scope-tokens [expr: string]: nothing -> list<string> {
-    let raw = ($expr | str trim)
-    if $raw == "" {
-        return []
-    }
-    $raw
-    | str replace --all "(" " ( "
-    | str replace --all ")" " ) "
-    | str replace --all "!" " not "
-    | str replace --all "&&" " and "
-    | str replace --all "||" " or "
-    | split row -r '\s+'
-    | each { |t| $t | str lowercase | str replace --all '"' '' | str replace --all "'" "" }
-    | where { |t| $t not-in ["and", "or", "not", "(", ")", ""] }
-    | uniq
 }
 
 # Compute target OS/distro values to simulate in L5 from manifest.os and declared distro scopes

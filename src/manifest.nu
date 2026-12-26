@@ -346,6 +346,24 @@ export def list-module-scopes [manifest: record]: nothing -> list<string> {
     $scope_rec | columns | uniq
 }
 
+# Extract normalized scope identifiers from a boolean scope expression
+export def extract-scope-tokens [expr: string]: nothing -> list<string> {
+    let raw = ($expr | str trim)
+    if $raw == "" {
+        return []
+    }
+    $raw
+    | str replace --all "(" " ( "
+    | str replace --all ")" " ) "
+    | str replace --all "!" " not "
+    | str replace --all "&&" " and "
+    | str replace --all "||" " or "
+    | split row -r '\s+'
+    | each { |t| $t | str lowercase | str replace --all '"' '' | str replace --all "'" "" }
+    | where { |t| $t not-in ["and", "or", "not", "(", ")", ""] }
+    | uniq
+}
+
 # Normalize a scalar-or-list value to list<string> (RFC-003)
 def to-string-list [value: any]: nothing -> list<string> {
     if (($value | describe) starts-with "list") { $value } else { [$value] }

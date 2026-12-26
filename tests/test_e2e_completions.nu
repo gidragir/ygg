@@ -79,10 +79,12 @@ export def test_completions_flags_equal_scope_commands [] {
     let sdk = (^nu $ygg_bin | lines | skip until { |l| $l | str starts-with "SDK Subcommands" } | skip 1 | each { |l| $l | parse --regex '^\s+ygg ([a-z-]+)' | get -o capture0.0 } | compact)
     assert (($sdk | length) >= 4) "SDK subcommands not found in help"
     assert (("onchange" in $sdk) and ("safe-link" in $sdk))
-    for r in ($real | where { |r| $r.name not-in $sdk }) {
+    for r in ($real | where { |r| ($r.name not-in $sdk) and (not ($r.name | str starts-with "__")) }) {
         assert equal (extern-flags $text $r.name | sort) ($r.flags | sort) $r.name
     }
-    for s in $sdk { assert ($s not-in ($text | parse --regex 'export extern "ygg ([a-z-]+)"' | get capture0)) $s }
+    let exported = ($text | parse --regex 'export extern "ygg ([a-z_-]+)"' | get capture0)
+    for s in $sdk { assert ($s not-in $exported) $s }
+    assert ("__complete" not-in $exported) "__complete must stay hidden"
 }
 
 export def test_completions_table_has_no_empty_descriptions [] {
@@ -164,6 +166,223 @@ export def test_completions_nu_complete_modules_record_is_empty [] {
         ^nu $ygg_bin completions nu | save -f $out
         "[modules.a]\npath = \"x\"\n" | save -f ($home | path join "host.toml")
         assert equal (^nu -c $"source '($out)'; nu-complete ygg-modules | to json" | from json) []
+    }
+}
+
+# regression: #36
+export def test_complete_modules_and_scopes_output [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let mod_alpha = ($home | path join "modules" "alpha")
+        let mod_beta_real = ($home | path join "ext" "beta")
+        let mod_beta_link = ($home | path join "modules" "beta")
+        mkdir $mod_alpha
+        mkdir $mod_beta_real
+        test-link-dir $mod_beta_real $mod_beta_link
+
+        ([
+            'name = "alpha"'
+            'os = ["linux", "windows"]'
+            'description = "Alpha config (RFC-052)"'
+            '[scope.work.env]'
+            'WORK = "1"'
+            '[scope."desktop and not headless".aliases]'
+            'd = "echo desktop"'
+        ] | str join "\n") | save -f ($mod_alpha | path join "ygg.toml")
+
+        ([
+            '[scope.gaming]'
+            'steam = "~/.config/steam"'
+        ] | str join "\n") | save -f ($mod_alpha | path join "links.toml")
+
+        ([
+            'name = "beta"'
+            'os = ["linux", "windows"]'
+            'description = "Beta tools"'
+            '[scope.work.env]'
+            'BETA_WORK = "1"'
+        ] | str join "\n") | save -f ($mod_beta_real | path join "ygg.toml")
+
+        # Include a module with missing dir and a duplicate entry to test resilience & dedup
+        let broken = ($home | path join "modules" "broken")
+        mkdir $broken
+        "not = valid = toml\n" | save -f ($broken | path join "ygg.toml")
+
+        ([
+            '[[modules]]'
+            'name = "beta"'
+            'scopes = ["Personal"]'
+            ''
+            '[[modules]]'
+            'name = "alpha"'
+            ''
+            '[[modules]]'
+            'name = "alpha"'
+            ''
+            '[[modules]]'
+            'name = "missing"'
+            ''
+            '[[modules]]'
+            'name = "broken"'
+            'scopes = ["fallback"]'
+        ] | str join "\n") | save -f ($home | path join "host.toml")
+
+        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb } {
+            let mod_plain = (^nu $ygg_bin __complete modules --sandbox $sb | complete)
+            assert equal $mod_plain.exit_code 0 $mod_plain.stderr
+            assert equal $mod_plain.stderr ""
+            assert equal ($mod_plain.stdout | lines) ["alpha", "beta", "broken", "missing"]
+
+            let mod_json = (^nu $ygg_bin __complete modules --json --sandbox $sb | complete)
+            assert equal $mod_json.exit_code 0 $mod_json.stderr
+            assert equal $mod_json.stderr ""
+            let mods = ($mod_json.stdout | from json)
+            assert equal ($mods | get value) ["alpha", "beta", "broken", "missing"]
+            assert equal ($mods | where value == "alpha" | get 0.description) "Alpha config"
+            assert equal ($mods | where value == "beta" | get 0.description) "Beta tools"
+            assert equal ($mods | where value == "missing" | get 0.description) ""
+            assert equal ($mods | where value == "broken" | get 0.description) ""
+
+            let scope_plain = (^nu $ygg_bin __complete scopes --sandbox $sb | complete)
+            assert equal $scope_plain.exit_code 0 $scope_plain.stderr
+            assert equal $scope_plain.stderr ""
+            assert equal ($scope_plain.stdout | lines) ["desktop", "fallback", "gaming", "headless", "personal", "work"]
+
+            let scope_json = (^nu $ygg_bin __complete scopes --json --sandbox $sb | complete)
+            assert equal $scope_json.exit_code 0 $scope_json.stderr
+            assert equal $scope_json.stderr ""
+            let scopes = ($scope_json.stdout | from json)
+            assert equal ($scopes | where value == "work" | get 0.description) "alpha, beta"
+            assert equal ($scopes | where value == "personal" | get 0.description) "beta"
+            assert equal ($scopes | where value == "gaming" | get 0.description) "alpha"
+            assert equal ($scopes | where value == "fallback" | get 0.description) "broken"
+        }
+    }
+}
+
+# regression: #36
+export def test_complete_commands_and_invalid_kind [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let src = ($ygg_bin | path dirname | path dirname | path join "src")
+        let table = (^nu -I $src -c $"source '($ygg_bin)'; cli-signature-table | to json" | from json)
+        let expected_cmds = ($table | get command | sort)
+
+        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb } {
+            let cmd_plain = (^nu $ygg_bin __complete commands --sandbox $sb | complete)
+            assert equal $cmd_plain.exit_code 0 $cmd_plain.stderr
+            assert equal $cmd_plain.stderr ""
+            assert equal ($cmd_plain.stdout | lines) $expected_cmds
+            assert ("__complete" not-in ($cmd_plain.stdout | lines))
+            assert ("onchange" not-in ($cmd_plain.stdout | lines))
+
+            let cmd_json = (^nu $ygg_bin __complete commands --json --sandbox $sb | complete)
+            assert equal $cmd_json.exit_code 0 $cmd_json.stderr
+            let parsed = ($cmd_json.stdout | from json)
+            assert equal ($parsed | get value) $expected_cmds
+            assert ($parsed | all { |r| ($r.description | str trim | is-not-empty) })
+
+            let bad = (^nu $ygg_bin __complete unknown --sandbox $sb | complete)
+            assert ($bad.exit_code != 0) "Expected non-zero exit for unknown kind"
+        }
+    }
+}
+
+# regression: #36
+export def test_complete_is_readonly_and_guards_sandbox [] {
+    with-temp-ygg { |home|
+        let empty_home = ($home | path join "fresh-home")
+        let sb = ($home | path join "sb")
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+
+        # Sandbox without YGG_HOME must fail (prevents reading real host ~/.ygg)
+        let no_home = (with-env { YGG_HOME: "", YGG_SANDBOX: $sb } {
+            ^nu $ygg_bin __complete modules --sandbox $sb | complete
+        })
+        assert ($no_home.exit_code != 0) "Expected error when sandbox set without YGG_HOME"
+
+        # Fresh non-existent YGG_HOME: must return empty output and create nothing
+        with-env { YGG_HOME: $empty_home, YGG_SANDBOX: $sb } {
+            for kind in ["modules", "scopes"] {
+                let res = (^nu $ygg_bin __complete $kind --sandbox $sb | complete)
+                assert equal $res.exit_code 0 $res.stderr
+                assert equal $res.stdout ""
+                assert equal $res.stderr ""
+                let jres = (^nu $ygg_bin __complete $kind --json --sandbox $sb | complete)
+                assert equal $jres.exit_code 0 $jres.stderr
+                assert equal ($jres.stdout | from json) []
+                assert equal $jres.stderr ""
+            }
+            assert equal ($empty_home | path type) null "__complete must not create YGG_HOME"
+            assert equal ($sb | path type) null "__complete must not create sandbox dir"
+        }
+
+        # host.toml with record [modules.a] must safely return empty list
+        "[modules.a]\npath = \"x\"\n" | save -f ($home | path join "host.toml")
+        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb } {
+            let rec_mods = (^nu $ygg_bin __complete modules --sandbox $sb | complete)
+            assert equal $rec_mods.exit_code 0 $rec_mods.stderr
+            assert equal $rec_mods.stdout ""
+            let rec_scopes = (^nu $ygg_bin __complete scopes --sandbox $sb | complete)
+            assert equal $rec_scopes.exit_code 0 $rec_scopes.stderr
+            assert equal $rec_scopes.stdout ""
+        }
+    }
+}
+
+# regression: #36
+export def test_completions_generators_reuse_complete_helper [] {
+    with-temp-ygg { |home|
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        for sh in ["nu", "zsh", "bash", "fish", "ps1"] {
+            let txt = (^nu $ygg_bin completions $sh)
+            if $sh == "ps1" {
+                assert ($txt | str contains "ygg __complete $flagMatch.Kind") "ps1 missing dynamic flag complete call"
+                assert ($txt | str contains "Kind = 'scopes'") "ps1 missing scopes flag mapping"
+                assert ($txt | str contains "ygg __complete $dynamic[$subcmd]") "ps1 missing dynamic positional complete call"
+                assert ($txt | str contains "'remove' = 'modules'") "ps1 missing modules positional mapping"
+            } else {
+                assert ($txt | str contains "ygg __complete scopes") $"($sh) missing dynamic scopes completion"
+                if $sh != "nu" {
+                    assert ($txt | str contains "ygg __complete modules") $"($sh) missing dynamic modules completion"
+                }
+            }
+            assert (not ($txt | str contains "export extern \"ygg __complete\""))
+        }
+
+        # Syntax-check generated shell scripts when corresponding shell is installed
+        let bash_out = ($home | path join "ygg.bash")
+        ^nu $ygg_bin completions bash | save -f $bash_out
+        if (which bash | is-not-empty) {
+            let res = (^bash -n $bash_out | complete)
+            assert equal $res.exit_code 0 $res.stderr
+        }
+
+        let zsh_out = ($home | path join "ygg.zsh")
+        ^nu $ygg_bin completions zsh | save -f $zsh_out
+        if (which zsh | is-not-empty) {
+            let res = (^zsh -n $zsh_out | complete)
+            assert equal $res.exit_code 0 $res.stderr
+        }
+
+        let fish_out = ($home | path join "ygg.fish")
+        ^nu $ygg_bin completions fish | save -f $fish_out
+        if (which fish | is-not-empty) {
+            let res = (^fish -n $fish_out | complete)
+            assert equal $res.exit_code 0 $res.stderr
+        }
+
+        let ps1_out = ($home | path join "ygg.ps1")
+        ^nu $ygg_bin completions ps1 | save -f $ps1_out
+        assert ((open --raw $ps1_out) | str contains "-ceq") "ps1 flag lookup must be case-sensitive"
+        if (which pwsh | is-not-empty) {
+            let esc_ps1 = ($ps1_out | str replace --all "'" "''")
+            let ps_cmd = "$errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('" + $esc_ps1 + "', [ref]$null, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+            let ps_res = (^pwsh -NoProfile -NonInteractive -Command $ps_cmd | complete)
+            assert equal $ps_res.exit_code 0 $ps_res.stderr
+        }
     }
 }
 
