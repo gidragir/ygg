@@ -26,19 +26,172 @@ def to-list [value: any]: nothing -> list<string> {
 }
 
 # Files below root as relative paths (recursive, symlinks are not followed)
-def list-files-rel [root: string, prefix: string = ""]: nothing -> list<string> {
+def list-files-rel [root: string, prefix: string = "", --skip-git]: nothing -> list<string> {
     let items = (try { ls -a $root } catch { [] })
     mut out = []
     for it in $items {
         let name = ($it.name | path basename)
+        if $skip_git and ($name == ".git") {
+            continue
+        }
         let rel = if ($prefix == "") { $name } else { $prefix + "/" + $name }
         if ($it.type == "dir") {
-            $out = ($out | append (list-files-rel $it.name $rel))
+            $out = ($out | append (list-files-rel $it.name $rel --skip-git=$skip_git))
         } else {
             $out = ($out | append $rel)
         }
     }
     $out
+}
+
+def has-wildcard [p: string]: nothing -> bool {
+    ($p | str contains "*") or ($p | str contains "?")
+}
+
+def is-file-entry [p: string]: nothing -> bool {
+    if (has-wildcard $p) {
+        return false
+    }
+    let pt = (try { $p | path type } catch { null })
+    if ($pt == "file") {
+        true
+    } else if ($pt == "symlink") {
+        try { ($p | path expand | path type) == "file" } catch { false }
+    } else {
+        false
+    }
+}
+
+def path-is-present [p: string]: nothing -> bool {
+    if (has-wildcard $p) {
+        return false
+    }
+    let pt = (try { $p | path type } catch { null })
+    if ($pt == null) {
+        false
+    } else if ($pt == "symlink") {
+        try { $p | path exists } catch { false }
+    } else {
+        true
+    }
+}
+
+def resolve-dir-path [p: string]: nothing -> string {
+    if (has-wildcard $p) {
+        return ""
+    }
+    let pt = (try { $p | path type } catch { null })
+    if ($pt == "dir") {
+        $p
+    } else if ($pt == "symlink") {
+        let real = (try { $p | path expand } catch { "" })
+        if ($real != "") and (try { ($real | path type) == "dir" } catch { false }) { $real } else { "" }
+    } else {
+        ""
+    }
+}
+
+def is-local-example-for-file [example_name: string, file_name: string]: nothing -> bool {
+    let ex_stem = ($example_name | str replace --regex '\.local\.example$' '')
+    ($ex_stem == $file_name) or ($ex_stem | str starts-with ($file_name + "-")) or ($ex_stem | str starts-with ($file_name + "."))
+}
+
+# local_example: linked configs with a *.local.example whose *.local counterpart is missing
+def check-local-examples [plan: record, targets: table]: nothing -> list<record> {
+    let mod_dir_map = ($plan.modules? | default [] | reduce -f {} { |m, acc|
+        let d = (resolve-dir-path ($m.dir? | default ""))
+        if ($d != "") {
+            $acc | upsert $m.name (normalize-case ($d | path expand -n))
+        } else {
+            $acc
+        }
+    })
+    mut seen = []
+    mut dir_examples = {}
+    mut rows = []
+    for t in $targets {
+        if (has-wildcard $t.src) or (has-wildcard $t.dest) {
+            continue
+        }
+        mut candidates = []
+        if ($t.is_dir? | default false) {
+            let real_dir = (resolve-dir-path $t.src)
+            if ($real_dir != "") {
+                for rel in (list-files-rel $real_dir --skip-git | where { |r| $r | str ends-with ".local.example" }) {
+                    let native_rel = ($rel | str replace --all "/" (char path_sep))
+                    let example_path = ($t.src | path join $native_rel)
+                    if not (is-file-entry ($real_dir | path join $native_rel)) {
+                        continue
+                    }
+                    let local_rel = ($native_rel | str replace --regex '\.example$' '')
+                    $candidates = ($candidates | append { example: $example_path, expected: ($t.dest | path join $local_rel) })
+                }
+            }
+        } else {
+            let src_base = ($t.src | path basename)
+            let dest_base = ($t.dest | path basename)
+            let dest_dir = ($t.dest | path dirname)
+            if ($src_base | str ends-with ".local.example") and (is-file-entry $t.src) {
+                let local_name = if ($dest_base | str ends-with ".local.example") {
+                    $dest_base | str replace --regex '\.example$' ''
+                } else {
+                    $src_base | str replace --regex '\.example$' ''
+                }
+                $candidates = ($candidates | append { example: $t.src, expected: ($dest_dir | path join $local_name) })
+            }
+            let src_dir = ($t.src | path dirname)
+            let real_src_dir = (resolve-dir-path $src_dir)
+            if ($real_src_dir != "") {
+                let dir_key = (normalize-case ($real_src_dir | path expand -n))
+                let siblings = if ($dir_key in ($dir_examples | columns)) {
+                    $dir_examples | get $dir_key
+                } else {
+                    let found = (try { ls -a $real_src_dir } catch { [] }
+                        | where { |it| (($it.name | path basename) | str ends-with ".local.example") and (is-file-entry $it.name) }
+                        | each { |it|
+                            let ex_name = ($it.name | path basename)
+                            {
+                                name: $ex_name
+                                stem: ($ex_name | str replace --regex '\.local\.example$' '')
+                                local: ($ex_name | str replace --regex '\.example$' '')
+                            }
+                        })
+                    $dir_examples = ($dir_examples | upsert $dir_key $found)
+                    $found
+                }
+                let mod_dir = ($mod_dir_map | get -o ($t.module? | default "") | default "")
+                let in_mod_root = ($mod_dir != "") and ($dir_key == $mod_dir)
+                for ex in $siblings {
+                    if $in_mod_root and (not (is-local-example-for-file $ex.name $src_base)) {
+                        continue
+                    }
+                    let local_name = if $in_mod_root and ($dest_base != $src_base) and ($ex.stem | str starts-with $src_base) {
+                        $dest_base + ($ex.local | str substring ($src_base | str length)..)
+                    } else {
+                        $ex.local
+                    }
+                    $candidates = ($candidates | append { example: ($src_dir | path join $ex.name), expected: ($dest_dir | path join $local_name) })
+                }
+            }
+        }
+        for c in $candidates {
+            let norm_expected = (normalize-case $c.expected)
+            if ($norm_expected in $seen) {
+                continue
+            }
+            $seen = ($seen | append $norm_expected)
+            if not (path-is-present $c.expected) {
+                $rows = ($rows | append (finding
+                    "local_example"
+                    "warn"
+                    $c.expected
+                    $"missing local file for example '($c.example)' \(module '($t.module)'\)"
+                    $"copy '($c.example)' to '($c.expected)' and fill in local values"
+                ))
+            }
+        }
+    }
+    $rows
 }
 
 # link / link_pending: managed links that are broken, point elsewhere or are replaced (RFC-011 ops)
@@ -471,15 +624,21 @@ def check-shadow [ygg_home: string, targets: table, acked: list]: nothing -> lis
 # secrets_materialized: warn when materialize = true and external secrets exist (RFC-042)
 def check-secrets [ygg_home: string, plan: record]: nothing -> list<record> {
     let secrets = ($ygg_home | path join "secrets.toml")
+    let secrets_exists = (path-is-present $secrets)
     mut rows = []
     for m in ($plan.modules? | default []) {
         let tmpl = ($m.dir | path join "secrets.example.toml")
-        if not ($tmpl | path exists) {
+        if not (is-file-entry $tmpl) {
             continue
         }
         let missing = (missing-secret-keys $tmpl $secrets)
         if ($missing | is-not-empty) {
-            $rows = ($rows | append (finding "secrets" "warn" $secrets $"module '($m.name)' is missing secrets: ($missing | str join ', ')" $"add the keys from '($tmpl)' to secrets.toml"))
+            let fix_msg = if $secrets_exists {
+                $"add the keys from '($tmpl)' to secrets.toml"
+            } else {
+                $"create '($secrets)' from '($tmpl)' and fill in the missing keys"
+            }
+            $rows = ($rows | append (finding "secrets" "warn" $secrets $"module '($m.name)' is missing secrets: ($missing | str join ', ')" $fix_msg))
         }
     }
 
@@ -586,7 +745,7 @@ def check-containers [plan: record, state: record, --sandbox: string = ""]: noth
 
 # Read-only audit of the host (RFC-017). Rows: { check, severity (error | warn | info), target, detail, fix }.
 # Checks: link, link_pending, orphan_link, state_orphan, sync, perm, tool, env_home, git_identity, shim_path, collision, shadow,
-# secrets, canonical, journal_interrupted, journal_failed, containers; plus `plan` (error) when host.toml or a module manifest cannot be resolved.
+# local_example, secrets, canonical, journal_interrupted, journal_failed, containers; plus `plan` (error) when host.toml or a module manifest cannot be resolved.
 export def run-doctor [
     ygg_home: string,
     --sandbox: string = ""
@@ -632,6 +791,7 @@ export def run-doctor [
             (check-shim-path $state $sb)
             (check-collisions $resolved)
             (check-shadow $ygg_home $targets ($state.acks | get -o shadow | default []))
+            (check-local-examples $plan $targets)
             (check-secrets $ygg_home $plan)
             (check-canonical $plan $targets)
             (check-journal $ygg_home)
