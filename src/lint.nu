@@ -3,7 +3,7 @@
 
 use manifest.nu [load-module-manifest, eval-scope-expression, list-module-scopes, resolve-effective-plan, YGG_MANIFEST_KEYS, KNOWN_OS_VALUES, DISTRO_AUTO_SCOPES]
 use link.nu [resolve-link-targets, compute-link-ops, preflight-check]
-use state.nu [detect-host-os]
+use state.nu [detect-host-os, has-wildcard]
 use pkg.nu [KNOWN_PKG_MANAGERS, probe-packages]
 use container.nu [detect-container-runtime, run-compose, find-override-file]
 
@@ -19,10 +19,6 @@ def is-record [v: any]: nothing -> bool {
 
 def has-wildcard-chars [s: string]: nothing -> bool {
     ($s | str contains "*") or ($s | str contains "?") or ($s | str contains "[")
-}
-
-def has-win32-invalid-chars [s: string]: nothing -> bool {
-    ($s | str contains "*") or ($s | str contains "?")
 }
 
 def native-rel [rel: string]: nothing -> string {
@@ -42,14 +38,14 @@ def to-str-list [v: any]: nothing -> list<string> {
 }
 
 def safe-path-type [p: string]: nothing -> any {
-    if ($p == "") or (has-win32-invalid-chars $p) {
+    if ($p == "") or (has-wildcard $p) {
         return null
     }
     try { $p | path type } catch { null }
 }
 
 def safe-path-exists [p: string]: nothing -> bool {
-    if ($p == "") or (has-win32-invalid-chars $p) {
+    if ($p == "") or (has-wildcard $p) {
         return false
     }
     try { $p | path exists } catch { false }
@@ -642,7 +638,7 @@ def clone-fixture-dep [
     ref: string,
     deps_dir: string
 ]: nothing -> record<ok: bool, path: string, findings: list<record>> {
-    if ($dep_name == "") or ($dep_name | str contains "/") or ($dep_name | str contains "\\") or ($dep_name | str contains "..") or (has-win32-invalid-chars $dep_name) {
+    if ($dep_name == "") or ($dep_name | str contains "/") or ($dep_name | str contains "\\") or ($dep_name | str contains "..") or (has-wildcard $dep_name) {
         return {
             ok: false,
             path: "",

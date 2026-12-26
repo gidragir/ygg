@@ -77,3 +77,7 @@ if (which pwsh | is-not-empty) {
     assert equal $ps_res.exit_code 0
 }
 ```
+
+### 4. Нормализация CRLF в git-тестах и `git config --get-regexp`
+* На `windows-latest` CI `git checkout` может материализовать файлы с `\r\n`. При сравнении `open --raw` после git-операций нормализуй переводы строк: `open --raw $dest | str replace --all "\r\n" "\n"`.
+* Для чтения настроек git в коде и тестах используй `git config --get-regexp` вместо `--global`: флаг `--global` игнорирует `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` в изолированных окружениях CI и тестов.

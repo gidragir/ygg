@@ -7,7 +7,7 @@ use ../src/manifest.nu *
 use ../src/link.nu *
 use ../src/pkg.nu *
 use ../src/git.nu *
-use helpers.nu [with-temp-ygg]
+use helpers.nu [with-temp-ygg, write-mock-cli]
 
 export def test_mock_pkg_filters_by_host_os [] {
     with-temp-ygg { |home|
@@ -1706,14 +1706,6 @@ winget = ["Nushell.Nushell", "Microsoft.PowerShell", "Git.Git"]' | save -f ($m1 
             assert equal ((load-state $home).hashes? | default {} | get -o "pkg:winget") null
         }
     }
-}
-
-def write-mock-cli [bin_dir: string, name: string, sh_body: string, cmd_body: string]: nothing -> nothing {
-    mkdir $bin_dir
-    let sh_path = ($bin_dir | path join $name)
-    $"#!/bin/sh\n($sh_body)\n" | save -f $sh_path
-    if $nu.os-info.family != "windows" { ^chmod +x $sh_path }
-    $"@echo off\r\nsetlocal\r\n($cmd_body)\r\n" | save -f $"($sh_path).cmd"
 }
 
 # regression: #23

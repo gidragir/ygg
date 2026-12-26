@@ -1,7 +1,7 @@
 # src/link.nu
 # Yggdrasil configuration manager — File linker, unfolding, 3-way sync & safe pruning
 
-use state.nu [load-state, save-state, expand-target-path, backup-existing, fs-windows, to-win32-path]
+use state.nu [load-state, save-state, expand-target-path, backup-existing, fs-windows, to-win32-path, has-wildcard]
 use env.nu [validate-secret-providers, load-secrets-env]
 use container.nu [check-container-stacks]
 use progress.nu [progress-clear-line]
@@ -185,11 +185,11 @@ export def resolve-link-targets [
             mode: ($link.mode? | default "")
         }
         let src_path = $link.src_path
-        let has_wildcard = ($src_path | str contains "*") or ($src_path | str contains "?")
+        let src_has_wildcard = (has-wildcard $src_path)
         if ($link.is_glob? | default false) {
             let clean_dest_raw = ($link.dest_raw | str replace --regex '[\\/]\*$' '')
             let dest_dir = (expand-target-path $clean_dest_raw --sandbox $effective_sandbox | str trim -r -c "/" | str trim -r -c "\\")
-            let src_exists = if $has_wildcard { false } else { try { $src_path | path exists } catch { false } }
+            let src_exists = if $src_has_wildcard { false } else { try { $src_path | path exists } catch { false } }
             if $src_exists {
                 let items = (try { ls -a $src_path } catch { [] }
                     | where { |it| ($it.name | path basename) not-in [".", "..", ".git"] })
@@ -206,7 +206,7 @@ export def resolve-link-targets [
             }
         } else {
             let dest = (expand-target-path $link.dest_raw --sandbox $effective_sandbox)
-            let src_type = if $has_wildcard { null } else { try { $src_path | path type } catch { null } }
+            let src_type = if $src_has_wildcard { null } else { try { $src_path | path type } catch { null } }
             $candidates = ($candidates | append ($base | merge {
                 src: $src_path,
                 dest: $dest,
@@ -308,10 +308,6 @@ export def backup-with-notice [ygg_home: string, target: string]: nothing -> str
         print -e $"[ygg] Backed up existing '($target)' -> '($bkp)'"
     }
     $bkp
-}
-
-def has-wildcard [p: string]: nothing -> bool {
-    ($p | str contains "*") or ($p | str contains "?")
 }
 
 def file-hash [p: string]: nothing -> string {

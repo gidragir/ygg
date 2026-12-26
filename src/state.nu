@@ -435,6 +435,12 @@ export def list-recent-backups [ygg_home: string, --limit: int = 5]: nothing -> 
     }
 }
 
+# True when a path contains wildcard characters invalid on Win32 ("*" or "?").
+# Check strings before `path exists` / `path type` to avoid ERROR_INVALID_NAME on Windows.
+export def has-wildcard [p: string]: nothing -> bool {
+    ($p | str contains "*") or ($p | str contains "?")
+}
+
 # Convert a path to Windows form for cmd.exe arguments. Uses `path expand -n` so
 # symlinks are NOT resolved to their targets (Zero-Data-Loss for del/rmdir).
 export def to-win32-path [p: string]: nothing -> string {

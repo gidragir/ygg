@@ -25,7 +25,8 @@ description: Use when writing, reviewing, refactoring or debugging any Nushell (
 | Правка `run-with-timeout` | коды 127/124, раздельные потоки, уборка temp, не глотать `Ctrl+C` | [processes](references/processes.md) §7 |
 | Флаг `--` в `git` (`clone` vs `checkout`) | `git clone -- $url` — да; `git checkout -- $branch` ломает ветку (`pathspec`) | [processes](references/processes.md) §8 |
 | Есть ли путь / ссылка | `path type` (lstat), а не `path exists`: битая ссылка и junction дают `"symlink"` | [filesystem](references/filesystem.md) §1 |
-| Путь может содержать `*` или `?` | проверить строку до `path exists`/`path type`: на Windows `invalid_filename` | [filesystem](references/filesystem.md) §3 |
+| Путь может содержать `*` или `?` / пустой каталог | `has-wildcard` из `src/state.nu` до `path exists`/`path type` (`invalid_filename` на Win); пустоту каталога проверяй через `ls -a $dir \| is-empty` | [filesystem](references/filesystem.md) §3 |
+| Корень модуля может быть симлинком/junction | `path expand \| path type == "dir"` (`resolve-dir-path`), а не `path type == "dir"` | [filesystem](references/filesystem.md) §1 |
 | Junction на UNC / без reparse points | каскад `mklink /J` → `mklink /D` → `cp -r` через `complete` | [filesystem](references/filesystem.md) §4 |
 | Win32-путь к ссылке | `path expand -n` (`to-win32-path`), иначе `rmdir`/`del` бьют по цели | [filesystem](references/filesystem.md) §5 |
 | Чтение файла перед `open --raw` | Проверять `($p \| path type) == "file"`, а не `path exists` (директория роняет `open`) | [filesystem](references/filesystem.md) §8 |
@@ -44,6 +45,7 @@ description: Use when writing, reviewing, refactoring or debugging any Nushell (
 | Тест проверяет очистку temp-файлов | дочерний `^nu` с `TMPDIR`/`TEMP`/`TMP` внутри `with-temp-ygg` | [testing](references/testing.md) |
 | Мок внешней CLI-утилиты в тестах (`op`, `bw`, `git`) | Запрещён `if windows { return }`; создавай пару `<name>` (`sh`) + `<name>.cmd` | [testing](references/testing.md) |
 | Тест `run-service-actions`, `run-link-hooks`, `format-apply-summary` | Запрещены только ручные `{ op: "COPY_UPDATE" }`; подавай реальный `compute-link-ops` (`"COPY"`) | [testing](references/testing.md) |
+| Сравнение `open --raw` после `git checkout` / `git config` в CI | Нормализуй `\r\n` → `\n` для Windows CI; читай через `git config --get-regexp` вместо `--global` (`GIT_CONFIG_COUNT`) | [testing](references/testing.md) |
 
 ## Таблица рационализаций («Фигня вопрос»)
 

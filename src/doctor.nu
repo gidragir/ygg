@@ -7,7 +7,7 @@
 # module directories, private files). Module-specific private files are declared by modules themselves
 # in `[doctor] private_files` of their manifest.
 
-use state.nu [load-state, save-state, expand-target-path, resolve-documents-dir, check-pending-journal, fs-windows, to-win32-path, restrict-file-access]
+use state.nu [load-state, save-state, expand-target-path, resolve-documents-dir, check-pending-journal, fs-windows, to-win32-path, restrict-file-access, has-wildcard]
 use manifest.nu [load-host-config, resolve-effective-plan]
 use link.nu [resolve-link-targets, compute-link-ops, is-link-or-junction, link-literal-target, normalize-case, remove-link-only]
 use env.nu [missing-secret-keys, classify-secret-value, load-secrets-env]
@@ -42,10 +42,6 @@ def list-files-rel [root: string, prefix: string = "", --skip-git]: nothing -> l
         }
     }
     $out
-}
-
-def has-wildcard [p: string]: nothing -> bool {
-    ($p | str contains "*") or ($p | str contains "?")
 }
 
 def is-file-entry [p: string]: nothing -> bool {

@@ -14,6 +14,7 @@ if ($dest | path exists) { ... }
 ```
 
 * На Windows и Unix `($dest | path type) == "symlink"` (хелпер `is-link-or-junction`) распознаёт и симлинки, и NTFS Junctions (включая битые) через системный `symlink_metadata` без запуска внешних процессов. Проверять атрибут `ReparsePoint` через PowerShell **запрещено**: это ложно срабатывает на файлы OneDrive/WOF/AppExecLink и нарушает бюджет процессов (ADR-04).
+* При проверке корня модуля (который может быть dev-симлинком или NTFS junction на каталог) `($p | path type) == "dir"` вернёт `false`; проверяй `(try { $p | path expand | path type } catch { null }) == "dir"` (например, через хелпер `resolve-dir-path`).
 * Удаление только ссылки без риска удалить содержимое папки (`remove-link-only`):
   * Unix: `^rm $dest` (строго без `-r`!).
   * Windows Junction: `^cmd /c rmdir $win_dest` (строго без `/S`!), путь — через `to-win32-path` (§5).
@@ -36,13 +37,14 @@ let dest_dir = (expand-target-path $clean_dest_raw --sandbox $effective_sandbox 
 if (($resolved | path exists) or (($resolved | path type) != null)) and not ($resolved | str contains "*") { ... }
 
 # ✅ ПРАВИЛЬНО: проверка строки перед обращением к Win32 API
-let has_wildcard = ($resolved | str contains "*") or ($resolved | str contains "?")
-let is_exact = if not $has_wildcard {
+let is_exact = if not (has-wildcard $resolved) {
     try { ($resolved | path exists) or (($resolved | path type) != null) } catch { false }
 } else {
     false
 }
 ```
+
+> Используй общий `has-wildcard` из `src/state.nu` (`*` и `?`, без `[`: на Windows `[` — допустимый символ имени файла). На пустом каталоге `safe-glob "**/*"` возвращает сам каталог — проверяй пустоту через `ls -a $dir | is-empty`.
 
 ## 4. Каскадный fallback для Windows Junctions (UNC и ReparsePoints)
 
