@@ -590,6 +590,44 @@ def append-lock-hint [dest: string, err: string, dir_target: bool]: nothing -> s
     }
 }
 
+# Recover an orphaned `<dest>.ygg-probe` left behind if a previous run was killed between the two moves
+def recover-orphaned-probe [dest: string, module_name: string, key: string]: nothing -> record<module: string, key: string, reason: string, detail: string> {
+    let clean_dest = ($dest | str replace --regex '(?<=[^:/\\])[/\\]+$' '')
+    if ($clean_dest == "") or ($clean_dest | str contains "*") or ($clean_dest | str contains "?") {
+        return { module: "", key: "", reason: "", detail: "" }
+    }
+    let probe = ($clean_dest + ".ygg-probe")
+    let probe_pt = (try { $probe | path type } catch { null })
+    if ($probe_pt not-in ["file", "dir"]) {
+        return { module: "", key: "", reason: "", detail: "" }
+    }
+    let dest_pt = (try { $clean_dest | path type } catch { null })
+    if ($dest_pt != null) {
+        return {
+            module: $module_name
+            key: $key
+            reason: "target_locked"
+            detail: ("orphaned lock probe '" + $probe + "' exists alongside '" + $clean_dest + "' — inspect both and remove the stale one before re-running ygg apply")
+        }
+    }
+    let rec_err = (try {
+        mv $probe $clean_dest
+        ""
+    } catch { |e|
+        $e.msg | lines | where { |l| ($l | str trim) != "" } | get -o 0 | default "locked" | str trim
+    })
+    if $rec_err != "" {
+        return {
+            module: $module_name
+            key: $key
+            reason: "target_locked"
+            detail: ("could not recover orphaned lock probe '" + $probe + "' -> '" + $clean_dest + "' (" + $rec_err + ") — restore it manually and re-run ygg apply")
+        }
+    }
+    print -e $"[ygg] Recovered orphaned lock probe '($probe)' -> '($clean_dest)'"
+    { module: "", key: "", reason: "", detail: "" }
+}
+
 # Probe BACKUP_REPLACE targets for active file/directory locks on Windows before mutating the host (#22)
 export def probe-locked-targets [ops: table]: nothing -> list<record<module: string, key: string, reason: string, detail: string>> {
     let mock_raw = ($env.YGG_MOCK_LOCKED_PATHS? | default "")
@@ -603,8 +641,31 @@ export def probe-locked-targets [ops: table]: nothing -> list<record<module: str
         []
     }
     mut problems = []
+    mut blocked_dests = []
+    if not $has_mock {
+        # Auto-recover orphaned `.ygg-probe` entries before checking BACKUP_REPLACE
+        # (a target renamed to `.ygg-probe` looks missing to compute-link-ops and shows up as LINK/COPY)
+        mut seen_dests = []
+        for row in $ops {
+            let dest = ($row.dest? | default "")
+            if $dest == "" { continue }
+            let clean_dest = ($dest | str replace --regex '(?<=[^:/\\])[/\\]+$' '')
+            let norm = (normalize-case $clean_dest)
+            if $norm in $seen_dests { continue }
+            $seen_dests = ($seen_dests | append $norm)
+            let rec_prob = (recover-orphaned-probe $clean_dest ($row.module? | default "") ($row.key? | default ""))
+            if $rec_prob.reason != "" {
+                $problems = ($problems | append $rec_prob)
+                $blocked_dests = ($blocked_dests | append $norm)
+            }
+        }
+    }
     for row in ($ops | where { |o| $o.op == "BACKUP_REPLACE" }) {
         let dest = $row.dest
+        let clean_dest = ($dest | str replace --regex '(?<=[^:/\\])[/\\]+$' '')
+        if (normalize-case $clean_dest) in $blocked_dests {
+            continue
+        }
         let pt = (try { $dest | path type } catch { null })
         if ($pt not-in ["file", "dir"]) or (is-link-or-junction $dest) {
             continue
@@ -620,8 +681,7 @@ export def probe-locked-targets [ops: table]: nothing -> list<record<module: str
             }
             continue
         }
-        let clean_dest = ($dest | str replace --regex '(?<=[^:/\\])[/\\]+$' '')
-        let probe = ($clean_dest + ".ygg-probe-" + (random chars --length 8))
+        let probe = ($clean_dest + ".ygg-probe")
         let mv_err = (try {
             mv $clean_dest $probe
             ""
@@ -872,28 +932,44 @@ export def save-copied-files [
     for dest in $tracked_copies {
         let entry = ($state.copies | get $dest)
         let src = $entry.src
-        if ($dest | path exists) {
-            let last_hash = ($entry.last_synced_hash? | default "")
-            if ($last_hash == "") and (not $force) {
-                print -e $"[ygg] Warning: Skipping conflict on '($dest)' \(no baseline\). Use 'ygg save --force' to overwrite module with host version."
-                continue
-            }
-            let host_content = (open --raw $dest)
-            let host_hash = ($host_content | hash sha256)
-            let src_hash = if ($src | path exists) { open --raw $src | hash sha256 } else { "" }
-
-            if ($host_hash != $src_hash) {
-                mkdir ($src | path dirname)
-                $host_content | save -f $src
-                $state.copies = ($state.copies | upsert $dest {
-                    module: $entry.module,
-                    src: $src,
-                    dest: $dest,
-                    last_synced_hash: $host_hash
-                })
-                $saved = ($saved | append $src)
-            }
+        let pt: any = ($dest | path type)
+        if $pt == null {
+            continue
         }
+        if $pt != "file" {
+            print -e $"[ygg] Warning: Skipping non-file target '($dest)' \(type: ($pt)\)."
+            continue
+        }
+        let last_hash = ($entry.last_synced_hash? | default "")
+        if ($last_hash == "") and (not $force) {
+            print -e $"[ygg] Warning: Skipping conflict on '($dest)' \(no baseline\). Use 'ygg save --force' to overwrite module with host version."
+            continue
+        }
+        let host_content = (open --raw $dest)
+        let host_hash = ($host_content | hash sha256)
+        let src_hash = if (($src | path type) == "file") { open --raw $src | hash sha256 } else { "" }
+
+        if ($host_hash == $src_hash) {
+            continue
+        }
+        if (not $force) and (not (($host_hash != $last_hash) and ($src_hash == $last_hash))) {
+            let reason = if ($host_hash == $last_hash) {
+                "module changed since last sync"
+            } else {
+                "both host and module changed"
+            }
+            print -e $"[ygg] Warning: Skipping conflict on '($dest)' \(($reason)\). Use 'ygg save --force' to overwrite module with host version."
+            continue
+        }
+        mkdir ($src | path dirname)
+        $host_content | save -f $src
+        $state.copies = ($state.copies | upsert $dest {
+            module: $entry.module,
+            src: $src,
+            dest: $dest,
+            last_synced_hash: $host_hash
+        })
+        $saved = ($saved | append $src)
     }
 
     # 2. Check any remaining matching [save] entries from the resolved plan (RFC-010 winners only)
@@ -902,30 +978,50 @@ export def save-copied-files [
         let src = $save_item.src
         let expanded_dest = $save_item.dest
 
-        let matches = if ($expanded_dest | str contains "*") or ($expanded_dest | str contains "?") {
+        let has_wildcard = ($expanded_dest | str contains "*") or ($expanded_dest | str contains "?")
+        let matches = if $has_wildcard {
             glob ($expanded_dest | str replace --all '\' '/')
+        } else if (($expanded_dest | path type) == "file") {
+            [$expanded_dest]
         } else {
-            if ($expanded_dest | path exists) { [$expanded_dest] } else { [] }
+            let pt: any = ($expanded_dest | path type)
+            if ($pt != null) {
+                print -e $"[ygg] Warning: Skipping non-file target '($expanded_dest)' \(type: ($pt)\)."
+            }
+            []
         }
 
         for dest in $matches {
-            if $dest not-in $tracked_copies {
-                let host_content = (open --raw $dest)
-                let host_hash = ($host_content | hash sha256)
-                let src_hash = if ($src | path exists) { open --raw $src | hash sha256 } else { "" }
-
-                if ($host_hash != $src_hash) {
-                    mkdir ($src | path dirname)
-                    $host_content | save -f $src
-                    $state.copies = ($state.copies | upsert $dest {
-                        module: $save_item.module,
-                        src: $src,
-                        dest: $dest,
-                        last_synced_hash: $host_hash
-                    })
-                    $saved = ($saved | append $src)
-                }
+            if $dest in $tracked_copies {
+                continue
             }
+            let pt: any = ($dest | path type)
+            if $pt != "file" {
+                if ($pt != null) {
+                    print -e $"[ygg] Warning: Skipping non-file target '($dest)' \(type: ($pt)\)."
+                }
+                continue
+            }
+            let host_content = (open --raw $dest)
+            let host_hash = ($host_content | hash sha256)
+            let src_hash = if (($src | path type) == "file") { open --raw $src | hash sha256 } else { "" }
+
+            if ($host_hash == $src_hash) {
+                continue
+            }
+            if (not $force) and ($src_hash != "") {
+                print -e $"[ygg] Warning: Skipping conflict on '($dest)' \(no baseline\). Use 'ygg save --force' to overwrite module with host version."
+                continue
+            }
+            mkdir ($src | path dirname)
+            $host_content | save -f $src
+            $state.copies = ($state.copies | upsert $dest {
+                module: $save_item.module,
+                src: $src,
+                dest: $dest,
+                last_synced_hash: $host_hash
+            })
+            $saved = ($saved | append $src)
         }
     }
 

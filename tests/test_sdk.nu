@@ -399,7 +399,7 @@ def apply-with-hooks [home: string, sb: string, --force, --dry-run]: nothing -> 
     if not $dry_run {
         apply-links $home $plan --force=$force --sandbox $sb | ignore
     }
-    run-link-hooks $home $resolved.targets $ops --dry-run=$dry_run --force=$force --sandbox $sb
+    run-link-hooks $home $resolved.targets $ops --dry-run=$dry_run --force=$force --sandbox $sb --modules=$plan.modules
 }
 
 def hook-log [log: string]: nothing -> list<string> {
@@ -590,7 +590,7 @@ export def test_declarative_services_mock_execution_and_failure [] {
         let ops = [
             { op: "LINK", dest: "~/.config/waybar/config.jsonc", key: "config.jsonc" },
             { op: "RELINK", dest: "~/.config/fail.conf", key: "fail.conf" },
-            { op: "COPY_UPDATE", dest: "C:/config.yaml", key: "config.yaml" }
+            { op: "COPY", dest: "C:/config.yaml", key: "config.yaml" }
         ]
 
         with-env {
@@ -776,5 +776,150 @@ export def test_run_module_setup_no_stdout_leak_and_error_fallback [] {
         let err_msg = (try { run-module-setup $home $mod_plan; "" } catch { |e| $e.msg })
         assert ($err_msg != "")
         assert ($err_msg | str contains "stdout-err-fallback")
+    }
+}
+
+# regression: #54
+export def test_service_actions_real_copy_ops_and_roll_forward_recovery [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let log = ($home | path join "svc.log")
+        let mod_src = ($home | path join "custom-svc-mod")
+        mkdir $mod_src
+        "v1\n" | save -f ($mod_src | path join "app.conf")
+        'name = "svcmod"
+os = ["linux", "windows", "macos", "cachyos"]
+[links]
+"app.conf" = "~/.config/app/app.conf"
+[services.systemd.user.restart_on_change]
+"app.service" = ["app.conf"]' | save -f ($mod_src | path join "ygg.toml")
+        $"[[modules]]\nname = \"svcmod\"\npath = \"($mod_src | str replace --all '\' '/')\"\n" | save -f ($home | path join "host.toml")
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_PKG_LOG: $log } {
+            let plan = (resolve-effective-plan $home)
+            let resolved = (resolve-link-targets $plan --sandbox $sb)
+            # Producer -> consumer: compute-link-ops emits op: "COPY" for single-file links on Windows
+            let ops = (compute-link-ops $home $resolved --sandbox $sb)
+            assert equal ($ops | where key == "app.conf" | first | get op) "COPY"
+            apply-links $home $plan --sandbox $sb | ignore
+
+            let r1 = (run-service-actions $home $plan $ops --sandbox $sb)
+            assert equal ($r1 | length) 1
+            assert equal ($r1 | first | get action) "restart"
+            assert equal ($r1 | first | get status) "ok"
+
+            # Subsequent clean run sees op: "OK" and matching hash -> does not re-restart
+            let ops_ok = (compute-link-ops $home $resolved --sandbox $sb)
+            assert equal ($ops_ok | where key == "app.conf" | first | get op) "OK"
+            let r2 = (run-service-actions $home $plan $ops_ok --sandbox $sb)
+            assert equal $r2 []
+
+            # Simulate interrupted apply: file updated & links applied, but service hash NOT updated yet
+            "v2\n" | save -f ($mod_src | path join "app.conf")
+            apply-links $home $plan --sandbox $sb | ignore
+            let ops_after = (compute-link-ops $home $resolved --sandbox $sb)
+            assert equal ($ops_after | where key == "app.conf" | first | get op) "OK"
+            let r3 = (run-service-actions $home $plan $ops_after --sandbox $sb)
+            assert equal ($r3 | length) 1
+            assert equal ($r3 | first | get action) "restart"
+            assert equal ($r3 | first | get status) "ok"
+
+            # After recovery, next run is idle again
+            let r4 = (run-service-actions $home $plan $ops_after --sandbox $sb)
+            assert equal $r4 []
+
+            # gc-state-hashes preserves trigger hash key
+            let active = (collect-active-hash-keys $plan)
+            assert ("svc:systemd-user:app.service:restart" in $active)
+            gc-state-hashes $home $active ["svcmod"] | ignore
+            assert (((load-state $home).hashes | get -o "svc:systemd-user:app.service:restart" | default "") != "")
+        }
+    }
+}
+
+# regression: #54
+export def test_service_actions_skip_conflict_and_dir_copy_preserved_hashes [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let log = ($home | path join "svc.log")
+        let mod_src = ($home | path join "mod-skip")
+        mkdir ($mod_src | path join "d") ($sb | path join "d") ($sb | path join "cfg")
+        "mod-ver\n" | save -f ($mod_src | path join "save.conf")
+        "host-ver\n" | save -f ($sb | path join "cfg" "save.conf")
+        "mod-d\n" | save -f ($mod_src | path join "d" "f.txt")
+        "host-d\n" | save -f ($sb | path join "d" "f.txt")
+        'name = "skipmod"
+os = ["linux", "windows", "macos", "cachyos"]
+[save]
+"save.conf" = "~/cfg/save.conf"
+[links]
+"d" = "~/d"
+[services.systemd.user.restart_on_change]
+"save.service" = ["save.conf"]
+"dir.service" = ["d"]' | save -f ($mod_src | path join "ygg.toml")
+        $"[[modules]]\nname = \"skipmod\"\npath = \"($mod_src | str replace --all '\' '/')\"\n" | save -f ($home | path join "host.toml")
+
+        let dir_dest = ($sb | path join "d")
+        save-state $home {
+            links: ({} | upsert $dir_dest { module: "skipmod", src: ($mod_src | path join "d"), type: "dir_copy", cmd_shim: "" })
+            copies: {}
+            hashes: {}
+            packages: {}
+            acks: {}
+            containers: []
+        }
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_PKG_LOG: $log } {
+            let plan = (resolve-effective-plan $home)
+            let resolved = (resolve-link-targets $plan --sandbox $sb)
+            let ops = (compute-link-ops $home $resolved --sandbox $sb)
+            assert equal ($ops | where key == "save.conf" | first | get op) "CONFLICT"
+            assert equal ($ops | where key == "d" | first | get op) "OK"
+            assert equal ($ops | where key == "d" | first | get detail) "dir_copy preserved"
+
+            let res = (run-service-actions $home $plan $ops --sandbox $sb)
+            assert equal $res []
+            let hashes = (load-state $home).hashes
+            assert equal ($hashes | get -o "svc:systemd-user:save.service:restart") null
+            assert equal ($hashes | get -o "svc:systemd-user:dir.service:restart") null
+        }
+    }
+}
+
+# regression: #54
+export def test_run_link_hooks_resolves_custom_module_path [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let log = ($home | path join "hook.log")
+        let custom_dir = ($home | path join "external" "custom-mod")
+        mkdir $custom_dir
+        "a=1\n" | save -f ($custom_dir | path join "a.conf")
+        'name = "extmod"
+os = ["linux", "windows", "macos", "cachyos"]
+[links."a.conf"]
+target = "~/.config/ext/a.conf"
+on_change = "reload-ext"' | save -f ($custom_dir | path join "ygg.toml")
+        $"[[modules]]\nname = \"extmod\"\npath = \"($custom_dir | str replace --all '\' '/')\"\n" | save -f ($home | path join "host.toml")
+
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr, YGG_MOCK_PKG_LOG: $log } {
+            let plan = (resolve-effective-plan $home)
+            let resolved = (resolve-link-targets $plan --sandbox $sb)
+            let ops = (compute-link-ops $home $resolved --sandbox $sb)
+            apply-links $home $plan --sandbox $sb | ignore
+            let r1 = (run-link-hooks $home $resolved.targets $ops --sandbox $sb --modules=$plan.modules)
+            assert equal ($r1 | get status) ["ok"]
+
+            let h1 = ((load-state $home).hashes | get "on_change:extmod:a.conf")
+            "a=2\n" | save -f ($custom_dir | path join "a.conf")
+            let ops2 = (compute-link-ops $home $resolved --sandbox $sb)
+            let r2 = (run-link-hooks $home $resolved.targets $ops2 --sandbox $sb --modules=$plan.modules)
+            assert equal ($r2 | get cmd) ["reload-ext"]
+            let h2 = ((load-state $home).hashes | get "on_change:extmod:a.conf")
+            assert ($h1 != $h2)
+        }
     }
 }

@@ -946,3 +946,120 @@ enable = ["demo.service"]
         }
     }
 }
+
+# regression: #54
+export def test_e2e_apply_filters_failed_links_from_hooks_and_services [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let ygg_home = ($home | path join "ygg")
+        let pkg_log = ($home | path join "pkg.log")
+        let mod_src = ($home | path join "mod-src")
+        mkdir $mod_src ($ygg_home | path join "modules")
+        "a=1\n" | save -f ($mod_src | path join "a.conf")
+        "ok=1\n" | save -f ($mod_src | path join "ok.conf")
+        'name = "hm"
+os = ["linux", "windows", "macos", "cachyos"]
+[links."a.conf"]
+target = "~/.config/blocked/a.conf"
+on_change = "reload-blocked"
+[links."ok.conf"]
+target = "~/.config/ok/ok.conf"
+on_change = "reload-ok"
+[services.systemd.user.restart_on_change]
+"blocked.service" = ["a.conf"]
+"ok.service" = ["ok.conf"]
+' | save -f ($mod_src | path join "ygg.toml")
+        test-link-dir $mod_src ($ygg_home | path join "modules" "hm")
+        "[[modules]]\nname = \"hm\"\n" | save -f ($ygg_home | path join "host.toml")
+
+        let blocked_dir = ($sb | path join ".config" "blocked")
+        mkdir ($sb | path join ".config")
+        if $nu.os-info.family == "windows" {
+            "blocker" | save -f $blocked_dir
+        } else {
+            mkdir $blocked_dir
+            ^chmod 555 $blocked_dir
+        }
+
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        let res = (with-env {
+            YGG_HOME: $ygg_home
+            YGG_SANDBOX: $sb
+            YGG_HOST_OS_OVERRIDE: $host_os_ovr
+            YGG_MOCK_PKG_LOG: $pkg_log
+        } {
+            ^nu $ygg_bin apply --sandbox $sb | complete
+        })
+        if $nu.os-info.family != "windows" {
+            ^chmod 755 $blocked_dir
+        }
+        assert ($res.exit_code != 0)
+        assert ($res.stderr | str contains "[ygg] Error: failed to link") $res.stderr
+
+        let log_txt = if ($pkg_log | path exists) { open --raw $pkg_log } else { "" }
+        assert (not ($log_txt | str contains "hook: reload-blocked")) $log_txt
+        assert (not ($log_txt | str contains "blocked.service")) $log_txt
+        assert ($log_txt | str contains "hook: reload-ok") $log_txt
+        assert ($log_txt | str contains "ok.service") $log_txt
+
+        let hashes = ((open ($ygg_home | path join ".state" "state.json")).hashes? | default {})
+        assert equal ($hashes | get -o "on_change:hm:a.conf") null
+        assert (($hashes | get -o "on_change:hm:ok.conf" | default "") != "")
+    }
+}
+
+# regression: #54
+export def test_e2e_apply_preserves_prior_failures_when_setup_throws [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let ygg_home = ($home | path join "ygg")
+        let pkg_log = ($home | path join "pkg.log")
+        let mod_src = ($home | path join "mod-src")
+        mkdir $mod_src ($mod_src | path join "adir") ($ygg_home | path join "modules")
+        "a=1\n" | save -f ($mod_src | path join "adir" "a.conf")
+        'error make { msg: "setup boom" }' | save -f ($mod_src | path join "setup.nu")
+        'name = "hm"
+os = ["linux", "windows", "macos", "cachyos"]
+[packages]
+winget = ["Bad.Pkg"]
+[links]
+"adir" = "~/.config/blocked/adir"
+' | save -f ($mod_src | path join "ygg.toml")
+        test-link-dir $mod_src ($ygg_home | path join "modules" "hm")
+        "[[modules]]\nname = \"hm\"\n" | save -f ($ygg_home | path join "host.toml")
+
+        let blocked_dir = ($sb | path join ".config" "blocked")
+        mkdir ($sb | path join ".config")
+        if $nu.os-info.family == "windows" {
+            "blocker" | save -f $blocked_dir
+        } else {
+            mkdir $blocked_dir
+            ^chmod 555 $blocked_dir
+        }
+
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let res = (with-env {
+            YGG_HOME: $ygg_home
+            YGG_SANDBOX: $sb
+            YGG_HOST_OS_OVERRIDE: "windows"
+            YGG_MOCK_PKG_LOG: $pkg_log
+            YGG_MOCK_PKG_FAIL: "winget:Bad.Pkg"
+        } {
+            ^nu $ygg_bin apply --sandbox $sb | complete
+        })
+        if $nu.os-info.family != "windows" {
+            ^chmod 755 $blocked_dir
+        }
+        assert ($res.exit_code != 0)
+        assert ($res.stderr | str contains "setup boom") $res.stderr
+        assert ($res.stderr | str contains "Package installation failed") $res.stderr
+        assert ($res.stderr | str contains "link(s) failed") $res.stderr
+
+        let j = (open ($ygg_home | path join ".state" "journal.json"))
+        assert equal $j.status "failed"
+        assert ($j.error | str contains "setup boom") $j.error
+        assert ($j.error | str contains "Package installation failed") $j.error
+        assert ($j.error | str contains "link(s) failed") $j.error
+    }
+}

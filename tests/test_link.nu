@@ -1325,3 +1325,109 @@ export def test_probe_locked_targets_trailing_slash [] {
         assert (ls $home | where name =~ 'ygg-probe' | is-empty)
     }
 }
+
+# regression: #54
+export def test_save_3way_guards_and_skips_non_files [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let m1 = ($home | path join "modules" "win")
+        mkdir ($m1 | path join "cfg") ($sb | path join "cfg") ($sb | path join "glob_dir" "sub")
+        let repo_file = ($m1 | path join "cfg" "app.conf")
+        let host_file = ($sb | path join "cfg" "app.conf")
+        "v1" | save -f $repo_file
+        "v1" | save -f $host_file
+        "g1" | save -f ($sb | path join "glob_dir" "a.conf")
+        let dir_dest = ($sb | path join "cfg" "as_dir")
+        mkdir $dir_dest
+
+        let untracked_src = ($m1 | path join "cfg" "untracked.conf")
+        let untracked_host = ($sb | path join "cfg" "untracked.conf")
+        "mod-ver" | save -f $untracked_src
+        "host-ver" | save -f $untracked_host
+
+        'name = "win"
+os = ["windows", "linux", "macos"]
+[save]
+"cfg/app.conf" = "~/cfg/app.conf"
+"cfg/as_dir" = "~/cfg/as_dir"
+"glob_out/picked.conf" = "~/glob_dir/*"
+"cfg/untracked.conf" = "~/cfg/untracked.conf"' | save -f ($m1 | path join "ygg.toml")
+        "[[modules]]\nname = \"win\"\n" | save -f ($home | path join "host.toml")
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows" } {
+            let plan = (resolve-effective-plan $home)
+            # Seed baseline for cfg/app.conf via state.copies
+            let h1 = ("v1" | hash sha256)
+            save-state $home {
+                links: {}
+                copies: ({} | upsert $host_file { module: "win", src: $repo_file, dest: $host_file, last_synced_hash: $h1 })
+                hashes: {}
+                packages: {}
+                acks: {}
+                containers: []
+            }
+
+            # 1. Module-only update (src != last, host == last): must NOT be overwritten without --force
+            "v2-mod" | save -f $repo_file
+            let saved1 = (save-copied-files $home $plan --sandbox $sb)
+            assert equal (open --raw $repo_file) "v2-mod"
+            assert ($repo_file not-in $saved1)
+
+            # 2. 3-way conflict (host != last, src != last): must NOT be overwritten without --force
+            "v2-host" | save -f $host_file
+            let saved2 = (save-copied-files $home $plan --sandbox $sb)
+            assert equal (open --raw $repo_file) "v2-mod"
+            assert ($repo_file not-in $saved2)
+
+            # 3. Untracked [save] with differing existing module file: skipped without --force
+            assert equal (open --raw $untracked_src) "mod-ver"
+            assert ($untracked_src not-in $saved2)
+
+            # 4. Non-file targets (directory at exact path and inside glob) do not crash; regular glob file saved
+            assert (($m1 | path join "glob_out" "picked.conf" | path type) == "file")
+            assert equal (open --raw ($m1 | path join "glob_out" "picked.conf")) "g1"
+
+            # 5. --force overwrites module with host version
+            let forced = (save-copied-files $home $plan --sandbox $sb --force)
+            assert ($repo_file in $forced)
+            assert equal (open --raw $repo_file) "v2-host"
+            assert ($untracked_src in $forced)
+            assert equal (open --raw $untracked_src) "host-ver"
+
+            # 6. Host-only update (host != last, src == last): saved WITHOUT --force
+            "v3-host" | save -f $host_file
+            let saved3 = (save-copied-files $home $plan --sandbox $sb)
+            assert ($repo_file in $saved3)
+            assert equal (open --raw $repo_file) "v3-host"
+        }
+    }
+}
+
+# regression: #54
+export def test_probe_locked_targets_recovers_orphaned_probe [] {
+    with-temp-ygg { |home|
+        # Target was renamed to `<dest>.ygg-probe` by a killed run, so compute-link-ops would emit LINK
+        let d = ($home | path join "orphaned")
+        let probe = ($d + ".ygg-probe")
+        mkdir $probe
+        "important" | save -f ($probe | path join "data.txt")
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_LOCKED_PATHS: "" } {
+            let res = (probe-locked-targets [{ op: "LINK", dest: $d, module: "m", key: "k" }])
+            assert equal $res []
+            assert (($d | path type) == "dir")
+            assert equal (open --raw ($d | path join "data.txt")) "important"
+            assert (($probe | path type) == null)
+        }
+
+        # Both target and orphaned probe exist: must NOT overwrite either, report error
+        mkdir $probe
+        "stale" | save -f ($probe | path join "data.txt")
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_LOCKED_PATHS: "" } {
+            let res = (probe-locked-targets [{ op: "BACKUP_REPLACE", dest: $d, module: "m", key: "k" }])
+            assert equal ($res | length) 1
+            assert equal ($res | first | get reason) "target_locked"
+            assert equal (open --raw ($d | path join "data.txt")) "important"
+            assert equal (open --raw ($probe | path join "data.txt")) "stale"
+        }
+    }
+}

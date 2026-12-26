@@ -433,3 +433,34 @@ export def test_rotate_backups_removes_orphans_when_no_dirs_exist [] {
         assert not ($orphan | path exists)
     }
 }
+
+# regression: #54
+export def test_apply_steps_order_and_collect_service_trigger_keys [] {
+    with-temp-ygg { |home|
+        assert equal $APPLY_STEPS ["prune_packages", "packages", "links", "env", "setup", "services", "containers", "finalize"]
+        begin-journal-transaction $home { modules: [] }
+        let j = (open ($home | path join ".state" "journal.json"))
+        assert equal ($j.steps | columns) $APPLY_STEPS
+
+        # When both env and setup are PENDING and links is COMMITTED, fail-journal-transaction blames env first
+        record-journal-step $home "prune_packages" "COMMITTED"
+        record-journal-step $home "packages" "COMMITTED"
+        record-journal-step $home "links" "COMMITTED"
+        fail-journal-transaction $home "env exploded"
+        assert equal (check-pending-journal $home).failed_step "env"
+
+        let plan = {
+            services: {
+                systemd: {
+                    user: {
+                        reload_on_change: { "wb.service": ["config.jsonc"] },
+                        restart_on_change: { "app.service": ["app.conf"] }
+                    }
+                }
+            }
+        }
+        let active = (collect-active-hash-keys $plan)
+        assert ("svc:systemd-user:wb.service:reload" in $active)
+        assert ("svc:systemd-user:app.service:restart" in $active)
+    }
+}

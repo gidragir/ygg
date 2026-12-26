@@ -554,6 +554,9 @@ export def release-host-lock [lock_file: string]: nothing -> nothing {
     }
 }
 
+# Canonical step order shared by journal.json and apply-plan (RFC-043)
+export const APPLY_STEPS = ["prune_packages", "packages", "links", "env", "setup", "services", "containers", "finalize"]
+
 # Begin transaction journal in $YGG_HOME/.state/journal.json (RFC-043)
 export def begin-journal-transaction [ygg_home: string, plan: record, command: string = "apply"]: nothing -> string {
     ensure-ygg-dirs $ygg_home
@@ -561,6 +564,7 @@ export def begin-journal-transaction [ygg_home: string, plan: record, command: s
     let journal_file = ($state_dir | path join "journal.json")
     let plan_str = ($plan | to json)
     let plan_hash = ($plan_str | hash sha256)
+    let steps = ($APPLY_STEPS | reduce -f {} { |k, acc| $acc | insert $k "PENDING" })
     let payload = {
         version: 2,
         pid: $nu.pid,
@@ -570,16 +574,7 @@ export def begin-journal-transaction [ygg_home: string, plan: record, command: s
         status: "in_progress",
         failed_step: "",
         error: "",
-        steps: {
-            prune_packages: "PENDING",
-            packages: "PENDING",
-            links: "PENDING",
-            setup: "PENDING",
-            env: "PENDING",
-            services: "PENDING",
-            containers: "PENDING",
-            finalize: "PENDING"
-        }
+        steps: $steps
     }
     let rand_id = (random chars --length 8)
     let tmp_file = ($state_dir | path join $"journal.json.tmp.($rand_id)")
@@ -625,9 +620,8 @@ export def fail-journal-transaction [ygg_home: string, error_msg: string]: nothi
     } catch { {} })
 
     let steps = ($loaded.steps? | default {})
-    let known_steps = ["prune_packages", "packages", "links", "setup", "env", "services", "containers", "finalize"]
     let cols = ($steps | columns)
-    let step_keys = ($known_steps | where { |k| $k in $cols } | append ($cols | where { |k| $k not-in $known_steps }))
+    let step_keys = ($APPLY_STEPS | where { |k| $k in $cols } | append ($cols | where { |k| $k not-in $APPLY_STEPS }))
 
     mut failed_step = ""
     for k in $step_keys {
@@ -717,8 +711,7 @@ export def check-pending-journal [ygg_home: string]: nothing -> record<state: st
         mut failed_step = ($data.failed_step? | default "")
         if $failed_step == "" {
             let cols = ($steps | columns)
-            let known = ["prune_packages", "packages", "links", "setup", "env", "services", "containers", "finalize"]
-            let order = ($known | where { |k| $k in $cols } | append ($cols | where { |k| $k not-in $known }))
+            let order = ($APPLY_STEPS | where { |k| $k in $cols } | append ($cols | where { |k| $k not-in $APPLY_STEPS }))
             for k in $order {
                 let st = ($steps | get -o $k | default "PENDING")
                 if $st in ["IN_PROGRESS", "FAILED"] {
@@ -751,8 +744,7 @@ export def check-pending-journal [ygg_home: string]: nothing -> record<state: st
     mut failed_step = ($data.failed_step? | default "")
     if $failed_step == "" {
         let cols = ($steps | columns)
-        let known = ["prune_packages", "packages", "links", "setup", "env", "services", "containers", "finalize"]
-        let order = ($known | where { |k| $k in $cols } | append ($cols | where { |k| $k not-in $known }))
+        let order = ($APPLY_STEPS | where { |k| $k in $cols } | append ($cols | where { |k| $k not-in $APPLY_STEPS }))
         for k in $order {
             let st = ($steps | get -o $k | default "PENDING")
             if $st in ["IN_PROGRESS", "FAILED"] {
@@ -969,8 +961,10 @@ export def collect-active-hash-keys [plan: record]: nothing -> list<string> {
             for act in ["reload_on_change", "restart_on_change"] {
                 let m = ($g.data | get -o $act | default {})
                 if (($m | describe) starts-with "record") {
+                    let short_act = if $act == "reload_on_change" { "reload" } else { "restart" }
                     for svc in ($m | columns) {
                         $active = ($active | append $"svc:($g.manager):($svc)")
+                        $active = ($active | append $"svc:($g.manager):($svc):($short_act)")
                     }
                 }
             }
