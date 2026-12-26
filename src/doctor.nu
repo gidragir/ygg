@@ -301,6 +301,116 @@ def check-tools [plan: record]: nothing -> list<record> {
     $rows
 }
 
+# env_home: HOME is not set by default on Windows, breaking tools that expand {{env.HOME}}
+def check-env-home []: nothing -> list<record> {
+    if (not (fs-windows)) or (($env.HOME? | default "" | str trim) != "") {
+        return []
+    }
+    [
+        (finding "env_home" "warn" "HOME" "HOME is not set on Windows; tools using {{env.HOME}} (templates, hooks) may fail" "setx HOME \"%USERPROFILE%\" (cmd) or [Environment]::SetEnvironmentVariable('HOME', $env:USERPROFILE, 'User') (PowerShell), then restart your shell")
+    ]
+}
+
+# git_identity: git user.name / user.email unset (all OSes; skipped if git is missing — check-tools reports that)
+def check-git-identity []: nothing -> list<record> {
+    if (which git | is-empty) {
+        return []
+    }
+    let res = (try { ^git config --get-regexp '^user\.(name|email)$' | complete } catch { { exit_code: 1, stdout: "", stderr: "" } })
+    mut name = ""
+    mut email = ""
+    for line in ($res.stdout | lines) {
+        if ($line | str starts-with "user.name ") {
+            $name = ($line | str substring 10.. | str trim)
+        } else if ($line == "user.name") {
+            $name = ""
+        } else if ($line | str starts-with "user.email ") {
+            $email = ($line | str substring 11.. | str trim)
+        } else if ($line == "user.email") {
+            $email = ""
+        }
+    }
+    mut rows = []
+    if ($name == "") {
+        $rows = ($rows | append (finding "git_identity" "warn" "git user.name" "git user.name is not set; commits and some git operations may fail" "git config --global user.name \"Your Name\""))
+    }
+    if ($email == "") {
+        $rows = ($rows | append (finding "git_identity" "warn" "git user.email" "git user.email is not set; commits and some git operations may fail" "git config --global user.email \"you@example.com\""))
+    }
+    $rows
+}
+
+# Normalize a directory path for PATH comparison (skips wildcards invalid on Windows)
+def normalize-path-entry [raw: string]: nothing -> string {
+    let trimmed = ($raw | str trim)
+    if ($trimmed == "") or ($trimmed | str contains "*") or ($trimmed | str contains "?") {
+        return ""
+    }
+    normalize-case ($trimmed | path expand -n | str trim --right --char "/" | str trim --right --char "\\")
+}
+
+# Directories currently listed in PATH (matches Path/PATH case-insensitively on Windows)
+def env-path-dirs []: nothing -> list<string> {
+    let key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | get -o 0 | default "")
+    if ($key == "") {
+        return []
+    }
+    let raw = ($env | get $key)
+    let entries = if (($raw | describe) starts-with "list") {
+        $raw
+    } else {
+        ($raw | into string | split row (char esep))
+    }
+    $entries
+    | each { |p| normalize-path-entry ($p | into string) }
+    | where { |p| $p != "" }
+    | uniq
+}
+
+# shim_path: directories containing generated bin/ shims or managed ~/.local/bin, ~/bin links must be on PATH
+def check-shim-path [state: record, sb: string]: nothing -> list<record> {
+    let std_bins = (["~/.local/bin", "~/bin"] | each { |d| normalize-path-entry (expand-target-path $d --sandbox $sb) } | where { |d| $d != "" })
+    let links = ($state.links? | default {})
+    mut candidate_dirs = []
+    for dest in ($links | columns) {
+        let entry = ($links | get $dest)
+        let shim = ($entry.cmd_shim? | default "")
+        if ($shim != "") {
+            $candidate_dirs = ($candidate_dirs | append ($shim | path dirname))
+        }
+        let parent = ($dest | path dirname)
+        if ((normalize-path-entry $parent) in $std_bins) {
+            $candidate_dirs = ($candidate_dirs | append $parent)
+        }
+    }
+    if ($candidate_dirs | is-empty) {
+        return []
+    }
+    let path_dirs = (env-path-dirs)
+    let is_windows = (fs-windows)
+    mut seen = []
+    mut rows = []
+    for dir in $candidate_dirs {
+        let norm = (normalize-path-entry $dir)
+        if ($norm == "") or ($norm in $seen) {
+            continue
+        }
+        $seen = ($seen | append $norm)
+        if (($dir | path type) != "dir") {
+            continue
+        }
+        if ($norm not-in $path_dirs) {
+            let fix = if $is_windows {
+                "add '" + $dir + "' to user PATH: [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';" + $dir + "', 'User')"
+            } else {
+                "add 'export PATH=\"" + $dir + ":$PATH\"' (sh/bash/zsh) or '$env.PATH = ($env.PATH | prepend \"" + $dir + "\")' (Nushell) to your shell profile"
+            }
+            $rows = ($rows | append (finding "shim_path" "warn" $dir ("managed bin directory '" + $dir + "' is not on PATH (generated shims/scripts may not be reachable)") $fix))
+        }
+    }
+    $rows
+}
+
 # collision: cross-module overrides of one destination (RFC-010)
 def check-collisions [resolved: record]: nothing -> list<record> {
     $resolved.collisions? | default [] | group-by dest | values | each { |g| $g | last } | each { |c|
@@ -475,7 +585,7 @@ def check-containers [plan: record, state: record, --sandbox: string = ""]: noth
 }
 
 # Read-only audit of the host (RFC-017). Rows: { check, severity (error | warn | info), target, detail, fix }.
-# Checks: link, link_pending, orphan_link, state_orphan, sync, perm, tool, collision, shadow,
+# Checks: link, link_pending, orphan_link, state_orphan, sync, perm, tool, env_home, git_identity, shim_path, collision, shadow,
 # secrets, canonical, journal_interrupted, journal_failed, containers; plus `plan` (error) when host.toml or a module manifest cannot be resolved.
 export def run-doctor [
     ygg_home: string,
@@ -517,6 +627,9 @@ export def run-doctor [
             (check-sync $state)
             (check-perms $ygg_home $plan $sb)
             (check-tools $plan)
+            (check-env-home)
+            (check-git-identity)
+            (check-shim-path $state $sb)
             (check-collisions $resolved)
             (check-shadow $ygg_home $targets ($state.acks | get -o shadow | default []))
             (check-secrets $ygg_home $plan)
