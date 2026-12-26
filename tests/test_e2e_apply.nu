@@ -897,3 +897,51 @@ winget = ["Nushell.Nushell"]
         }
     }
 }
+
+# regression: #57
+export def test_e2e_diff_counts_setup_hook_service_and_supports_apply_flags [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let mod_src = ($home | path join "diff-mod")
+        mkdir $mod_src ($home | path join "modules")
+        "val = 1\n" | save -f ($mod_src | path join "app.conf")
+        "print 'setup-dry-run-ok'\n" | save -f ($mod_src | path join "setup.nu")
+        'name = "diff-mod"
+os = ["linux", "windows", "macos", "cachyos"]
+[setup]
+dry_run_safe = true
+[links]
+"app.conf" = { target = "~/.config/app.conf", on_change = "echo changed" }
+[services.systemd-user]
+enable = ["demo.service"]
+' | save -f ($mod_src | path join "ygg.toml")
+        test-link-dir $mod_src ($home | path join "modules" "diff-mod")
+        "[[modules]]\nname = \"diff-mod\"\n" | save -f ($home | path join "host.toml")
+
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env {
+            YGG_HOME: $home,
+            YGG_SANDBOX: $sb,
+            YGG_HOST_OS_OVERRIDE: $host_os_ovr
+        } {
+            let before = (snapshot-all $home $sb)
+            let res = (^nu $ygg_bin diff --sandbox $sb | complete)
+            assert equal $res.exit_code 0 $res.stderr
+            assert ($res.stdout | str contains "LINK") $res.stdout
+            assert ($res.stdout | str contains "SETUP") $res.stdout
+            assert ($res.stdout | str contains "HOOK") $res.stdout
+            assert ($res.stdout | str contains "SERVICE") $res.stdout
+            assert ($res.stdout | str contains "Plan: 4 change(s), 0 unchanged across 1 module(s). No changes made.") $res.stdout
+            assert equal (snapshot-all $home $sb) $before
+
+            # Flags matching `apply --dry-run` are accepted by `diff`
+            let res_flags = (^nu $ygg_bin diff --force --prune-packages --no-containers --sandbox $sb | complete)
+            assert equal $res_flags.exit_code 0 $res_flags.stderr
+            assert equal (snapshot-all $home $sb) $before
+            let res_locked = (^nu $ygg_bin diff --locked --sandbox $sb | complete)
+            assert ($res_locked.exit_code != 0) "diff --locked must fail without matching ygg.lock"
+            assert equal (snapshot-all $home $sb) $before
+        }
+    }
+}

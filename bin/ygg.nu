@@ -486,12 +486,17 @@ def apply-plan [
             print ("  " + ("PKG" | fill --alignment left --width 15) + " " + $mgr + " SKIP (cached)")
         }
         compile-environment $ygg_home $plan --dry-run --force=$force --sandbox=$effective_sandbox | ignore
+        mut setup_count = 0
         for mod_entry in $plan_mods {
             let mod_dir = ($mod_entry.dir? | default ($ygg_home | path join "modules" ($mod_entry.name? | default "")))
+            let has_setup = ($mod_dir | path join "setup.nu" | path exists)
             let is_safe = ($mod_entry.manifest?.setup?.dry_run_safe?
                 | default ($mod_entry.setup?.dry_run_safe?
                 | default ($mod_entry.dry_run_safe? | default false)))
-            if ($mod_dir | path join "setup.nu" | path exists) and $is_safe {
+            if $has_setup {
+                $setup_count = $setup_count + 1
+            }
+            if $has_setup and $is_safe {
                 print ("  " + ("SETUP" | fill --alignment left --width 15) + " " + ($mod_entry.name? | default "") + "  (YGG_DRY_RUN=true)")
             }
             run-module-setup $ygg_home $mod_entry --dry-run --force=$force --sandbox=$effective_sandbox
@@ -500,13 +505,13 @@ def apply-plan [
         for h in $hooks {
             print ("  " + ("HOOK" | fill --alignment left --width 15) + " " + $h.cmd + "  (" + $h.module + ": " + ($h.keys | str join ", ") + ")")
         }
-        run-service-actions $ygg_home $plan $ops --dry-run --force=$force --sandbox=$effective_sandbox | ignore
+        let svc_res = (run-service-actions $ygg_home $plan $ops --dry-run --force=$force --sandbox=$effective_sandbox)
         let ctr_res = (run-container-step $ygg_home $plan --dry-run --force-up $containers_enable --sandbox=$effective_sandbox)
         for r in $ctr_res.results {
             let tail = $"  \(($r.module): ($r.reason)\)"
             print ("  " + ("CONTAINER" | fill --alignment left --width 15) + " " + $r.action + " " + $r.project + $tail)
         }
-        let changes = (($ops | where op != "OK" | length) + ($pkg_res.executed | length) + ($pruned_cmds | length) + ($ctr_res.results | length))
+        let changes = (($ops | where op != "OK" | length) + ($pkg_res.executed | length) + ($pruned_cmds | length) + $setup_count + ($hooks | length) + ($svc_res | length) + ($ctr_res.results | length))
         let unchanged = ($ops | where op == "OK" | length)
         print $"Plan: ($changes) change\(s\), ($unchanged) unchanged across ($mod_count) module\(s\). No changes made."
         return
@@ -660,13 +665,20 @@ def apply-plan [
 
 # Show planned changes across all modules without modifying the filesystem
 def "main diff" [
+    --force (-f), # Preview overwriting conflicting files and links (with backup)
     --all (-a), # List unchanged operations too in the dry-run output
     --skip-packages (-S), # Skip package installation
     --pkg: string = "", # Comma-separated package managers to inspect
     --refresh-packages, # Ignore cached package hashes
-    --sandbox: string = "" # Use this directory as HOME instead of the real one
+    --sandbox: string = "", # Use this directory as HOME instead of the real one
+    --locked, # Fail if modules do not match the lock file
+    --prune-packages, # Preview removing packages no longer declared by any module
+    --force-system-prune, # Allow previewing pruning of system-level packages
+    --containers, # Preview starting compose stacks (of the given modules, or of all modules)
+    --no-containers, # Preview stopping compose stacks (of the given modules, or of all modules)
+    ...modules: string # Modules for --containers / --no-containers
 ] {
-    main apply --dry-run --all=$all --skip-packages=$skip_packages --pkg=$pkg --refresh-packages=$refresh_packages --sandbox=$sandbox
+    main apply --dry-run --force=$force --all=$all --skip-packages=$skip_packages --pkg=$pkg --refresh-packages=$refresh_packages --sandbox=$sandbox --locked=$locked --prune-packages=$prune_packages --force-system-prune=$force_system_prune --containers=$containers --no-containers=$no_containers ...$modules
 }
 
 # Update git modules via rebase and apply if clean

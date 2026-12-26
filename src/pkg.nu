@@ -121,41 +121,70 @@ export def run-with-timeout [
         })
         return (try {
             job recv --tag $tag --timeout ($timeout_sec * 1sec) | insert timed_out false
-        } catch {
-            kill-job-tree $jid
-            { exit_code: 124, stdout: "", stderr: $"timed out after ($timeout_sec)s", timed_out: true }
+        } catch { |e|
+            let is_timeout = (
+                (($e.debug? | default "") | str contains "RecvTimeout")
+                or (($e.msg? | default "") | str contains "No message was received")
+            )
+            let still_running = (try { job list | any { |j| $j.id == $jid } } catch { false })
+            if $is_timeout and $still_running {
+                kill-job-tree $jid
+                { exit_code: 124, stdout: "", stderr: $"timed out after ($timeout_sec)s", timed_out: true }
+            } else if $is_timeout {
+                let late = (try { job recv --tag $tag --timeout 50ms } catch { null })
+                if $late != null {
+                    $late | insert timed_out false
+                } else {
+                    kill-job-tree $jid
+                    error make $e
+                }
+            } else {
+                kill-job-tree $jid
+                error make $e
+            }
         })
     }
 
     let use_tty = (not $no_tty_progress) and (is-tty-progress)
-    let out_log = (mktemp -t --suffix .log ygg-proc-XXXXXX)
-    let err_log = (mktemp -t --suffix .log ygg-proc-XXXXXX)
     let tag = (random int 1..1000000000)
     let start_ts = (date now)
 
-    if not $use_tty {
-        print -e $"($label)..."
-    }
+    let out_log = (mktemp -t --suffix .log ygg-proc-XXXXXX)
+    let err_log = (try {
+        mktemp -t --suffix .log ygg-proc-XXXXXX
+    } catch { |e|
+        try { rm -f $out_log } catch { }
+        error make $e
+    })
 
-    let jid = (job spawn {
-        let r = (with-env {
-            PYTHONUNBUFFERED: ($env.PYTHONUNBUFFERED? | default "1")
-            COMPOSE_PROGRESS: ($env.COMPOSE_PROGRESS? | default "plain")
-        } {
-            try {
-                ^$bin ...$args o> $out_log e> $err_log
-                { exit_code: 0, spawn_err: "" }
-            } catch { |e|
-                let missing = (which $bin | is-empty)
-                let code = ($env.LAST_EXIT_CODE? | default 1)
-                let spawn_err = if (not $missing) and ($e.msg == "External command had a non-zero exit code") { "" } else { $e.msg }
-                {
-                    exit_code: (if $missing { 127 } else if $code == 0 { 1 } else { $code })
-                    spawn_err: $spawn_err
+    let jid = (try {
+        if not $use_tty {
+            print -e $"($label)..."
+        }
+        job spawn {
+            let r = (with-env {
+                PYTHONUNBUFFERED: ($env.PYTHONUNBUFFERED? | default "1")
+                COMPOSE_PROGRESS: ($env.COMPOSE_PROGRESS? | default "plain")
+            } {
+                try {
+                    ^$bin ...$args o> $out_log e> $err_log
+                    { exit_code: 0, spawn_err: "" }
+                } catch { |e|
+                    let code = ($env.LAST_EXIT_CODE? | default 1)
+                    let missing = (which $bin | is-empty)
+                    let spawn_err = if (not $missing) and ($e.msg == "External command had a non-zero exit code") { "" } else { $e.msg }
+                    {
+                        exit_code: (if $missing { 127 } else if $code == 0 { 1 } else { $code })
+                        spawn_err: $spawn_err
+                    }
                 }
-            }
-        })
-        $r | job send 0 --tag $tag
+            })
+            $r | job send 0 --tag $tag
+        }
+    } catch { |e|
+        try { rm -f $out_log } catch { }
+        try { rm -f $err_log } catch { }
+        error make $e
     })
 
     mut res: any = null

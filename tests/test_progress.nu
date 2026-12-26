@@ -175,6 +175,23 @@ export def test_run_with_timeout_label_timeout_and_cleanup [] {
     }
 }
 
+# regression: #57
+export def test_run_with_timeout_preserves_exit_code_and_cleans_tmp [] {
+    with-temp-ygg { |tmp|
+        let src_dir = if ("src/mod.nu" | path exists) { "src" } else { "../src" }
+        with-env { TMPDIR: $tmp, TEMP: $tmp, TMP: $tmp } {
+            let sub = (^nu -I $src_dir -c 'use mod.nu *; let r = (run-with-timeout ["nu" "-c" "exit 37"] 10 --label "[test] rc" --no-tty-progress); $r | to json -r' | complete)
+            assert equal $sub.exit_code 0 $sub.stderr
+            let res = ($sub.stdout | from json)
+            assert equal $res.exit_code 37
+            assert equal $res.timed_out false
+            assert equal $res.stderr ""
+            let leftover = (ls $tmp | where { |f| ($f.name | path basename) starts-with "ygg-proc-" } | length)
+            assert equal $leftover 0
+        }
+    }
+}
+
 # regression: #10
 export def test_format_backup_summary_empty_and_under_limit [] {
     assert equal (format-backup-summary { id: "x", dir: "/bkp/x", entries: [] }) ""

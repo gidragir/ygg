@@ -2112,3 +2112,89 @@ if "%~2"=="err-brew" (echo curl: ^(6^) Could not resolve host 1>&2 & exit /b 1)
         assert (not ($unk_log | path exists))
     }
 }
+
+# regression: #57
+export def test_modules_status_scoped_containers_and_unapplied_links [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = $env.YGG_SANDBOX
+        let os_name = if $nu.os-info.family == "windows" { "windows" } else if $nu.os-info.family == "macos" { "macos" } else { "linux" }
+        let mod_a = ($home | path join "modules" "mod_a")
+        let mod_b = ($home | path join "modules" "mod_b")
+        mkdir ($mod_a | path join "infra") $mod_b
+        "services: {}\n" | save -f ($mod_a | path join "infra" "compose.yml")
+        "a\n" | save -f ($mod_a | path join "a.conf")
+        "shared-a\n" | save -f ($mod_a | path join "shared.conf")
+        "shared-b\n" | save -f ($mod_b | path join "shared.conf")
+        $'name = "mod_a"
+os = ["($os_name)"]
+[links]
+"a.conf" = "~/.config/a.conf"
+"shared.conf" = "~/.config/shared.conf"
+[scope.homelab.containers]
+files = ["infra/compose.yml"]
+' | save -f ($mod_a | path join "ygg.toml")
+        $'name = "mod_b"
+os = ["($os_name)"]
+[links]
+"shared.conf" = "~/.config/shared.conf"
+' | save -f ($mod_b | path join "ygg.toml")
+
+        # Without homelab scope: containers is "-"; unapplied links -> links_ok is false
+        '[[modules]]
+name = "mod_a"
+[[modules]]
+name = "mod_b"
+' | save -f ($home | path join "host.toml")
+        let st_unapplied = (modules-status $home)
+        let row_a0 = ($st_unapplied | where name == "mod_a" | first)
+        let row_b0 = ($st_unapplied | where name == "mod_b" | first)
+        assert equal $row_a0.containers "-"
+        assert equal $row_a0.links_ok false
+        assert equal $row_b0.links_ok false
+
+        # With homelab scope: scoped compose stack is discovered (not "-")
+        '[[modules]]
+name = "mod_a"
+scopes = ["homelab"]
+[[modules]]
+name = "mod_b"
+' | save -f ($home | path join "host.toml")
+        let row_a_scoped = (modules-status $home | where name == "mod_a" | first)
+        assert ($row_a_scoped.containers != "-") $"expected scoped container status, got ($row_a_scoped.containers)"
+        assert ($row_a_scoped.containers != "?") $"unexpected broken container status: ($row_a_scoped.containers)"
+
+        # After apply: both winning mod_b and overridden mod_a report links_ok true
+        apply-links $home (resolve-effective-plan $home) --sandbox $sb | ignore
+        let st_applied = (modules-status $home)
+        assert equal ($st_applied | where name == "mod_a" | first | get links_ok) true
+        assert equal ($st_applied | where name == "mod_b" | first | get links_ok) true
+
+        # Adding a new unapplied link flips links_ok back to false
+        "b\n" | save -f ($mod_a | path join "b.conf")
+        $'name = "mod_a"
+os = ["($os_name)"]
+[links]
+"a.conf" = "~/.config/a.conf"
+"b.conf" = "~/.config/b.conf"
+"shared.conf" = "~/.config/shared.conf"
+[scope.homelab.containers]
+files = ["infra/compose.yml"]
+' | save -f ($mod_a | path join "ygg.toml")
+        assert equal (modules-status $home | where name == "mod_a" | first | get links_ok) false
+    }
+}
+
+# regression: #57
+export def test_stage_module_rejects_leading_dash_url [] {
+    with-temp-ygg { |home|
+        let err = (try {
+            add-module $home "--upload-pack=echo" --dry-run
+            ""
+        } catch { |e|
+            $e.msg
+        })
+        assert ($err | str contains "must not start with '-'") $"unexpected error: ($err)"
+        assert (not ($home | path join ".state" "tmp" | path exists))
+    }
+}
