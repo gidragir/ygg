@@ -480,6 +480,7 @@ export def test_lint_l6_packages_and_no_override_leak [] {
             'pacman = ["ripgrep", "bad-pkg"]'
             '[scope.windows.packages]'
             'winget = ["Git.Git"]'
+            'psgallery = ["PSScriptAnalyzer", "Pester@>=5.0.0"]'
         ] | str join "\n") | save -f ($d2 | path join "ygg.toml")
 
         let mock_log2 = ($home | path join "l6-cachyos.log")
@@ -489,6 +490,8 @@ export def test_lint_l6_packages_and_no_override_leak [] {
         assert ($f2 | any { |f| ($f.check == "packages") and ($f.severity == "error") and ($f.target == "pacman: bad-pkg") })
         assert (not ($f2 | any { |f| ($f.check == "packages") and ($f.target == "pacman: ripgrep") }))
         assert ($f2 | any { |f| ($f.check == "packages") and ($f.severity == "info") and ($f.target == "winget: Git.Git") })
+        assert ($f2 | any { |f| ($f.check == "packages") and ($f.severity == "info") and ($f.target == "psgallery: PSScriptAnalyzer") })
+        assert (not ($f2 | any { |f| ($f.check == "schema") and ($f.severity == "error") }))
     }
 }
 
