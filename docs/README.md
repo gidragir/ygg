@@ -14,5 +14,6 @@
 | Проверка модулей: `ygg lint` и CI модулей (RFC-062) | [2026-11-17-ygg-module-lint-and-ci-design](specs/2026-11-17-ygg-module-lint-and-ci-design.md) | [lint и CI модулей](superpowers/plans/2026-11-19-ygg-module-lint-and-ci.md) ([промпт](superpowers/prompts/2026-11-19-ygg-module-lint-and-ci-prompt.md)) |
 | Группировка бэкапов и summary (RFC-063) | [2026-11-17-ygg-backups-grouping-and-summary-design](specs/2026-11-17-ygg-backups-grouping-and-summary-design.md) | [бэкапы](superpowers/plans/2026-11-17-ygg-backups-grouping-and-summary.md) |
 | Диагностика сбоев пакетов и `running` shell (RFC-064) | [2026-11-18-pkg-failure-diagnostics-and-running-shell-design](specs/2026-11-18-pkg-failure-diagnostics-and-running-shell-design.md) | [диагностика пакетов](superpowers/plans/2026-11-18-pkg-failure-diagnostics-and-running-shell.md) |
+| Скаффолдинг AI-скиллов в `ygg init --ai-skills` | [2026-12-26-ygg-init-ai-skills-design](superpowers/specs/2026-12-26-ygg-init-ai-skills-design.md) | [init --ai-skills](superpowers/plans/2026-12-26-ygg-init-ai-skills.md) |
 
 Журнал изменений — [CHANGELOG.md](../CHANGELOG.md), собирается `mise run changelog` из коммитов.

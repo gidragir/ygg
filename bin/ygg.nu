@@ -30,7 +30,7 @@ def main [
     print "Yggdrasil (ygg) — Minimalist cross-platform modular configuration manager"
     print ""
     print "Usage:"
-    print "  ygg init [name] [--os <os_list>]        Initialize a new module with ygg.toml and .gitignore"
+    print "  ygg init [name] [--os <os_list>] [--ai-skills]  Initialize a new module with ygg.toml and .gitignore"
     print "  ygg add <source> [--scope <scopes>] [--dry-run] [--force]  Add local directory or git repo and apply"
     print "      [--no-lock]"
     print "  ygg remove <name> [--no-lock]            Remove a module and unlink its files"
@@ -57,7 +57,8 @@ def main [
 # Initialize a new module in the current directory
 def "main init" [
     name?: string,
-    --os: string = "linux" # Comma-separated target OS list for the new module (default: linux)
+    --os: string = "linux", # Comma-separated target OS list for the new module (default: linux)
+    --ai-skills # Create .agents/skills/ygg-module/SKILL.md and links for AI agents
 ] {
     let mod_name = if ($name != null) and ($name != "") {
         $name
@@ -93,6 +94,10 @@ def "main init" [
         if ($to_append | is-not-empty) {
             $"\n($to_append | str join "\n")\n" | save --append $gitignore_file
         }
+    }
+
+    if $ai_skills {
+        scaffold-ai-skills $env.PWD | ignore
     }
 }
 

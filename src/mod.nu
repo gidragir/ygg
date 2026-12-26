@@ -12,3 +12,4 @@ export use doctor.nu *
 export use container.nu *
 export use progress.nu *
 export use engine.nu *
+export use init.nu *
