@@ -1412,3 +1412,26 @@ export def test_secrets_status_non_file_and_broken_host_toml [] {
         }
     }
 }
+
+# regression: #12
+export def test_secrets_status_malformed_toml_and_non_bool_materialize [] {
+    with-temp-ygg { |home|
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
+            let secrets = ($home | path join "secrets.toml")
+            "[env\nSECRET = \"LEAK_IN_BROKEN_TOML_999\"\n" | save -f $secrets
+            if $nu.os-info.family != "windows" {
+                ^chmod 600 $secrets | complete | ignore
+            }
+            "[ygg.secrets]\nmaterialize = \"true\"\n" | save -f ($home | path join "host.toml")
+
+            let st = (secrets-status $home)
+            assert equal $st.is_file true
+            assert equal $st.materialize false
+            assert equal $st.defined_keys []
+            assert equal $st.error "Failed to parse secrets.toml"
+            let serialized = ($st | to json --raw)
+            assert (not ($serialized | str contains "LEAK_IN_BROKEN_TOML_999")) "malformed TOML error must not leak secret content"
+        }
+    }
+}

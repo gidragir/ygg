@@ -211,6 +211,14 @@ export def test_cli_secrets_text_and_json_no_leak_read_only [] {
             assert (not ($json_res.stdout | str contains "DO_NOT_LEAK_EXTRA_456"))
 
             assert (not ($home | path join ".state" | path exists))
+
+            # Broken host.toml in --json mode keeps stderr clean and puts error in JSON payload
+            "[[modules\nbroken" | save -f ($home | path join "host.toml")
+            let err_json_res = (^nu $ygg_bin secrets --json | complete)
+            assert equal $err_json_res.exit_code 0 $err_json_res.stderr
+            assert equal ($err_json_res.stderr | str trim) ""
+            let err_parsed = ($err_json_res.stdout | from json)
+            assert ($err_parsed.error != "")
         }
     }
 }

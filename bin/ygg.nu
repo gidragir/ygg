@@ -1088,12 +1088,12 @@ def "main secrets" [
 ] {
     let ygg_home = (get-ygg-home)
     let st = (secrets-status $ygg_home)
-    if ($st.error != "") {
-        print -e $"[ygg] Warning: ($st.error)"
-    }
     if $json {
         print ($st | to json --raw)
         return
+    }
+    if ($st.error != "") {
+        print -e $"[ygg] Warning: ($st.error)"
     }
     let file_state = if $st.is_file {
         if $st.permissions_ok {

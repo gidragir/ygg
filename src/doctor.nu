@@ -710,7 +710,17 @@ export def secrets-status [ygg_home: string]: nothing -> record<path: string, ex
         { ok: false, status: "missing", detail: "missing" }
     }
 
-    let sec_env = if $file_is_file { try { load-secrets-env $ygg_home } catch { {} } } else { {} }
+    let sec_parse_err = if $file_is_file {
+        try {
+            open --raw $secrets | from toml | ignore
+            ""
+        } catch {
+            "Failed to parse secrets.toml"
+        }
+    } else {
+        ""
+    }
+    let sec_env = if $file_is_file and ($sec_parse_err == "") { try { load-secrets-env $ygg_home } catch { {} } } else { {} }
     mut defined_keys = []
     mut provider_by_key = {}
     for k in ($sec_env | columns) {
@@ -734,8 +744,9 @@ export def secrets-status [ygg_home: string]: nothing -> record<path: string, ex
 
     let loaded = (try {
         let host_cfg = (load-host-config $ygg_home)
+        let raw_mat = ($host_cfg | get -o ygg.secrets.materialize | default false)
         {
-            materialize: ($host_cfg | get -o ygg.secrets.materialize | default false),
+            materialize: (if (($raw_mat | describe) == "bool") { $raw_mat } else { false }),
             plan: (resolve-effective-plan $ygg_home),
             err: ""
         }
@@ -770,6 +781,7 @@ export def secrets-status [ygg_home: string]: nothing -> record<path: string, ex
         $modules = ($modules | append { module: $m.name, template: $tmpl, variables: $vars })
     }
 
+    let combined_err = ([$sec_parse_err, $loaded.err] | where { |s| $s != "" } | str join "; ")
     {
         path: $secrets,
         exists: $file_exists,
@@ -780,7 +792,7 @@ export def secrets-status [ygg_home: string]: nothing -> record<path: string, ex
         materialize: $loaded.materialize,
         defined_keys: $defined_keys,
         modules: $modules,
-        error: $loaded.err
+        error: $combined_err
     }
 }
 
