@@ -487,45 +487,54 @@ def expand-save-targets [save_targets: list]: nothing -> list {
     } | flatten
 }
 
-# Extract the module name when `target_path` lies strictly inside `modules_dir/*`; "" otherwise.
+# Extract the module name (preserving original casing) when `target_path` lies strictly inside `modules_dir/*`; "" otherwise.
 def module-owner-from-target [target_path: string, modules_dir: string, sep: string]: nothing -> string {
     if ($target_path == "") or (has-wildcard $target_path) {
         return ""
     }
-    let mod_root = (normalize-case ($modules_dir | path expand -n))
-    let prefix = ($mod_root + $sep)
-    let tn = (normalize-case ($target_path | path expand -n))
+    let clean_path = { |p: string|
+        if ($nu.os-info.family == "windows") {
+            $p | str replace --regex '^\\\\\?\\(UNC\\)?' '' | str replace -a "/" "\\" | str trim -r -c "\\"
+        } else {
+            $p | str trim -r -c "/"
+        }
+    }
+    let mod_root_raw = (do $clean_path ($modules_dir | path expand -n))
+    let target_raw = (do $clean_path ($target_path | path expand -n))
+    let prefix = ((normalize-case $mod_root_raw) + $sep)
+    let tn = (normalize-case $target_raw)
     if not ($tn | str starts-with $prefix) {
         return ""
     }
-    let rest = ($tn | str substring ($prefix | str length)..)
-    if $rest == "" {
+    let root_segs = ($mod_root_raw | split row $sep | length)
+    let target_segs = ($target_raw | split row $sep)
+    if ($target_segs | length) <= $root_segs {
         return ""
     }
-    $rest | split row $sep | get -o 0 | default ""
+    $target_segs | get -o $root_segs | default ""
 }
 
 # Module name owning the symlink/junction `dest` when it points inside `$ygg_home/modules/*`; "" otherwise.
-# Uses `is-link-or-junction` so NTFS junctions on Windows non-admin are recognized.
+# Uses `is-link-or-junction` so NTFS junctions on Windows non-admin are recognized, and tries builtin
+# `path expand` before `link-literal-target` (ADR-04: avoid spawning PowerShell on live junctions).
 def link-module-owner [ygg_home: string, dest: string]: nothing -> string {
     if not (is-link-or-junction $dest) {
         return ""
     }
     let modules_dir = ($ygg_home | path join "modules")
     let sep = if ($nu.os-info.family == "windows") { "\\" } else { "/" }
-    let literal = (link-literal-target $dest)
-    let owner = (module-owner-from-target $literal $modules_dir $sep)
-    if ($owner != "") {
-        return $owner
-    }
     if ($dest | path exists) and ($modules_dir | path exists) {
         let resolved_target = (try { $dest | path expand } catch { "" })
         let resolved_root = (try { $modules_dir | path expand } catch { "" })
         if ($resolved_target != "") and ($resolved_root != "") {
-            return (module-owner-from-target $resolved_target $resolved_root $sep)
+            let owner = (module-owner-from-target $resolved_target $resolved_root $sep)
+            if ($owner != "") {
+                return $owner
+            }
         }
     }
-    ""
+    let literal = (link-literal-target $dest)
+    module-owner-from-target $literal $modules_dir $sep
 }
 
 # Return `{ op: "RETARGET", detail: "from <prev_mod>" }` when `dest` is a link into another module, else `fallback`.
