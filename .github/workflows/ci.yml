@@ -7,13 +7,11 @@ on:
     paths-ignore:
       - '**.md'
       - 'docs/**'
-      - '.context-init/**'
   pull_request:
     branches: [ main ]
     paths-ignore:
       - '**.md'
       - 'docs/**'
-      - '.context-init/**'
   # Reused by release.yml: a tag is published only after the full matrix passes
   workflow_call:
 

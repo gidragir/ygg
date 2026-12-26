@@ -39,7 +39,6 @@ commit_parsers = [
   { message = "^refactor", group = "<!-- 3 -->Refactoring" },
   { message = "^docs", group = "<!-- 4 -->Documentation" },
   { message = "^ci", group = "<!-- 5 -->CI" },
-  { message = "^chore\\(context-init\\)", skip = true },
   { message = "^test", skip = true },
   { message = "^chore", skip = true },
   { message = "^Merge", skip = true },
