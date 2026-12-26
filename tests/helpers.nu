@@ -1,5 +1,7 @@
 # tests/helpers.nu
 # Helper functions for ygg test suites
+use std/assert
+use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
 
 export def with-temp-ygg [action: closure]: nothing -> nothing {
     let tmp = if ($nu.os-info.family == "windows") {
@@ -110,4 +112,48 @@ export def write-mock-cli [bin_dir: string, name: string, sh_body: string, cmd_b
     $"#!/bin/sh\n($sh_body)\n" | save -f $sh_path
     if $nu.os-info.family != "windows" { ^chmod +x $sh_path }
     $"@echo off\r\nsetlocal\r\n($cmd_body)\r\n" | save -f $"($sh_path).cmd"
+}
+
+const YGG_CLI_BIN = (path self "../bin/ygg.nu")
+
+# Post-apply invariant gate (ADR-05): clean diff, zero doctor errors, no leftover lock or journal
+export def assert-post-apply-invariants [
+    ygg_home: string,
+    sandbox: string,
+    --os: string = ""
+]: nothing -> nothing {
+    let ygg_bin = ($YGG_CLI_BIN | path expand)
+    let base_env = { YGG_HOME: $ygg_home, YGG_SANDBOX: $sandbox }
+    let env_map = if ($os != "") { $base_env | insert YGG_HOST_OS_OVERRIDE $os } else { $base_env }
+    with-env $env_map {
+        let diff_res = (^$nu.current-exe $ygg_bin diff --sandbox $sandbox | complete)
+        assert equal $diff_res.exit_code 0 $"post-apply diff failed: ($diff_res.stderr)"
+        assert ($diff_res.stdout | str contains "Plan: 0 change(s)") $"post-apply diff expected 0 changes, got:\n($diff_res.stdout)"
+
+        let doc_res = (^$nu.current-exe $ygg_bin doctor --json --sandbox $sandbox | complete)
+        assert equal $doc_res.exit_code 0 $"post-apply doctor failed: ($doc_res.stdout)\n($doc_res.stderr)"
+        let findings = ($doc_res.stdout | from json)
+        let errs = ($findings | where { |f| ($f.severity? | default "") == "error" })
+        assert equal ($errs | length) 0 $"post-apply doctor reported errors: ($errs | to json --raw)"
+    }
+    assert equal ($ygg_home | path join ".state" "host.lock" | path type) null "host.lock must be cleaned up after apply"
+    assert equal ($ygg_home | path join ".state" "journal.json" | path type) null "journal.json must be cleaned up after apply"
+}
+
+export def assert-restricted [p: string]: nothing -> nothing {
+    if ($nu.os-info.family == "windows") {
+        let acl = (read-windows-acl $p)
+        assert $acl.ok $acl.err
+        assert (($acl.out | str trim) != "") "empty ACL output"
+        assert (not (is-windows-acl-insecure $acl.out)) $acl.out
+    } else {
+        assert equal (ls -l $p | get 0.mode) "rw-------"
+    }
+}
+
+export def prepend-path-env [bin_dir: string]: nothing -> record {
+    let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+    let raw = ($env | get $path_key)
+    let cur = if (($raw | describe) starts-with "list") { $raw | str join (char esep) } else { $raw | into string }
+    {} | insert $path_key ([$bin_dir, $cur] | str join (char esep))
 }

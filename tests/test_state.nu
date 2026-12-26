@@ -640,3 +640,25 @@ export def test_resolve_documents_dir_uses_env_cache [] {
         }
     }
 }
+
+export def test_state_and_expand_non_ascii_path_with_spaces [] {
+    with-temp-ygg { |home|
+        let nested_home = ($home | path join "папка тест" "ygg")
+        let nested_sb = ($home | path join "папка тест" "дом")
+        mkdir $nested_home $nested_sb
+        ensure-ygg-dirs $nested_home
+
+        let expanded = (expand-target-path "~/.config/приложение/cfg.toml" --sandbox $nested_sb)
+        assert equal $expanded ($nested_sb | path join ".config" "приложение" "cfg.toml")
+
+        let st = (load-state $nested_home | upsert hashes { "ключ пробел": "abc123" })
+        save-state $nested_home $st
+        assert equal ((load-state $nested_home).hashes | get "ключ пробел") "abc123"
+
+        let target = ($nested_sb | path join "файл.txt")
+        "содержимое" | save -f $target
+        let bkp = (backup-existing $nested_home $target --backup-id "nonascii")
+        assert ($bkp | path exists)
+        assert equal (open --raw $bkp) "содержимое"
+    }
+}

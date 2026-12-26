@@ -4,7 +4,7 @@ use ../src/manifest.nu *
 use ../src/link.nu *
 use ../src/sdk.nu *
 use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
-use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli]
+use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli, assert-restricted, prepend-path-env]
 
 export def test_onchange_skips_recovers_missing_target_and_rolls_back_on_error [] {
     with-temp-ygg { |home|
@@ -106,9 +106,7 @@ export def test_merge_json_missing_and_symlink_target [] {
 
         merge-json $frag $live --mode "0600"
         assert equal (($live | path type)) "file"
-        if ($nu.os-info.family != "windows") {
-            assert equal (ls -l $live | get 0.mode) "rw-------"
-        }
+        assert-restricted $live
         let res = (open $live)
         assert equal $res.plugins.a true
         assert equal $res.ui.font 14
@@ -184,9 +182,7 @@ export def test_merge_json_leaves_no_temp_files [] {
         '{"ui":{"theme":"dark"}}' | save -f $frag
         merge-json $frag $dest --mode "0600"
         assert equal (ls -a ($dest | path dirname) | where { |it| ($it.name | path basename) =~ 'tmp' } | length) 0
-        if ($nu.os-info.family != "windows") {
-            assert equal (ls -l $dest | get 0.mode) "rw-------"
-        }
+        assert-restricted $dest
     }
 }
 
@@ -205,9 +201,7 @@ export def test_export_secrets_soft_skip_and_filtering [] {
         # Filter by keys
         export-secrets $dest --keys ["API_KEY", "TOKEN", "K", "P"]
         assert ($dest | path exists)
-        if ($nu.os-info.family != "windows") {
-            assert equal (ls -l $dest | get 0.mode) "rw-------"
-        }
+        assert-restricted $dest
         let content = (open --raw $dest)
         assert ($content | str contains "API_KEY='sk-12345'")
         assert ($content | str contains "TOKEN='pa$$w0rd=\"x\"&y=1'")
@@ -639,7 +633,6 @@ export def test_onchange_namespaces_and_migrates_key [] {
 
 
 export def test_service_enable_runs_once_and_triggers_are_exact [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         let log = ($home | path join "svc.log")
@@ -666,7 +659,6 @@ export def test_service_enable_runs_once_and_triggers_are_exact [] {
 }
 
 export def test_service_enable_cache_key_survives_gc [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         let plan = { services: { systemd: { system: { enable: ["a.service"] } }, launchd: { enable: ["l"] } } }
@@ -685,7 +677,6 @@ export def test_service_enable_cache_key_survives_gc [] {
 }
 
 export def test_service_systemd_system_requires_sudo [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         let log = ($home | path join "svc.log")
@@ -700,19 +691,16 @@ export def test_service_systemd_system_requires_sudo [] {
 }
 
 export def test_service_sandbox_skips_before_sudo_check [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         let bin = ($home | path join "shim")
-        mkdir $bin
         let rec = ($home | path join "sudo.rec")
-        "#!/bin/sh\necho called >> \"$0.rec\"\nexit 1\n" | save -f ($bin | path join "sudo")
-        ^chmod +x ($bin | path join "sudo")
+        write-mock-cli $bin "sudo" $"echo called >> '($rec)'\nexit 1" $"echo called >> \"($rec)\"\r\nexit /b 1"
         let plan = { services: { systemd: { system: { enable: ["a.service"] } } } }
-        with-env { PATH: ($env.PATH | prepend $bin), YGG_NONINTERACTIVE: "1", YGG_MOCK_PKG_LOG: "" } {
+        with-env ({ YGG_NONINTERACTIVE: "1", YGG_MOCK_PKG_LOG: "" } | merge (prepend-path-env $bin)) {
             let res = (run-service-actions $home $plan [] --sandbox ($home | path join "sb"))
             assert equal ($res | first | get status) "skipped_sandbox"
-            assert (not (($bin | path join "sudo.rec") | path exists)) "sudo must not be invoked in sandbox"
+            assert (not ($rec | path exists)) "sudo must not be invoked in sandbox"
             assert equal ((load-state $home).hashes | columns | where { |k| $k starts-with "svc:" }) []
         }
     }
@@ -720,20 +708,26 @@ export def test_service_sandbox_skips_before_sudo_check [] {
 
 # BUG-2 / RFC-055 p.7: the manifest names a launchd label; ygg derives the plist path and the gui/<uid> target
 export def test_service_launchd_label_builds_plist_and_domain_target [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         let log = ($home | path join "svc.log")
+        let bin = ($home | path join "mock-bin")
+        let env_extra = if ($nu.os-info.family == "windows") {
+            write-mock-cli $bin "id" "echo 501" "echo 501"
+            prepend-path-env $bin
+        } else {
+            {}
+        }
+        let expected_uid = if ($nu.os-info.family == "windows") { "501" } else { (^id -u | str trim) }
         let plan = { services: { launchd: { enable: ["com.example.agent"], restart_on_change: { "com.example.agent": ["k"] } } } }
-        with-env { YGG_MOCK_PKG_LOG: $log } {
+        with-env ({ YGG_MOCK_PKG_LOG: $log } | merge $env_extra) {
             let res = (run-service-actions $home $plan [{ op: "LINK", key: "k", dest: "d", src: "s" }])
             assert equal ($res | where status != "ok") []
         }
         let plist = ($nu.home-dir | path join "Library" "LaunchAgents" "com.example.agent.plist")
-        let uid = (^id -u | str trim)
         let text = (open --raw $log)
         assert ($text | str contains $"service: launchctl load -w ($plist)") $text
-        assert ($text | str contains $"service: launchctl kickstart -k gui/($uid)/com.example.agent") $text
+        assert ($text | str contains $"service: launchctl kickstart -k gui/($expected_uid)/com.example.agent") $text
     }
 }
 

@@ -2,7 +2,7 @@ use std/assert
 use ../src/state.nu [ensure-ygg-dirs]
 use ../src/link.nu [is-link-or-junction]
 use ../scripts/release.nu [read-ygg-version]
-use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, snapshot-all]
+use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, snapshot-all, assert-post-apply-invariants]
 
 export def test_apply_refuses_prune_all_without_force [] {
     with-temp-ygg { |home|
@@ -132,6 +132,7 @@ niri = "~/.config/niri"
             let bkp = ($notice | first | parse --regex "-> '(?P<p>.+)'$" | get 0.p)
             assert equal (open --raw $bkp) "host-version\n"
             assert equal ($star | path type) (if $nu.os-info.family == "windows" { "file" } else { "symlink" })
+            assert-post-apply-invariants $home $sb --os $host_os_ovr
 
             # 3. diff after apply hides OK lines by default, --all shows them; no change on disk
             let before2 = (snapshot-all $home $sb)
@@ -415,6 +416,7 @@ on_change = "app msg reload"
             let ap2 = (^nu $ygg_bin apply --sandbox $sb | complete)
             assert equal $ap2.exit_code 0 $ap2.stderr
             assert equal (open --raw $log | lines | where { |l| $l | str starts-with "hook: " } | length) 1
+            assert-post-apply-invariants $home $sb --os $host_os_ovr
         }
     }
 }
@@ -440,6 +442,7 @@ os = ["linux", "windows", "macos", "cachyos"]
             let ap = (^nu $ygg_bin apply --sandbox $sb | complete)
             assert equal $ap.exit_code 0 $ap.stderr
             assert (not ($home | path join ".state" "journal.json" | path exists))
+            assert-post-apply-invariants $home $sb
 
             # 2. Simulate interrupted transaction in journal.json (v1 format without version)
             let jfile = ($home | path join ".state" "journal.json")
@@ -629,6 +632,7 @@ export def test_cli_apply_syncs_local_module_origin_to_lockfile [] {
             # 3. apply --locked passes with synced lockfile
             let a3 = (^nu $ygg_bin apply --locked --sandbox $sb | complete)
             assert equal $a3.exit_code 0 $a3.stderr
+            assert-post-apply-invariants $home $sb --os "linux"
         }
     }
 }
