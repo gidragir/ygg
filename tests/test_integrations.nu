@@ -219,7 +219,7 @@ export def test_television_cable_cli_json_contracts [] {
         { name: "sample", os: ["linux", "windows", "macos"] } | to toml | save -f ($mod_dir | path join "ygg.toml")
         { modules: [{ name: "sample", path: $mod_dir }] } | to toml | save -f ($home | path join "host.toml")
 
-        let ygg_inv = ('^nu "' + ($YGG_BIN | str replace --all '"' '\"') + '"')
+        let ygg_inv = ('^nu "' + ($YGG_BIN | str replace --all '\' '/' | str replace --all '"' '\"') + '"')
 
         # 1. Execute real ygg-commands [source].command
         let cmds_cable = (open ($TV_CABLE_DIR | path join "ygg-commands.toml"))
