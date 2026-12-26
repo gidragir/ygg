@@ -1,0 +1,23 @@
+[metadata]
+name = "ygg-commands"
+description = "Command palette for ygg subcommands (excludes free-text and required-arg commands)"
+requirements = ["ygg", "nu"]
+
+[source]
+shell = "nu"
+command = '''let res = (^ygg __complete commands --json | complete); if ($res.exit_code != 0) or (($res.stdout | str trim) == "") { "" } else { let excluded = ["add", "init", "remove", "pin", "unpin", "versions", "completions"]; $res.stdout | from json | where { |c| $c.value not-in $excluded } | each { |c| let val = ($c.value | str replace --all --regex '[\r\n\t]+' ' '); let desc = ($c.description | str replace --all --regex '[\r\n\t]+' ' '); let val_b64 = ($c.value | encode base64); $"($val)\t($desc)\t($val_b64)" } | str join (char nl) }'''
+display = '{split:\t:0}  {split:\t:1}'
+output = '{split:\t:0}'
+
+[preview]
+shell = "nu"
+command = '''let cmd = ('{split:\t:2}' | decode base64 | decode utf-8); ygg $cmd --help'''
+
+[keybindings]
+enter = "actions:run"
+
+[actions.run]
+description = "Run the selected ygg subcommand (hands over terminal)"
+command = '''let cmd = ('{split:\t:2}' | decode base64 | decode utf-8); ygg $cmd'''
+mode = "execute"
+shell = "nu"
