@@ -162,10 +162,11 @@ def check-local-examples [plan: record, targets: table]: nothing -> list<record>
                 let mod_dir = ($mod_dir_map | get -o ($t.module? | default "") | default "")
                 let in_mod_root = ($mod_dir != "") and ($dir_key == $mod_dir)
                 for ex in $siblings {
-                    if $in_mod_root and (not (is-local-example-for-file $ex.name $src_base)) {
+                    let matches_file = (is-local-example-for-file $ex.name $src_base)
+                    if $in_mod_root and (not $matches_file) {
                         continue
                     }
-                    let local_name = if $in_mod_root and ($dest_base != $src_base) and ($ex.stem | str starts-with $src_base) {
+                    let local_name = if ($dest_base != $src_base) and $matches_file {
                         $dest_base + ($ex.local | str substring ($src_base | str length)..)
                     } else {
                         $ex.local
@@ -625,6 +626,7 @@ def check-shadow [ygg_home: string, targets: table, acked: list]: nothing -> lis
 def check-secrets [ygg_home: string, plan: record]: nothing -> list<record> {
     let secrets = ($ygg_home | path join "secrets.toml")
     let secrets_exists = (path-is-present $secrets)
+    let secrets_is_file = (is-file-entry $secrets)
     mut rows = []
     for m in ($plan.modules? | default []) {
         let tmpl = ($m.dir | path join "secrets.example.toml")
@@ -633,8 +635,10 @@ def check-secrets [ygg_home: string, plan: record]: nothing -> list<record> {
         }
         let missing = (missing-secret-keys $tmpl $secrets)
         if ($missing | is-not-empty) {
-            let fix_msg = if $secrets_exists {
+            let fix_msg = if $secrets_is_file {
                 $"add the keys from '($tmpl)' to secrets.toml"
+            } else if $secrets_exists {
+                $"replace '($secrets)' with a regular file created from '($tmpl)'"
             } else {
                 $"create '($secrets)' from '($tmpl)' and fill in the missing keys"
             }

@@ -1134,15 +1134,18 @@ os = ["linux", "windows", "macos"]
 [links]
 "git/*" = "~/.config/git"
 "app/settings.conf" = "~/.config/app/settings.conf"
+"sub/config" = "~/.subconfig"
 "gitconfig" = "~/.gitconfig"
 "zshrc" = "~/.zshrc"
 "foo.local.example" = "~/.config/bar.local.example"
 ')
-            mkdir ($src | path join "git") ($src | path join "app")
+            mkdir ($src | path join "git") ($src | path join "app") ($src | path join "sub")
             "a\n" | save -f ($src | path join "git" "config")
             "ex\n" | save -f ($src | path join "git" "config-github.local.example")
             "s\n" | save -f ($src | path join "app" "settings.conf")
             "ex\n" | save -f ($src | path join "app" "extra.local.example")
+            "sc\n" | save -f ($src | path join "sub" "config")
+            "ex\n" | save -f ($src | path join "sub" "config.local.example")
             "g\n" | save -f ($src | path join "gitconfig")
             "ex\n" | save -f ($src | path join "gitconfig.local.example")
             "z\n" | save -f ($src | path join "zshrc")
@@ -1155,6 +1158,7 @@ os = ["linux", "windows", "macos"]
             let expected = ([
                 ($sb | path join ".config" "git" "config-github.local")
                 ($sb | path join ".config" "app" "extra.local")
+                ($sb | path join ".subconfig.local")
                 ($sb | path join ".gitconfig.local")
                 ($sb | path join ".config" "bar.local")
             ] | each { |p| normalize-case $p } | sort)
@@ -1162,10 +1166,10 @@ os = ["linux", "windows", "macos"]
             assert (not ($targets | any { |t| $t | str contains "zshrc" }))
             assert ($locals | all { |r| $r.severity == "warn" })
 
-            # Fill one and verify only the remaining 3 are reported
+            # Fill one and verify only the remaining 4 are reported
             "ok\n" | save -f ($sb | path join ".config" "app" "extra.local")
             let remaining = (rows-of (run-doctor $home --sandbox $sb) "local_example")
-            assert equal ($remaining | length) 3
+            assert equal ($remaining | length) 4
         }
     }
 }
@@ -1205,14 +1209,27 @@ export def test_doctor_secrets_handles_directory_named_secrets_toml [] {
         let sb = $env.YGG_SANDBOX
         let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
         with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
-            let src = (make-module $home "m" 'name = "m"
+            let m1 = (make-module $home "m1" 'name = "m1"
 os = ["linux", "windows", "macos"]
 ')
-            mkdir ($src | path join "secrets.example.toml")
-            mkdir ($home | path join "secrets.toml")
-            write-host $home ["m"]
+            let m2 = (make-module $home "m2" 'name = "m2"
+os = ["linux", "windows", "macos"]
+')
+            # Valid template + directory secrets.toml exercises secret-keys on a dir and clear fix guidance
+            "[env]\nAPI_KEY = \"\"\n" | save -f ($m1 | path join "secrets.example.toml")
+            # Directory template is safely ignored
+            mkdir ($m2 | path join "secrets.example.toml")
+            let secrets = ($home | path join "secrets.toml")
+            mkdir $secrets
+            write-host $home ["m1", "m2"]
             let sec = (rows-of (run-doctor $home --sandbox $sb) "secrets")
-            assert equal ($sec | length) 0
+            assert equal ($sec | length) 1 $"expected 1 secrets finding, got: ($sec)"
+            assert equal $sec.0.severity "warn"
+            assert equal $sec.0.target $secrets
+            assert ($sec.0.detail | str contains "m1")
+            assert ($sec.0.detail | str contains "API_KEY")
+            assert ($sec.0.fix | str contains "replace")
+            assert ($sec.0.fix | str contains $secrets)
         }
     }
 }
