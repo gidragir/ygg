@@ -5,13 +5,13 @@ requirements = ["ygg", "nu"]
 
 [source]
 shell = "nu"
-command = '''let res = (^ygg doctor --json | complete); if (($res.stdout | str trim) == "") { "" } else { let rows = (try { $res.stdout | from json } catch { [] }); $rows | each { |r| let sev = ($r.severity | str replace --all --regex '[\r\n\t]+' ' '); let chk = ($r.check | str replace --all --regex '[\r\n\t]+' ' '); let tgt = ($r.target | str replace --all --regex '[\r\n\t]+' ' '); let det = ($r.detail | str replace --all --regex '[\r\n\t]+' ' '); let fix = ($r.fix | str replace --all --regex '[\r\n\t]+' ' '); $"($sev)\t($chk)\t($tgt)\t($det)\t($fix)" } | str join (char nl) }'''
+command = '''let res = (^ygg doctor --json | complete); if (($res.stdout | str trim) == "") { "" } else { let rows = (try { $res.stdout | from json } catch { [] }); $rows | each { |r| let sev = ($r.severity | str replace --all --regex '[\r\n\t]+' ' '); let chk = ($r.check | str replace --all --regex '[\r\n\t]+' ' '); let tgt = ($r.target | str replace --all --regex '[\r\n\t]+' ' '); let sev_b64 = ($r.severity | encode base64); let chk_b64 = ($r.check | encode base64); let tgt_b64 = ($r.target | encode base64); let det_b64 = ($r.detail | encode base64); let fix_b64 = ($r.fix | encode base64); $"($sev)\t($chk)\t($tgt)\t($sev_b64)\t($chk_b64)\t($tgt_b64)\t($det_b64)\t($fix_b64)" } | str join (char nl) }'''
 display = '[{split:\t:0}] {split:\t:1}  {split:\t:2}'
 output = '{split:\t:2}'
 
 [preview]
 shell = "nu"
-command = '''print ("Severity: " + r###'{split:\t:0}'###); print ("Check:    " + r###'{split:\t:1}'###); print ("Target:   " + r###'{split:\t:2}'###); print ""; print "Detail:"; print ("  " + r###'{split:\t:3}'###); print ""; print "Fix:"; print ("  " + r###'{split:\t:4}'###)'''
+command = '''let sev = ('{split:\t:3}' | decode base64 | decode utf-8); let chk = ('{split:\t:4}' | decode base64 | decode utf-8); let tgt = ('{split:\t:5}' | decode base64 | decode utf-8); let det = ('{split:\t:6}' | decode base64 | decode utf-8); let fix = ('{split:\t:7}' | decode base64 | decode utf-8); print $"Severity: ($sev)"; print $"Check:    ($chk)"; print $"Target:   ($tgt)"; print ""; print "Detail:"; print $"  ($det)"; print ""; print "Fix:"; print $"  ($fix)"'''
 
 [keybindings]
 ctrl-f = "actions:fix"

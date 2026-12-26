@@ -5,13 +5,13 @@ requirements = ["ygg", "nu"]
 
 [source]
 shell = "nu"
-command = '''let res = (^ygg status --json | complete); if ($res.exit_code != 0) or (($res.stdout | str trim) == "") { "" } else { $res.stdout | from json | each { |m| let name = ($m.name | str replace --all --regex '[\r\n\t]+' ' '); let target = ($m.target | str replace --all --regex '[\r\n\t]+' ' '); let branch = ($m.branch | str replace --all --regex '[\r\n\t]+' ' '); let flags = ([(if $m.dirty { "dirty" } else { "" }) (if ($m.links_ok == false) { "links!" } else { "" }) (if (($m.sync_conflicts? | default 0) > 0) { $"conflict:($m.sync_conflicts)" } else { "" }) (if (($m.pending_save? | default 0) > 0) { $"save:($m.pending_save)" } else { "" })] | where { |f| $f != "" } | str join ","); $"($name)\t($target)\t($branch)\t($flags)" } | str join (char nl) }'''
-display = '{split:\t:0}  ({split:\t:2})  {split:\t:3}'
+command = '''let res = (^ygg status --json | complete); if ($res.exit_code != 0) or (($res.stdout | str trim) == "") { "" } else { $res.stdout | from json | each { |m| let name = ($m.name | str replace --all --regex '[\r\n\t]+' ' '); let branch = ($m.branch | str replace --all --regex '[\r\n\t]+' ' '); let flags = ([(if $m.dirty { "dirty" } else { "" }) (if ($m.links_ok == false) { "links!" } else { "" }) (if (($m.sync_conflicts? | default 0) > 0) { $"conflict:($m.sync_conflicts)" } else { "" }) (if (($m.pending_save? | default 0) > 0) { $"save:($m.pending_save)" } else { "" })] | where { |f| $f != "" } | str join ","); let name_b64 = ($m.name | encode base64); let target_b64 = ($m.target | encode base64); $"($name)\t($branch)\t($flags)\t($name_b64)\t($target_b64)" } | str join (char nl) }'''
+display = '{split:\t:0}  ({split:\t:1})  {split:\t:2}'
 output = '{split:\t:0}'
 
 [preview]
 shell = "nu"
-command = '''let mod_name = r###'{split:\t:0}'###; let mod_dir = r###'{split:\t:1}'###; let manifest_path = ($mod_dir | path join "ygg.toml"); print $"=== Module: ($mod_name) ==="; print $"Path: ($mod_dir)"; print ""; print "--- git status ---"; let gs = (try { ^git -C $mod_dir status -sb | complete } catch { { exit_code: 1, stdout: "", stderr: "" } }); if $gs.exit_code == 0 { print ($gs.stdout | str trim) } else { print "(not a git repository)" }; print ""; print "--- recent commits ---"; let gl = (try { ^git -C $mod_dir log -n 5 --oneline | complete } catch { { exit_code: 1, stdout: "", stderr: "" } }); if $gl.exit_code == 0 { print ($gl.stdout | str trim) } else { print "(unavailable)" }; print ""; print "--- ygg.toml ---"; if (($manifest_path | path type) == "file") { print (open --raw $manifest_path) } else { print "(missing ygg.toml)" }'''
+command = '''let mod_name = ('{split:\t:3}' | decode base64 | decode utf-8); let mod_dir = ('{split:\t:4}' | decode base64 | decode utf-8); let manifest_path = ($mod_dir | path join "ygg.toml"); print $"=== Module: ($mod_name) ==="; print $"Path: ($mod_dir)"; print ""; print "--- git status ---"; let gs = (try { ^git -C $mod_dir status -sb | complete } catch { { exit_code: 1, stdout: "", stderr: "" } }); if $gs.exit_code == 0 { print ($gs.stdout | str trim) } else { print "(not a git repository)" }; print ""; print "--- recent commits ---"; let gl = (try { ^git -C $mod_dir log -n 5 --oneline | complete } catch { { exit_code: 1, stdout: "", stderr: "" } }); if $gl.exit_code == 0 { print ($gl.stdout | str trim) } else { print "(unavailable)" }; print ""; print "--- ygg.toml ---"; if (($manifest_path | path type) == "file") { print (open --raw $manifest_path) } else { print "(missing ygg.toml)" }'''
 
 [keybindings]
 ctrl-u = "actions:update"
@@ -26,19 +26,19 @@ mode = "execute"
 shell = "nu"
 
 [actions.remove]
-description = "Remove the selected module and unlink its managed files"
-command = '''ygg remove r###'{split:\t:0}'###'''
+description = "Remove the selected module immediately WITHOUT confirmation and unlink its managed files"
+command = '''let mod_name = ('{split:\t:3}' | decode base64 | decode utf-8); ygg remove $mod_name'''
 mode = "execute"
 shell = "nu"
 
 [actions.apply_pkg]
-description = "Apply packages declared by the selected module via ygg apply --pkg"
-command = '''let mod_dir = r###'{split:\t:1}'###; let ygg_file = ($mod_dir | path join "ygg.toml"); let pkg_file = ($mod_dir | path join "packages.toml"); mut mgrs = []; if (($pkg_file | path type) == "file") { let raw = (try { open $pkg_file } catch { {} }); $mgrs = ($mgrs | append ($raw | columns | where { |c| $c != "scope" })); if (($raw.scope? | describe | default "") starts-with "record") { for s in ($raw.scope | columns) { let sv = ($raw.scope | get $s); if (($sv | describe) starts-with "record") { $mgrs = ($mgrs | append ($sv | columns)) } } } }; if (($ygg_file | path type) == "file") { let raw = (try { open $ygg_file } catch { {} }); if (($raw.packages? | describe | default "") starts-with "record") { $mgrs = ($mgrs | append ($raw.packages | columns)) }; if (($raw.scope? | describe | default "") starts-with "record") { for s in ($raw.scope | columns) { let sv = ($raw.scope | get $s); if ((($sv | describe) starts-with "record") and (($sv.packages? | describe | default "") starts-with "record")) { $mgrs = ($mgrs | append ($sv.packages | columns)) } } } }; let unique_mgrs = ($mgrs | uniq); if ($unique_mgrs | is-empty) { print $"Module at ($mod_dir) declares no package managers." } else { ygg apply --pkg ($unique_mgrs | str join ",") }'''
+description = "Run ygg apply --pkg for managers declared by the selected module (applies globally across all enabled modules)"
+command = '''let known = ["winget", "scoop", "pacman", "paru", "apt", "dnf", "zypper", "brew", "mise", "cargo", "pnpm", "uv"]; let mod_dir = ('{split:\t:4}' | decode base64 | decode utf-8); let ygg_file = ($mod_dir | path join "ygg.toml"); let pkg_file = ($mod_dir | path join "packages.toml"); mut mgrs = []; if (($pkg_file | path type) == "file") { let raw = (try { open $pkg_file } catch { {} }); if (($raw.packages? | describe) starts-with "record") { $mgrs = ($mgrs | append ($raw.packages | columns | where { |k| ($raw.packages | get $k | describe) starts-with "list" })) }; for col in ($raw | columns | where { |c| ($c != "packages") and ($c != "scope") }) { if (($raw | get $col | describe) starts-with "list") { $mgrs = ($mgrs | append $col) } }; if (($raw.scope? | describe) starts-with "record") { for s in ($raw.scope | columns) { let sv = ($raw.scope | get $s); if (($sv | describe) starts-with "record") { let sp = if (($sv.packages? | describe) starts-with "record") { $sv.packages } else { $sv }; $mgrs = ($mgrs | append ($sp | columns | where { |k| ($sp | get $k | describe) starts-with "list" })) } } } }; if (($ygg_file | path type) == "file") { let raw = (try { open $ygg_file } catch { {} }); if (($raw.packages? | describe) starts-with "record") { $mgrs = ($mgrs | append ($raw.packages | columns | where { |k| ($raw.packages | get $k | describe) starts-with "list" })) }; if (($raw.scope? | describe) starts-with "record") { for s in ($raw.scope | columns) { let sv = ($raw.scope | get $s); if ((($sv | describe) starts-with "record") and (($sv.packages? | describe) starts-with "record")) { $mgrs = ($mgrs | append ($sv.packages | columns | where { |k| ($sv.packages | get $k | describe) starts-with "list" })) } } } }; let unique_mgrs = ($mgrs | where { |m| $m in $known } | uniq); if ($unique_mgrs | is-empty) { print $"Module at ($mod_dir) declares no package managers." } else { ygg apply --pkg ($unique_mgrs | str join ",") }'''
 mode = "execute"
 shell = "nu"
 
 [actions.open_dir]
 description = "Open the module directory in the OS file manager"
-command = '''let d = r###'{split:\t:1}'###; if $nu.os-info.family == "windows" { ^explorer $d } else if $nu.os-info.name == "macos" { ^open $d } else { ^xdg-open $d }'''
+command = '''let d = ('{split:\t:4}' | decode base64 | decode utf-8); if not ($d | path exists) { print -e $"Directory not found: ($d)" } else if $nu.os-info.family == "windows" { ^explorer $d | complete | ignore } else if $nu.os-info.name == "macos" { ^open $d | complete | ignore } else { ^xdg-open $d | complete | ignore }'''
 mode = "fork"
 shell = "nu"
