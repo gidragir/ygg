@@ -30,7 +30,7 @@ def main [
     print "Yggdrasil (ygg) — Minimalist cross-platform modular configuration manager"
     print ""
     print "Usage:"
-    print "  ygg init [name] [--os <os_list>] [--ai-skills]  Initialize a new module with ygg.toml and .gitignore"
+    print "  ygg init [name] [--os <os_list>] [--in-modules] [--git] [--register] [--templates] [--ai-skills] [--dry-run] [--no-lock]  Initialize a new module"
     print "  ygg add <source> [--scope <scopes>] [--dry-run] [--force]  Add local directory or git repo and apply"
     print "      [--no-lock]"
     print "  ygg remove <name> [--no-lock]            Remove a module and unlink its files"
@@ -59,51 +59,23 @@ def main [
     print "  ygg safe-link <src> <dest>               Link dest to src, backing up a real file/dir at dest"
 }
 
-# Initialize a new module in the current directory
+# Initialize a new module (in the current directory or under YGG_HOME/modules with --in-modules)
 def "main init" [
     name?: string,
     --os: string = "linux", # Comma-separated target OS list for the new module (default: linux)
-    --ai-skills # Create .agents/skills/ygg-module/SKILL.md and links for AI agents
+    --in-modules, # Create module directory under YGG_HOME/modules/<name>
+    --git, # Initialize a git repository in the module directory
+    --register, # Register the module in host.toml
+    --templates, # Scaffold stub links.toml, packages.toml, and AGENTS.md
+    --ai-skills, # Create .agents/skills/ygg-module/SKILL.md and links for AI agents
+    --dry-run (-n), # Show planned actions without creating files, dirs, git repo, or editing host.toml
+    --no-lock # Do not take the host lock when registering in host.toml
 ] {
-    let mod_name = if ($name != null) and ($name != "") {
-        $name
-    } else {
-        ($env.PWD | path basename)
+    if ($in_modules or $register) {
+        assert-sandbox-home ""
     }
-
-    let os_list = ($os | split row "," | each { |s| $s | str trim } | where { |s| $s != "" })
-    let os_json = ($os_list | to json -r)
-
-    let manifest_file = ($env.PWD | path join "ygg.toml")
-    if not ($manifest_file | path exists) {
-        let manifest_content = $"name = \"($mod_name)\"\nos = ($os_json)\ndescription = \"\"\n"
-        $manifest_content | save -f $manifest_file
-        print $"Created ($manifest_file)"
-    } else {
-        print $"Manifest already exists at ($manifest_file)"
-    }
-
-    let gitignore_file = ($env.PWD | path join ".gitignore")
-    let default_ignore = "*local*\n*.db*\n*.sqlite*\n__pycache__/\nlogs/\n"
-    if not ($gitignore_file | path exists) {
-        $default_ignore | save -f $gitignore_file
-        print $"Created ($gitignore_file)"
-    } else {
-        let existing = (open --raw $gitignore_file)
-        mut to_append = []
-        for pattern in ["*local*", "*.db*", "*.sqlite*", "__pycache__/", "logs/"] {
-            if not ($existing | str contains $pattern) {
-                $to_append = ($to_append | append $pattern)
-            }
-        }
-        if ($to_append | is-not-empty) {
-            $"\n($to_append | str join "\n")\n" | save --append $gitignore_file
-        }
-    }
-
-    if $ai_skills {
-        scaffold-ai-skills $env.PWD | ignore
-    }
+    let ygg_home = (get-ygg-home)
+    init-module $ygg_home $env.PWD ($name | default "") --os $os --in-modules=$in_modules --git=$git --register=$register --templates=$templates --ai-skills=$ai_skills --dry-run=$dry_run --no-lock=$no_lock | ignore
 }
 
 # Add a module from local directory or git repo, and immediately apply
