@@ -84,7 +84,7 @@
    * **Защита данных:** ни одна команда ядра не передаёт `-v`, `--volumes` или `--rmi`. Все команды рантайма строятся строго как `list<string>` (argv), пути нормализуются через `path expand -n`.
    * **Моки в тестах и песочнице:** без `YGG_MOCK_PKG_LOG` в песочнице (`YGG_SANDBOX`) команды контейнеров возвращают `skipped_sandbox`. Для тестов: `YGG_MOCK_CONTAINER_FAIL`, `YGG_MOCK_CONTAINER_STATUS` (`no_runtime` | `daemon_down`), `YGG_MOCK_CONTAINER_RUNNING`, и `YGG_NONINTERACTIVE=1` при `ygg add` без `--containers`/`--no-containers`.
 
-7. **Навигация по коду и дрейф через `context-init`:** если доступен MCP `context-init` или CLI `context-init`, навигация и проверка дрейфа перед сдачей идут через него (раздел «Архитектурная карта» ниже), а не через рекурсивное чтение файлов ядра. Без них — точечный поиск (`rg`, Grep/Glob) и чтение только нужных файлов; в итоговом сообщении указать, что `context_check` не выполнялся.
+7. **Навигация по коду через `context-init`:** если доступен MCP `context-init` или CLI `context-init`, навигация идёт через него (раздел «Архитектурная карта» ниже), а не через рекурсивное чтение файлов ядра. Без них — точечный поиск (`rg`, Grep/Glob) и чтение только нужных файлов.
 
 ### 🏛 Зафиксированные архитектурные решения (ADR)
 
@@ -112,7 +112,7 @@
 
 ## 🗺 Архитектурная карта и навигация (OpenViking L0-L2)
 
-Проект `ygg` описан трехуровневой базой знаний context-init (L0-L2), которая лежит в `.context-init/knowledge/` и коммитится вместе с кодом. Людям можно читать её напрямую; агентам — предпочитать MCP/`pack` ниже: это компактнее и учитывает бюджет токенов. После структурных изменений запустите `context-init update` и закоммитьте изменения базы в том же PR.
+Проект `ygg` описан трехуровневой базой знаний context-init (L0-L2), которая лежит в `.context-init/knowledge/`, строится локально хуком при старте сессии, в Git не хранится; перестроить — `rtk sync-knowledge`. Людям можно читать её напрямую; агентам — предпочитать MCP/`pack` ниже: это компактнее и учитывает бюджет токенов.
 
 ### ⚡ MCP-First Protocol (context-init)
 
@@ -122,11 +122,10 @@
 2. `context_get_subsystem(subsystem_id)` — компактная L1-карточка подсистемы.
 3. `context_pack(subsystem_id, mode="toc")` — символы со строками; `context_pack(subsystem_id, compress=true)` — AST-сжатый код (`style="compact"` по умолчанию).
 4. `context_pack(subsystem_id, files=["<file>"], compress=false)` — точный код нужных файлов.
-5. `context_check` — проверка архитектурного дрейфа перед сдачей задачи.
 
 Ответ с `truncated: true` — повторите вызов с `cursor` из футера или сузьте `files`.
 
-Без доступа к MCP (субагенты, скрипты): `rtk context-init pack <subsystem_id> --compress --max-lines 200` (`--toc`, `--files <f> --no-compress`, `--cursor "cur_..."`) и `rtk context-init check --compact`.
+Без доступа к MCP (субагенты, скрипты): `rtk context-init pack <subsystem_id> --compress --max-lines 200` (`--toc`, `--files <f> --no-compress`, `--cursor "cur_..."`).
 
 ### 📦 Доступные подсистемы:
 - `bin` (Bin) — Модуль и компоненты директории `bin` (1 файлов)
