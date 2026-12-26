@@ -22,7 +22,7 @@ export def pkg-env [mgr: string]: nothing -> record {
 }
 
 # Safe managers whose packages can be cleanly uninstalled without impacting system stability (RFC-030, RFC-044)
-const SAFE_PRUNE_MGRS = ["uv", "mise", "pnpm", "cargo", "scoop"]
+const SAFE_PRUNE_MGRS = ["uv", "mise", "pnpm", "cargo", "scoop", "psgallery"]
 
 # System package managers requiring --force-system-prune to uninstall (RFC-030, RFC-044)
 const SYSTEM_PRUNE_MGRS = ["pacman", "paru", "apt", "dnf", "zypper", "brew", "winget"]
@@ -31,16 +31,151 @@ const SYSTEM_PRUNE_MGRS = ["pacman", "paru", "apt", "dnf", "zypper", "brew", "wi
 const SUDO_MGRS = ["pacman", "apt", "dnf", "zypper"]
 
 # All package managers supported across ygg target platforms
-export const KNOWN_PKG_MANAGERS = ["winget", "scoop", "pacman", "paru", "apt", "dnf", "zypper", "brew", "mise", "cargo", "pnpm", "uv"]
+export const KNOWN_PKG_MANAGERS = ["winget", "scoop", "psgallery", "pacman", "paru", "apt", "dnf", "zypper", "brew", "mise", "cargo", "pnpm", "uv"]
 
 # Package managers probed via HTTP registry/RPC APIs across all platforms
 const HTTP_PROBE_MGRS = ["paru", "cargo", "pnpm", "uv"]
+
+const PS_VER_PART = '[0-9]+(?:\.[0-9]+){0,3}(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?'
+
+# Executable name used to invoke or check presence of a package manager
+def pkg-bin [mgr: string]: nothing -> string {
+    if ($mgr == "psgallery") { "pwsh" } else { $mgr }
+}
+
+# Single-quote escape a string for safe embedding in a PowerShell -Command expression
+def ps-quote [s: string]: nothing -> string {
+    "'" + ($s | str replace --all "'" "''") + "'"
+}
+
+def is-valid-ps-version [ver: string]: nothing -> bool {
+    ($ver != "") and ($ver =~ ('^' + $PS_VER_PART + '$'))
+}
+
+# Validate and normalize a NuGet version range (e.g. `[1.2.3]`, `[1.0.0,2.0.0)`, `[5.0.0,)`)
+def normalize-nuget-range [raw: string]: nothing -> string {
+    let s = ($raw | str trim)
+    let n = ($s | str length)
+    if $n < 3 {
+        return ""
+    }
+    let open = ($s | str substring 0..0)
+    let close = ($s | str substring ($n - 1)..($n - 1))
+    if not (($open in ["[", "("]) and ($close in ["]", ")"])) {
+        return ""
+    }
+    let inner = ($s | str substring 1..<($n - 1))
+    if not ($inner | str contains ",") {
+        let v = ($inner | str trim)
+        if ($open == "[") and ($close == "]") and (is-valid-ps-version $v) {
+            return ("[" + $v + "]")
+        }
+        return ""
+    }
+    let parts = ($inner | split row ",")
+    if ($parts | length) != 2 {
+        return ""
+    }
+    let lo = ($parts.0 | str trim)
+    let hi = ($parts.1 | str trim)
+    if ($lo == "") and ($hi == "") {
+        return ""
+    }
+    if ($lo != "") and (not (is-valid-ps-version $lo)) {
+        return ""
+    }
+    if ($hi != "") and (not (is-valid-ps-version $hi)) {
+        return ""
+    }
+    $open + $lo + "," + $hi + $close
+}
+
+# Parse and strictly validate a psgallery manifest entry (`Name`, `Name@1.2.3`, `Name@>=5.0.0`, `Name@[1.0.0,2.0.0)`)
+# into `{ name, version, nuget_range }`. Raises on invalid or unsafe characters to prevent command injection.
+export def parse-psgallery-spec [spec: string]: nothing -> record<name: string, version: string, nuget_range: string> {
+    if ($spec == "") {
+        error make { msg: "Invalid empty psgallery module specifier" }
+    }
+    let parts = ($spec | split row "@")
+    if ($parts | length) > 2 {
+        error make { msg: $"Invalid psgallery module specifier '($spec)'" }
+    }
+    let name = $parts.0
+    if not ($name =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+        error make { msg: $"Invalid psgallery module name in '($spec)'" }
+    }
+    let ver = if ($parts | length) == 2 { $parts.1 } else { "" }
+    if ($ver == "") or ($ver == "latest") {
+        return { name: $name, version: $ver, nuget_range: "" }
+    }
+    let nuget_range = if ($ver | str starts-with ">=") {
+        let v = ($ver | str substring 2..)
+        if not (is-valid-ps-version $v) {
+            error make { msg: $"Invalid psgallery version specifier in '($spec)'" }
+        }
+        "[" + $v + ",)"
+    } else if ($ver | str starts-with ">") {
+        let v = ($ver | str substring 1..)
+        if not (is-valid-ps-version $v) {
+            error make { msg: $"Invalid psgallery version specifier in '($spec)'" }
+        }
+        "(" + $v + ",)"
+    } else if ($ver | str starts-with "<=") {
+        let v = ($ver | str substring 2..)
+        if not (is-valid-ps-version $v) {
+            error make { msg: $"Invalid psgallery version specifier in '($spec)'" }
+        }
+        "(," + $v + "]"
+    } else if ($ver | str starts-with "<") {
+        let v = ($ver | str substring 1..)
+        if not (is-valid-ps-version $v) {
+            error make { msg: $"Invalid psgallery version specifier in '($spec)'" }
+        }
+        "(," + $v + ")"
+    } else if ($ver | str starts-with "[") or ($ver | str starts-with "(") {
+        let r = (normalize-nuget-range $ver)
+        if ($r == "") {
+            error make { msg: $"Invalid psgallery NuGet version range in '($spec)'" }
+        }
+        $r
+    } else if (is-valid-ps-version $ver) {
+        "[" + $ver + "]"
+    } else {
+        error make { msg: $"Invalid psgallery version specifier in '($spec)'" }
+    }
+    { name: $name, version: $ver, nuget_range: $nuget_range }
+}
+
+# Build safe argv for installing a single PSGallery module via PSResourceGet
+export def psgallery-install-argv [spec: string]: nothing -> list<string> {
+    let parsed = (parse-psgallery-spec $spec)
+    let ver_arg = if ($parsed.nuget_range != "") { " -Version " + (ps-quote $parsed.nuget_range) } else { "" }
+    let cmd = "Install-PSResource -Name " + (ps-quote $parsed.name) + $ver_arg + " -Scope CurrentUser -TrustRepository -ErrorAction Stop"
+    ["pwsh", "-NoProfile", "-NonInteractive", "-Command", $cmd]
+}
+
+# Build safe argv for uninstalling a single PSGallery module via PSResourceGet
+def psgallery-uninstall-argv [spec: string]: nothing -> list<string> {
+    let parsed = (parse-psgallery-spec $spec)
+    let ver_arg = if ($parsed.nuget_range != "") { " -Version " + (ps-quote $parsed.nuget_range) } else { "" }
+    let cmd = "Uninstall-PSResource -Name " + (ps-quote $parsed.name) + $ver_arg + " -Scope CurrentUser -ErrorAction Stop"
+    ["pwsh", "-NoProfile", "-NonInteractive", "-Command", $cmd]
+}
+
+# Build safe argv for probing a single PSGallery module via PSResourceGet
+def psgallery-probe-argv [spec: string]: nothing -> list<string> {
+    let parsed = (parse-psgallery-spec $spec)
+    let ver_arg = if ($parsed.nuget_range != "") { " -Version " + (ps-quote $parsed.nuget_range) } else { "" }
+    let cmd = "$r = Find-PSResource -Name " + (ps-quote $parsed.name) + $ver_arg + " -Repository PSGallery -ErrorAction Stop; if (-not $r) { exit 44 }; $r | Select-Object -First 1 -ExpandProperty Name"
+    ["pwsh", "-NoProfile", "-NonInteractive", "-Command", $cmd]
+}
 
 # RFC-005 / RFC-013: package installation commands as argv lists (one invocation per entry)
 def pkg-argv-list [mgr: string, pkgs: list<string>]: nothing -> list<list<string>> {
     match $mgr {
         "winget" => ($pkgs | each { |p| [winget install --exact --disable-interactivity --accept-source-agreements --accept-package-agreements $p] }),
         "scoop" => ($pkgs | each { |p| [scoop install $p] }),
+        "psgallery" => ($pkgs | each { |p| psgallery-install-argv $p }),
         "uv" => ($pkgs | each { |p| [uv tool install $p] }),
         "brew" => [[brew install ...$pkgs]],
         "apt" => [[sudo apt-get install -y --no-install-recommends ...$pkgs]],
@@ -63,7 +198,7 @@ def argv-pkgs [mgr: string, argv: list<string>, pkgs: list<string>]: nothing -> 
 # RFC-013: default per-invocation timeout in seconds (0 = no timeout)
 def default-pkg-timeout [mgr: string]: nothing -> int {
     match $mgr {
-        "winget" | "scoop" | "uv" | "mise" | "pnpm" => 300,
+        "winget" | "scoop" | "psgallery" | "uv" | "mise" | "pnpm" => 300,
         "brew" | "apt" | "dnf" | "zypper" => 1800,
         "cargo" | "paru" | "pacman" => 0,
         _ => 0
@@ -264,7 +399,7 @@ export def run-with-timeout [
 # Package managers supported on a host, in installation order
 export def allowed-package-managers [host_os: record]: nothing -> list<string> {
     if ($host_os.os == "windows") {
-        ["winget", "scoop", "mise", "cargo", "pnpm", "uv"]
+        ["winget", "scoop", "psgallery", "mise", "cargo", "pnpm", "uv"]
     } else if ($host_os.os == "macos") {
         ["brew", "mise", "cargo", "pnpm", "uv"]
     } else if ($host_os.os == "linux") {
@@ -310,7 +445,7 @@ export def missing-package-managers [plan: record]: nothing -> list<string> {
         let missing = if (is-mock-mode) {
             $mgr in (csv-env "YGG_MOCK_PKG_MISSING")
         } else {
-            which $mgr | is-empty
+            which (pkg-bin $mgr) | is-empty
         }
         ($mgr in $allowed) and $has_pkgs and $missing
     }
@@ -326,6 +461,7 @@ def csv-env [name: string]: nothing -> list<string> {
 
 # Read-only listing commands of user-space managers (their output goes to parse-installed-pkgs)
 const LISTING_ARGVS = {
+    psgallery: [pwsh -NoProfile -NonInteractive -Command "Get-InstalledPSResource -Scope CurrentUser -ErrorAction SilentlyContinue | Select-Object Name,@{Name='Version';Expression={$_.Version.ToString() + $(if ($_.Prerelease) { '-' + $_.Prerelease } else { '' })}} | ConvertTo-Json -Compress"],
     mise: [mise ls --global --json],
     cargo: [cargo install --list],
     pnpm: [pnpm ls -g --json --depth=0],
@@ -483,6 +619,17 @@ def classify-cli-probe [mgr: string, pkg: string, target: string, bin: string, r
                 { status: "ok", detail: "" }
             }
         },
+        "psgallery" => {
+            if ($low =~ '(timed out|timeout|connection|network|dns|could not resolve|unable to resolve|429|rate limit)') {
+                { status: "warn", detail: $combined }
+            } else if ($r.exit_code == 44) or ($low =~ '(could not be found|not found|no match|does not exist)') {
+                { status: "not_found", detail: (if $combined != "" { $combined } else { $"module '($pkg)' not found in PSGallery" }) }
+            } else if ($r.exit_code == 0) and (($out_str | str trim) != "") {
+                { status: "ok", detail: "" }
+            } else {
+                { status: "warn", detail: (if $combined != "" { $combined } else { $"pwsh exited with ($r.exit_code)" }) }
+            }
+        },
         "pacman" => {
             if $r.exit_code == 0 {
                 { status: "ok", detail: "" }
@@ -600,6 +747,26 @@ export def probe-packages [pkgs_by_mgr: record, --host-os: record = {}]: nothing
             continue
         }
 
+        if ($mgr == "psgallery") {
+            if (which pwsh | is-empty) {
+                for pkg in $pkgs {
+                    $results = ($results | append { mgr: "psgallery", pkg: $pkg, status: "warn", detail: "pwsh not found in PATH" })
+                }
+                continue
+            }
+            for pkg in $pkgs {
+                let probe_row = (try {
+                    let argv = (psgallery-probe-argv $pkg)
+                    let r = (run-with-timeout $argv 30)
+                    classify-cli-probe "psgallery" $pkg $pkg "pwsh" $r
+                } catch { |e|
+                    { mgr: "psgallery", pkg: $pkg, status: "warn", detail: $e.msg }
+                })
+                $results = ($results | append $probe_row)
+            }
+            continue
+        }
+
         let base_argv = ($PROBE_ARGVS | get -o $mgr)
         if $base_argv == null {
             for pkg in $pkgs {
@@ -664,8 +831,113 @@ export def parse-installed-pkgs [mgr: string, text: string]: nothing -> list<rec
                 }
             } | flatten
         },
+        "psgallery" => {
+            let trimmed = ($text | str trim)
+            if $trimmed == "" {
+                return []
+            }
+            let data = (try { $trimmed | from json } catch { null })
+            let desc = ($data | describe)
+            let rows = if ($desc starts-with "record") {
+                [$data]
+            } else if (($desc starts-with "list") or ($desc starts-with "table")) {
+                $data
+            } else {
+                []
+            }
+            $rows | where { |it| ($it | describe) starts-with "record" } | each { |r|
+                let name = ($r | get -o Name | default ($r | get -o name | default "") | into string | str trim)
+                let ver_raw = ($r | get -o Version | default ($r | get -o version | default ""))
+                let ver_base = if ($ver_raw == null) { "" } else { $ver_raw | into string | str trim }
+                let pre = ($r | get -o Prerelease | default ($r | get -o prerelease | default "") | into string | str trim)
+                let version = if ($pre != "") and ($ver_base != "") and (not ($ver_base | str contains "-")) {
+                    $ver_base + "-" + $pre
+                } else {
+                    $ver_base
+                }
+                { name: $name, version: $version, requested: "" }
+            } | where { |r| $r.name != "" }
+        },
         _ => []
     }
+}
+
+# Compare two SemVer / System.Version strings (`a` vs `b`), returning -1, 0, or 1
+def compare-ps-version [a: string, b: string]: nothing -> int {
+    let a_split = ($a | split row -n 2 "-")
+    let b_split = ($b | split row -n 2 "-")
+    let a_core = ($a_split.0 | split row "." | each { |x| try { $x | into int } catch { 0 } })
+    let b_core = ($b_split.0 | split row "." | each { |x| try { $x | into int } catch { 0 } })
+    let max_len = ([$a_core $b_core] | each { |l| $l | length } | math max)
+    let pad_len = if $max_len < 4 { 4 } else { $max_len }
+    for i in 0..<$pad_len {
+        let av = ($a_core | get -o $i | default 0)
+        let bv = ($b_core | get -o $i | default 0)
+        if $av < $bv { return (-1) }
+        if $av > $bv { return 1 }
+    }
+    let a_pre = if ($a_split | length) > 1 { $a_split.1 } else { "" }
+    let b_pre = if ($b_split | length) > 1 { $b_split.1 } else { "" }
+    if ($a_pre == $b_pre) { return 0 }
+    if ($a_pre == "") { return 1 }
+    if ($b_pre == "") { return (-1) }
+    let ap_parts = ($a_pre | split row ".")
+    let bp_parts = ($b_pre | split row ".")
+    let min_p = ([($ap_parts | length) ($bp_parts | length)] | math min)
+    for i in 0..<$min_p {
+        let ap = ($ap_parts | get $i)
+        let bp = ($bp_parts | get $i)
+        if $ap == $bp { continue }
+        let a_num = ($ap =~ '^[0-9]+$')
+        let b_num = ($bp =~ '^[0-9]+$')
+        if $a_num and $b_num {
+            let ai = ($ap | into int)
+            let bi = ($bp | into int)
+            if $ai < $bi { return (-1) }
+            if $ai > $bi { return 1 }
+        } else if $a_num {
+            return (-1)
+        } else if $b_num {
+            return 1
+        } else {
+            let al = ($ap | str lowercase)
+            let bl = ($bp | str lowercase)
+            if $al < $bl { return (-1) }
+            if $al > $bl { return 1 }
+        }
+    }
+    if ($ap_parts | length) < ($bp_parts | length) { -1 } else if ($ap_parts | length) > ($bp_parts | length) { 1 } else { 0 }
+}
+
+# Whether an installed version satisfies a normalized NuGet version range
+def psgallery-range-matches [range: string, version: string]: nothing -> bool {
+    if ($range == "") { return true }
+    if ($version == "") { return false }
+    let norm = (normalize-nuget-range $range)
+    if ($norm == "") { return false }
+    let n = ($norm | str length)
+    let min_inc = ($norm | str starts-with "[")
+    let max_inc = ($norm | str ends-with "]")
+    let inner = ($norm | str substring 1..<($n - 1))
+    if not ($inner | str contains ",") {
+        return ((compare-ps-version $version $inner) == 0)
+    }
+    let parts = ($inner | split row ",")
+    let lo = $parts.0
+    let hi = $parts.1
+    let lo_ok = if ($lo == "") {
+        true
+    } else {
+        let c = (compare-ps-version $version $lo)
+        if $min_inc { $c >= 0 } else { $c > 0 }
+    }
+    let hi_ok = if ($hi == "") {
+        true
+    } else {
+        let c = (compare-ps-version $version $hi)
+        if $max_inc { $c <= 0 } else { $c < 0 }
+    }
+    $lo_ok and $hi_ok
 }
 
 # Split `name@version` at the last `@` that does not open a scope (`@scope/pkg`, `npm:@scope/pkg`)
@@ -702,6 +974,13 @@ def pkg-version-matches [want: string, have: record]: nothing -> bool {
 
 # Whether the package spec of a user-space manager is satisfied by its installed listing
 export def pkg-spec-installed [mgr: string, spec: string, installed: list]: nothing -> bool {
+    if ($mgr == "psgallery") {
+        let want = (parse-psgallery-spec $spec)
+        let want_name = ($want.name | str lowercase)
+        return ($installed | any { |p|
+            (($p.name | str lowercase) == $want_name) and (psgallery-range-matches $want.nuget_range $p.version)
+        })
+    }
     let want = if ($mgr == "uv") { uv-pkg-spec $spec } else { split-pkg-spec $spec }
     $installed | any { |p|
         let name = if ($mgr == "uv") { pep503-name $p.name } else { $p.name }
@@ -984,7 +1263,7 @@ export def install-packages [
         let is_missing = if $mock {
             ($mgr in (csv-env "YGG_MOCK_PKG_MISSING"))
         } else {
-            (which $mgr | is-empty)
+            (which (pkg-bin $mgr) | is-empty)
         }
         if $is_missing {
             print -e $"[ygg] Warning: Package manager '($mgr)' not found on PATH. Skipping ($pkgs | length) package\(s\)."
@@ -1037,8 +1316,9 @@ export def install-packages [
 
         mut mgr_failed = false
         mut mgr_skipped_runtime = false
-        for argv in $argvs {
-            let inv_pkgs = (argv-pkgs $mgr $argv $todo)
+        for row in ($argvs | enumerate) {
+            let argv = $row.item
+            let inv_pkgs = if ($mgr == "psgallery") { [($todo | get $row.index)] } else { argv-pkgs $mgr $argv $todo }
             if $mgr == "winget" {
                 let check_rt = (not $mock) or (($env.YGG_MOCK_ACTIVE_RUNTIME? | default "") != "")
                 if $check_rt {
@@ -1100,6 +1380,7 @@ export def pkg-uninstall-argv [mgr: string, pkg: string]: nothing -> list<string
         "brew" => ["brew", "uninstall", $pkg],
         "winget" => ["winget", "uninstall", "--exact", $pkg],
         "scoop" => ["scoop", "uninstall", $pkg],
+        "psgallery" => (psgallery-uninstall-argv $pkg),
         _ => [$mgr, "uninstall", $pkg]
     }
 }
@@ -1146,7 +1427,7 @@ export def prune-unused-packages [
         let is_missing = if $mock {
             ($mgr in (csv-env "YGG_MOCK_PKG_MISSING"))
         } else {
-            (which $mgr | is-empty)
+            (which (pkg-bin $mgr) | is-empty)
         }
         if $is_missing {
             print -e $"[ygg] Warning: Package manager '($mgr)' not found on PATH. Skipping prune."

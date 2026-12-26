@@ -1851,7 +1851,7 @@ export def test_probe_packages_mock_and_os_info [] {
         assert equal ($res_win | where mgr == "paru" and pkg == "paru-bin" | first).status "ok"
         assert equal ($res_win | where mgr == "paru" and pkg == "missing-aur" | first).status "not_found"
         assert equal ($res_win | where mgr == "pacman" and pkg == "ripgrep" | first).status "info"
-        assert equal ($KNOWN_PKG_MANAGERS | length) 12
+        assert equal ($KNOWN_PKG_MANAGERS | length) 13
     }
 }
 
@@ -2679,6 +2679,217 @@ export def test_cli_pin_unpin_versions_rollback_e2e [] {
 
             let locked = (^nu $ygg_bin apply --locked --sandbox $sb | complete)
             assert equal $locked.exit_code 0 $locked.stderr
+        }
+    }
+}
+
+# regression: #51
+export def test_psgallery_spec_parsing_and_injection_guard [] {
+    assert equal (parse-psgallery-spec "PSScriptAnalyzer") { name: "PSScriptAnalyzer", version: "", nuget_range: "" }
+    assert equal (parse-psgallery-spec "PSScriptAnalyzer@latest") { name: "PSScriptAnalyzer", version: "latest", nuget_range: "" }
+    assert equal (parse-psgallery-spec "SomeMod@1.2.3") { name: "SomeMod", version: "1.2.3", nuget_range: "[1.2.3]" }
+    assert equal (parse-psgallery-spec "Pester@>=5.0.0") { name: "Pester", version: ">=5.0.0", nuget_range: "[5.0.0,)" }
+    assert equal (parse-psgallery-spec "Pester@>5.0.0") { name: "Pester", version: ">5.0.0", nuget_range: "(5.0.0,)" }
+    assert equal (parse-psgallery-spec "Pester@<=5.0.0") { name: "Pester", version: "<=5.0.0", nuget_range: "(,5.0.0]" }
+    assert equal (parse-psgallery-spec "Pester@<5.0.0") { name: "Pester", version: "<5.0.0", nuget_range: "(,5.0.0)" }
+    assert equal (parse-psgallery-spec "Az.Accounts@[1.0.0, 2.0.0)") { name: "Az.Accounts", version: "[1.0.0, 2.0.0)", nuget_range: "[1.0.0,2.0.0)" }
+    assert equal (parse-psgallery-spec "My_Mod-1@1.0.0-beta1") { name: "My_Mod-1", version: "1.0.0-beta1", nuget_range: "[1.0.0-beta1]" }
+    assert equal (parse-psgallery-spec "OpenMod@(,2.0.0]") { name: "OpenMod", version: "(,2.0.0]", nuget_range: "(,2.0.0]" }
+
+    let bad_specs = [
+        "",
+        "Pester; Remove-Item -Recurse C:\\",
+        "Pester' -Scope AllUsers #",
+        "$(whoami)",
+        "`id`",
+        "Pester@1.0';whoami",
+        "Pester@1.0.0@2.0.0",
+        "Pester@[,]",
+        "Pester@(1.2.3)",
+        "Pester@[]",
+        "-LeadingDash",
+        "Space Name",
+        "Mod@>=bad"
+    ]
+    for bad in $bad_specs {
+        let failed = (try { parse-psgallery-spec $bad; false } catch { true })
+        assert $failed $"expected parse-psgallery-spec to reject '($bad)'"
+    }
+
+    let inst_bare = (psgallery-install-argv "PSScriptAnalyzer")
+    assert equal $inst_bare [
+        "pwsh",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Install-PSResource -Name 'PSScriptAnalyzer' -Scope CurrentUser -TrustRepository -ErrorAction Stop"
+    ]
+    let inst_range = (psgallery-install-argv "Pester@>=5.0.0")
+    assert equal $inst_range.4 "Install-PSResource -Name 'Pester' -Version '[5.0.0,)' -Scope CurrentUser -TrustRepository -ErrorAction Stop"
+
+    let uninst_bare = (pkg-uninstall-argv "psgallery" "PSScriptAnalyzer")
+    assert equal $uninst_bare [
+        "pwsh",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Uninstall-PSResource -Name 'PSScriptAnalyzer' -Scope CurrentUser -ErrorAction Stop"
+    ]
+    let uninst_exact = (pkg-uninstall-argv "psgallery" "SomeMod@1.2.3")
+    assert equal $uninst_exact.4 "Uninstall-PSResource -Name 'SomeMod' -Version '[1.2.3]' -Scope CurrentUser -ErrorAction Stop"
+}
+
+# regression: #51
+export def test_psgallery_parse_installed_and_version_matching [] {
+    assert equal (parse-installed-pkgs "psgallery" "") []
+    assert equal (parse-installed-pkgs "psgallery" "   \n  ") []
+    assert equal (parse-installed-pkgs "psgallery" "not-json") []
+
+    # Single JSON object (PowerShell ConvertTo-Json omits array brackets for 1 item)
+    let single = (parse-installed-pkgs "psgallery" '{"Name":"PSScriptAnalyzer","Version":"1.22.0"}')
+    assert equal $single [{ name: "PSScriptAnalyzer", version: "1.22.0", requested: "" }]
+
+    # Array with side-by-side versions and separate Prerelease field
+    let multi_json = '[{"Name":"Pester","Version":"3.4.0"},{"Name":"Pester","Version":"5.5.0"},{"Name":"BetaMod","Version":"1.0.0","Prerelease":"beta1"},{"name":"LowerMod","version":"2.3.4"}]'
+    let multi = (parse-installed-pkgs "psgallery" $multi_json)
+    assert equal $multi [
+        { name: "Pester", version: "3.4.0", requested: "" },
+        { name: "Pester", version: "5.5.0", requested: "" },
+        { name: "BetaMod", version: "1.0.0-beta1", requested: "" },
+        { name: "LowerMod", version: "2.3.4", requested: "" }
+    ]
+
+    # Case-insensitive module name and NuGet range matching
+    assert (pkg-spec-installed "psgallery" "pester" $multi)
+    assert (pkg-spec-installed "psgallery" "PESTER@5.5.0" $multi)
+    assert (pkg-spec-installed "psgallery" "pester@>=5.0.0" $multi)
+    assert (pkg-spec-installed "psgallery" "pester@>5.0.0" $multi)
+    assert (pkg-spec-installed "psgallery" "pester@<=3.4.0" $multi)
+    assert (pkg-spec-installed "psgallery" "pester@<4.0.0" $multi)
+    assert (pkg-spec-installed "psgallery" "pester@[5.0.0,6.0.0)" $multi)
+    assert (not (pkg-spec-installed "psgallery" "pester@>=6.0.0" $multi))
+    assert (not (pkg-spec-installed "psgallery" "pester@>5.5.0" $multi))
+    assert (not (pkg-spec-installed "psgallery" "pester@[4.0.0,5.0.0)" $multi))
+    assert (not (pkg-spec-installed "psgallery" "pester@4.0.0" $multi))
+    assert (not (pkg-spec-installed "psgallery" "NonExistent" $multi))
+    # Prerelease sorts below release
+    assert (pkg-spec-installed "psgallery" "BetaMod@<1.0.0" $multi)
+    assert (not (pkg-spec-installed "psgallery" "BetaMod@>=1.0.0" $multi))
+}
+
+# regression: #51
+export def test_psgallery_allowed_install_prune_and_failure [] {
+    assert ("psgallery" in $KNOWN_PKG_MANAGERS)
+    assert ("psgallery" in (allowed-package-managers { os: "windows", distro: "windows", auto_scopes: ["windows"] }))
+    assert (not ("psgallery" in (allowed-package-managers { os: "linux", distro: "cachyos", auto_scopes: ["linux", "arch"] })))
+    assert (not ("psgallery" in (allowed-package-managers { os: "macos", distro: "macos", auto_scopes: ["macos"] })))
+
+    with-temp-ygg { |home|
+        let log = ($home | path join "pkg.log")
+        write-pkg-module $home "windows" "psgallery = [\"PSScriptAnalyzer\", \"Pester@>=5.0.0\", \"OldMod\"]"
+
+        # Filtered out on Linux
+        with-env { YGG_HOST_OS_OVERRIDE: "cachyos", YGG_MOCK_PKG_LOG: $log } {
+            let r_lin = (install-packages { packages: { psgallery: ["PSScriptAnalyzer"] } })
+            assert equal $r_lin.executed []
+            assert (not ($log | path exists))
+        }
+
+        # Dry-run on Windows returns PSResourceGet commands without logging or writing state
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_PKG_LOG: $log } {
+            let dry = (install-packages (resolve-effective-plan $home) --dry-run)
+            assert equal ($dry.executed | length) 3
+            assert ($dry.executed.0 | str contains "Install-PSResource -Name 'PSScriptAnalyzer'")
+            assert ($dry.executed.1 | str contains "Install-PSResource -Name 'Pester' -Version '[5.0.0,)'")
+            assert (not ($log | path exists))
+
+            # Precheck skips already-installed entries in mock mode
+            with-env { YGG_MOCK_PKG_INSTALLED: "PSScriptAnalyzer" } {
+                let res = (install-packages (resolve-effective-plan $home))
+                assert equal $res.failed []
+                let lines = (read-log $log)
+                assert equal ($lines | length) 2
+                assert ($lines.0 | str contains "Install-PSResource -Name 'Pester' -Version '[5.0.0,)' -Scope CurrentUser -TrustRepository")
+                assert ($lines.1 | str contains "Install-PSResource -Name 'OldMod' -Scope CurrentUser -TrustRepository")
+            }
+            rm -f $log
+
+            # Prune works without --force-system-prune (psgallery is in SAFE_PRUNE_MGRS)
+            write-pkg-module $home "windows" "psgallery = [\"PSScriptAnalyzer\", \"Pester@>=5.0.0\"]"
+            let pruned = (prune-unused-packages $home (resolve-effective-plan $home))
+            assert equal $pruned.failed []
+            assert equal $pruned.skipped []
+            assert equal ($pruned.executed | length) 1
+            assert ($pruned.executed.0 | str contains "Uninstall-PSResource -Name 'OldMod' -Scope CurrentUser")
+            assert equal ((load-state $home).packages.psgallery | sort) ["PSScriptAnalyzer", "Pester@>=5.0.0"]
+            rm -f $log
+
+            # Per-package failure matches exact spec (not raw PowerShell command string)
+            write-pkg-module $home "windows" "psgallery = [\"Pester@>=5.0.0\", \"GoodMod\"]"
+            with-env { YGG_MOCK_PKG_FAIL: "psgallery:Pester@>=5.0.0" } {
+                let rf = (install-packages (resolve-effective-plan $home) --refresh-packages)
+                assert equal ($rf.failed | length) 1
+                assert equal $rf.failed.0.mgr "psgallery"
+                assert equal $rf.failed.0.pkg "Pester@>=5.0.0"
+                assert equal ($rf.executed | length) 1
+                assert ($rf.executed.0 | str contains "GoodMod")
+            }
+        }
+    }
+}
+
+# regression: #51
+export def test_psgallery_missing_bin_and_probe [] {
+    with-temp-ygg { |home|
+        let log = ($home | path join "pkg.log")
+        # Mocked probe: ok/not_found on Windows, info on Linux
+        let r_win = (with-env { YGG_MOCK_PKG_LOG: $log, YGG_MOCK_PKG_UNKNOWN: "NoSuchMod" } {
+            probe-packages { psgallery: ["PSScriptAnalyzer", "NoSuchMod"] } --host-os { os: "windows", distro: "windows", auto_scopes: ["windows"] }
+        })
+        assert equal ($r_win | where pkg == "PSScriptAnalyzer" | first).status "ok"
+        assert equal ($r_win | where pkg == "NoSuchMod" | first).status "not_found"
+        assert ((open --raw $log) | str contains "probe psgallery PSScriptAnalyzer")
+
+        let r_lin = (with-env { YGG_MOCK_PKG_LOG: $log } {
+            probe-packages { psgallery: ["PSScriptAnalyzer"] } --host-os { os: "linux", distro: "cachyos", auto_scopes: ["linux", "arch"] }
+        })
+        assert equal ($r_lin | first).status "info"
+
+        # Real CLI probe + missing-package-managers check `pwsh` (not `psgallery`)
+        let bin_dir = ($home | path join "mock-bin")
+        write-mock-cli $bin_dir "pwsh" '
+cmd="$4"
+case "$cmd" in
+  *"PSScriptAnalyzer"*) echo "PSScriptAnalyzer"; exit 0 ;;
+  *"NoSuchMod"*) exit 44 ;;
+  *"NetFailMod"*) echo "connection timed out" >&2; exit 1 ;;
+esac
+exit 1
+' '
+set "cmd=%~4"
+echo %cmd% | findstr /C:"PSScriptAnalyzer" >nul && (echo PSScriptAnalyzer & exit /b 0)
+echo %cmd% | findstr /C:"NoSuchMod" >nul && exit /b 44
+echo %cmd% | findstr /C:"NetFailMod" >nul && (echo connection timed out 1>&2 & exit /b 1)
+exit /b 1
+'
+        let empty_dir = ($home | path join "empty-bin")
+        mkdir $empty_dir
+        let plan = { packages: { psgallery: ["PSScriptAnalyzer"] } }
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_PKG_LOG: "", PATH: [$empty_dir], Path: [$empty_dir] } {
+            assert equal (missing-package-managers $plan) ["psgallery"]
+            let p_miss = (probe-packages { psgallery: ["PSScriptAnalyzer"] })
+            assert equal ($p_miss | first).status "warn"
+            assert (($p_miss | first).detail | str contains "pwsh not found")
+        }
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_PKG_LOG: "", PATH: [$bin_dir], Path: [$bin_dir] } {
+            assert equal (missing-package-managers $plan) []
+            let p_ok = (probe-packages { psgallery: ["PSScriptAnalyzer", "NoSuchMod", "NetFailMod", "bad;cmd"] })
+            assert equal ($p_ok | where pkg == "PSScriptAnalyzer" | first).status "ok"
+            assert equal ($p_ok | where pkg == "NoSuchMod" | first).status "not_found"
+            assert equal ($p_ok | where pkg == "NetFailMod" | first).status "warn"
+            assert equal ($p_ok | where pkg == "bad;cmd" | first).status "warn"
         }
     }
 }
