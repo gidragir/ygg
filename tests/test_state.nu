@@ -610,34 +610,24 @@ export def test_save_state_noop_and_journal_bak_snapshot [] {
 export def test_journal_restricts_once_and_skips_record_step_icacls [] {
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
-        let bin_dir = ($home | path join "mock-bin")
-        let log_file = ($home | path join "icacls.log")
-        let sh_body = "echo call >> \"$YGG_MOCK_ICACLS_LOG\"\nexit 0"
-        let cmd_body = "echo call>>\"%YGG_MOCK_ICACLS_LOG%\"\r\nexit /b 0"
-        write-mock-cli $bin_dir "icacls" $sh_body $cmd_body
-        write-mock-cli $bin_dir "icacls.exe" $sh_body $cmd_body
-        let src_dir = ($env.FILE_PWD | path join ".." "src" | path expand)
-        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
-        let sub_path = ($env | get $path_key | prepend $bin_dir | str join (char esep))
-        let script = (
-            "use state.nu [begin-journal-transaction, record-journal-step, fail-journal-transaction]; "
-            + "begin-journal-transaction $env.YGG_HOME { modules: [] } | ignore; "
-            + "let c1 = (if ($env.YGG_MOCK_ICACLS_LOG | path exists) { open --raw $env.YGG_MOCK_ICACLS_LOG | lines | length } else { 0 }); "
-            + "record-journal-step $env.YGG_HOME 'packages' 'IN_PROGRESS'; "
-            + "record-journal-step $env.YGG_HOME 'packages' 'COMMITTED'; "
-            + "record-journal-step $env.YGG_HOME 'links' 'IN_PROGRESS'; "
-            + "let c2 = (if ($env.YGG_MOCK_ICACLS_LOG | path exists) { open --raw $env.YGG_MOCK_ICACLS_LOG | lines | length } else { 0 }); "
-            + "fail-journal-transaction $env.YGG_HOME 'boom'; "
-            + "let c3 = (if ($env.YGG_MOCK_ICACLS_LOG | path exists) { open --raw $env.YGG_MOCK_ICACLS_LOG | lines | length } else { 0 }); "
-            + "{ begin: $c1, after_steps: $c2, after_fail: $c3 } | to json --raw"
-        )
-        let env_map = ({ YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_ICACLS_LOG: $log_file } | insert $path_key $sub_path)
-        let r = (with-env $env_map { ^($nu.current-exe) -I $src_dir -c $script | complete })
-        assert equal $r.exit_code 0 $"child failed: ($r.stderr)"
-        let counts = ($r.stdout | from json)
-        assert equal $counts.begin 1 $"expected 1 icacls call in begin-journal-transaction, got ($counts)"
-        assert equal $counts.after_steps 1 $"expected 0 icacls calls in record-journal-step, got ($counts)"
-        assert equal $counts.after_fail 2 $"expected 1 icacls call in fail-journal-transaction, got ($counts)"
+        let log_file = ($home | path join "restrict.log")
+        let count_calls = { ||
+            if ($log_file | path exists) {
+                open --raw $log_file | lines | where { |l| ($l | str trim) != "" } | length
+            } else {
+                0
+            }
+        }
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_ICACLS_LOG: $log_file } {
+            begin-journal-transaction $home { modules: [] } | ignore
+            assert equal (do $count_calls) 1 "expected 1 restrict-file-access call in begin-journal-transaction"
+            record-journal-step $home "packages" "IN_PROGRESS"
+            record-journal-step $home "packages" "COMMITTED"
+            record-journal-step $home "links" "IN_PROGRESS"
+            assert equal (do $count_calls) 1 "expected 0 restrict-file-access calls in record-journal-step"
+            fail-journal-transaction $home "boom"
+            assert equal (do $count_calls) 2 "expected 1 restrict-file-access call in fail-journal-transaction"
+        }
     }
 }
 

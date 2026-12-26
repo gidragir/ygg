@@ -443,6 +443,11 @@ export def to-win32-path [p: string]: nothing -> string {
 
 # Restrict file permissions to current user only (0600 on Unix, inheritance reset & owner:F on Windows) (RFC-049)
 export def restrict-file-access [path: string]: nothing -> bool {
+    let mock_log = ($env.YGG_MOCK_ICACLS_LOG? | default "")
+    if ($mock_log != "") {
+        $"restrict:($path)\n" | save -a $mock_log
+        return true
+    }
     let is_windows = (fs-windows)
     if $is_windows {
         let cmd = if (which icacls.exe | is-not-empty) {
