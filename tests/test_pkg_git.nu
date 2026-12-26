@@ -2722,10 +2722,15 @@ export def test_psgallery_spec_parsing_and_injection_guard [] {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "Install-PSResource -Name 'PSScriptAnalyzer' -Scope CurrentUser -TrustRepository -ErrorAction Stop"
+        "Install-PSResource -Name 'PSScriptAnalyzer' -Scope CurrentUser -TrustRepository -AcceptLicense -ErrorAction Stop"
     ]
+    let inst_dash = (psgallery-install-argv "Mod-With-Dash")
+    assert (not ($inst_dash.4 | str contains "-Prerelease"))
     let inst_range = (psgallery-install-argv "Pester@>=5.0.0")
-    assert equal $inst_range.4 "Install-PSResource -Name 'Pester' -Version '[5.0.0,)' -Scope CurrentUser -TrustRepository -ErrorAction Stop"
+    assert equal $inst_range.4 "Install-PSResource -Name 'Pester' -Version '[5.0.0,)' -Scope CurrentUser -TrustRepository -AcceptLicense -ErrorAction Stop"
+    assert (not ($inst_range.4 | str contains "-Prerelease"))
+    let inst_pre = (psgallery-install-argv "My_Mod-1@1.0.0-beta1")
+    assert equal $inst_pre.4 "Install-PSResource -Name 'My_Mod-1' -Version '[1.0.0-beta1]' -Prerelease -Scope CurrentUser -TrustRepository -AcceptLicense -ErrorAction Stop"
 
     let uninst_bare = (pkg-uninstall-argv "psgallery" "PSScriptAnalyzer")
     assert equal $uninst_bare [
@@ -2733,10 +2738,15 @@ export def test_psgallery_spec_parsing_and_injection_guard [] {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "Uninstall-PSResource -Name 'PSScriptAnalyzer' -Scope CurrentUser -ErrorAction Stop"
+        "Uninstall-PSResource -Name 'PSScriptAnalyzer' -Scope CurrentUser -Confirm:$false -ErrorAction Stop"
     ]
     let uninst_exact = (pkg-uninstall-argv "psgallery" "SomeMod@1.2.3")
-    assert equal $uninst_exact.4 "Uninstall-PSResource -Name 'SomeMod' -Version '[1.2.3]' -Scope CurrentUser -ErrorAction Stop"
+    assert equal $uninst_exact.4 "Uninstall-PSResource -Name 'SomeMod' -Version '[1.2.3]' -Scope CurrentUser -Confirm:$false -ErrorAction Stop"
+    assert (not ($uninst_exact.4 | str contains "-Prerelease"))
+    let uninst_pre = (pkg-uninstall-argv "psgallery" "My_Mod-1@1.0.0-beta1")
+    assert equal $uninst_pre.4 "Uninstall-PSResource -Name 'My_Mod-1' -Version '[1.0.0-beta1]' -Prerelease -Scope CurrentUser -Confirm:$false -ErrorAction Stop"
+    let uninst_dash = (pkg-uninstall-argv "psgallery" "Mod-With-Dash")
+    assert (not ($uninst_dash.4 | str contains "-Prerelease"))
 }
 
 # regression: #51
@@ -2834,6 +2844,32 @@ export def test_psgallery_allowed_install_prune_and_failure [] {
                 assert equal ($rf.executed | length) 1
                 assert ($rf.executed.0 | str contains "GoodMod")
             }
+            rm -f $log
+
+            # Invalid psgallery spec records invalid_spec without aborting valid packages or other managers
+            write-pkg-module $home "windows" "psgallery = [\"bad;cmd\", \"GoodMod\"]\nscoop = [\"jq\"]"
+            let r_inv = (install-packages (resolve-effective-plan $home) --refresh-packages)
+            assert equal ($r_inv.failed | length) 1
+            assert equal $r_inv.failed.0.mgr "psgallery"
+            assert equal $r_inv.failed.0.pkg "bad;cmd"
+            assert equal $r_inv.failed.0.reason "invalid_spec"
+            assert ($r_inv.executed | any { |c| $c | str contains "GoodMod" })
+            assert ($r_inv.executed | any { |c| $c == "scoop install jq" })
+            rm -f $log
+
+            # Invalid psgallery spec in dry-run also reports cleanly without throwing
+            let r_inv_dry = (install-packages (resolve-effective-plan $home) --dry-run --refresh-packages)
+            assert equal ($r_inv_dry.failed | length) 1
+            assert equal $r_inv_dry.failed.0.reason "invalid_spec"
+            assert ($r_inv_dry.executed | any { |c| $c | str contains "GoodMod" })
+
+            # Invalid psgallery spec in prune-unused-packages records failure without aborting valid prune
+            save-state $home { links: {}, copies: {}, hashes: {}, packages: { psgallery: ["bad;cmd", "OldMod"], scoop: ["old-tool"] } }
+            let r_pr_inv = (prune-unused-packages $home { packages: {} })
+            assert equal ($r_pr_inv.failed | length) 1
+            assert ($r_pr_inv.failed.0 | str contains "bad;cmd")
+            assert ($r_pr_inv.executed | any { |c| $c | str contains "OldMod" })
+            assert ($r_pr_inv.executed | any { |c| $c == "scoop uninstall old-tool" })
         }
     }
 }
@@ -2862,14 +2898,19 @@ cmd="$4"
 case "$cmd" in
   *"PSScriptAnalyzer"*) echo "PSScriptAnalyzer"; exit 0 ;;
   *"NoSuchMod"*) exit 44 ;;
+  *"RepoMissingMod"*) echo "Repository PSGallery was not found" >&2; exit 1 ;;
   *"NetFailMod"*) echo "connection timed out" >&2; exit 1 ;;
+  *"My_Mod-1"*"-Prerelease"*) echo "My_Mod-1"; exit 0 ;;
 esac
 exit 1
 ' '
+setlocal enabledelayedexpansion
 set "cmd=%~4"
-echo %cmd% | findstr /C:"PSScriptAnalyzer" >nul && (echo PSScriptAnalyzer & exit /b 0)
-echo %cmd% | findstr /C:"NoSuchMod" >nul && exit /b 44
-echo %cmd% | findstr /C:"NetFailMod" >nul && (echo connection timed out 1>&2 & exit /b 1)
+if not "!cmd:PSScriptAnalyzer=!"=="!cmd!" (echo PSScriptAnalyzer& exit /b 0)
+if not "!cmd:NoSuchMod=!"=="!cmd!" exit /b 44
+if not "!cmd:RepoMissingMod=!"=="!cmd!" (echo Repository PSGallery was not found 1>&2& exit /b 1)
+if not "!cmd:NetFailMod=!"=="!cmd!" (echo connection timed out 1>&2& exit /b 1)
+if not "!cmd:My_Mod-1=!"=="!cmd!" if not "!cmd:-Prerelease=!"=="!cmd!" (echo My_Mod-1& exit /b 0)
 exit /b 1
 '
         let empty_dir = ($home | path join "empty-bin")
@@ -2885,10 +2926,12 @@ exit /b 1
 
         with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_PKG_LOG: "", PATH: [$bin_dir], Path: [$bin_dir] } {
             assert equal (missing-package-managers $plan) []
-            let p_ok = (probe-packages { psgallery: ["PSScriptAnalyzer", "NoSuchMod", "NetFailMod", "bad;cmd"] })
+            let p_ok = (probe-packages { psgallery: ["PSScriptAnalyzer", "NoSuchMod", "RepoMissingMod", "NetFailMod", "My_Mod-1@1.0.0-beta1", "bad;cmd"] })
             assert equal ($p_ok | where pkg == "PSScriptAnalyzer" | first).status "ok"
             assert equal ($p_ok | where pkg == "NoSuchMod" | first).status "not_found"
+            assert equal ($p_ok | where pkg == "RepoMissingMod" | first).status "warn"
             assert equal ($p_ok | where pkg == "NetFailMod" | first).status "warn"
+            assert equal ($p_ok | where pkg == "My_Mod-1@1.0.0-beta1" | first).status "ok"
             assert equal ($p_ok | where pkg == "bad;cmd" | first).status "warn"
         }
     }

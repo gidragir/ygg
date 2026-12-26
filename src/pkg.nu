@@ -150,7 +150,8 @@ export def parse-psgallery-spec [spec: string]: nothing -> record<name: string, 
 export def psgallery-install-argv [spec: string]: nothing -> list<string> {
     let parsed = (parse-psgallery-spec $spec)
     let ver_arg = if ($parsed.nuget_range != "") { " -Version " + (ps-quote $parsed.nuget_range) } else { "" }
-    let cmd = "Install-PSResource -Name " + (ps-quote $parsed.name) + $ver_arg + " -Scope CurrentUser -TrustRepository -ErrorAction Stop"
+    let pre_arg = if ($parsed.nuget_range | str contains "-") { " -Prerelease" } else { "" }
+    let cmd = "Install-PSResource -Name " + (ps-quote $parsed.name) + $ver_arg + $pre_arg + " -Scope CurrentUser -TrustRepository -AcceptLicense -ErrorAction Stop"
     ["pwsh", "-NoProfile", "-NonInteractive", "-Command", $cmd]
 }
 
@@ -158,7 +159,8 @@ export def psgallery-install-argv [spec: string]: nothing -> list<string> {
 def psgallery-uninstall-argv [spec: string]: nothing -> list<string> {
     let parsed = (parse-psgallery-spec $spec)
     let ver_arg = if ($parsed.nuget_range != "") { " -Version " + (ps-quote $parsed.nuget_range) } else { "" }
-    let cmd = "Uninstall-PSResource -Name " + (ps-quote $parsed.name) + $ver_arg + " -Scope CurrentUser -ErrorAction Stop"
+    let pre_arg = if ($parsed.nuget_range | str contains "-") { " -Prerelease" } else { "" }
+    let cmd = "Uninstall-PSResource -Name " + (ps-quote $parsed.name) + $ver_arg + $pre_arg + " -Scope CurrentUser -Confirm:$false -ErrorAction Stop"
     ["pwsh", "-NoProfile", "-NonInteractive", "-Command", $cmd]
 }
 
@@ -166,7 +168,8 @@ def psgallery-uninstall-argv [spec: string]: nothing -> list<string> {
 def psgallery-probe-argv [spec: string]: nothing -> list<string> {
     let parsed = (parse-psgallery-spec $spec)
     let ver_arg = if ($parsed.nuget_range != "") { " -Version " + (ps-quote $parsed.nuget_range) } else { "" }
-    let cmd = "$r = Find-PSResource -Name " + (ps-quote $parsed.name) + $ver_arg + " -Repository PSGallery -ErrorAction Stop; if (-not $r) { exit 44 }; $r | Select-Object -First 1 -ExpandProperty Name"
+    let pre_arg = if ($parsed.nuget_range | str contains "-") { " -Prerelease" } else { "" }
+    let cmd = "$r = Find-PSResource -Name " + (ps-quote $parsed.name) + $ver_arg + $pre_arg + " -Repository PSGallery -ErrorAction Stop; if (-not $r) { exit 44 }; $r | Select-Object -First 1 -ExpandProperty Name"
     ["pwsh", "-NoProfile", "-NonInteractive", "-Command", $cmd]
 }
 
@@ -620,7 +623,7 @@ def classify-cli-probe [mgr: string, pkg: string, target: string, bin: string, r
             }
         },
         "psgallery" => {
-            if ($low =~ '(timed out|timeout|connection|network|dns|could not resolve|unable to resolve|429|rate limit)') {
+            if ($low =~ '(timed out|timeout|connection|network|dns|could not resolve|unable to resolve|429|rate limit|repository .*not found|no repository)') {
                 { status: "warn", detail: $combined }
             } else if ($r.exit_code == 44) or ($low =~ '(could not be found|not found|no match|does not exist)') {
                 { status: "not_found", detail: (if $combined != "" { $combined } else { $"module '($pkg)' not found in PSGallery" }) }
@@ -748,9 +751,10 @@ export def probe-packages [pkgs_by_mgr: record, --host-os: record = {}]: nothing
         }
 
         if ($mgr == "psgallery") {
-            if (which pwsh | is-empty) {
+            let bin = (pkg-bin $mgr)
+            if (which $bin | is-empty) {
                 for pkg in $pkgs {
-                    $results = ($results | append { mgr: "psgallery", pkg: $pkg, status: "warn", detail: "pwsh not found in PATH" })
+                    $results = ($results | append { mgr: "psgallery", pkg: $pkg, status: "warn", detail: $"($bin) not found in PATH" })
                 }
                 continue
             }
@@ -758,7 +762,7 @@ export def probe-packages [pkgs_by_mgr: record, --host-os: record = {}]: nothing
                 let probe_row = (try {
                     let argv = (psgallery-probe-argv $pkg)
                     let r = (run-with-timeout $argv 30)
-                    classify-cli-probe "psgallery" $pkg $pkg "pwsh" $r
+                    classify-cli-probe "psgallery" $pkg $pkg $bin $r
                 } catch { |e|
                     { mgr: "psgallery", pkg: $pkg, status: "warn", detail: $e.msg }
                 })
@@ -1017,7 +1021,7 @@ export def missing-pkgs [mgr: string, pkgs: list<string>]: nothing -> list<strin
         if ($installed == null) {
             return $pkgs
         }
-        return ($pkgs | where { |p| not (pkg-spec-installed $mgr $p $installed) })
+        return ($pkgs | where { |p| not (try { pkg-spec-installed $mgr $p $installed } catch { false }) })
     }
     match $mgr {
         "pacman" | "paru" => {
@@ -1296,11 +1300,31 @@ export def install-packages [
         }
 
         let timeout = if ($pkg_timeout >= 0) { $pkg_timeout } else { default-pkg-timeout $mgr }
-        let argvs = (pkg-argv-list $mgr $todo)
+        let argv_entries = if ($mgr == "psgallery") {
+            $todo | each { |p|
+                try {
+                    { ok: true, argv: (psgallery-install-argv $p), pkgs: [$p], err: "" }
+                } catch { |e|
+                    { ok: false, argv: [], pkgs: [$p], err: $e.msg }
+                }
+            }
+        } else {
+            (pkg-argv-list $mgr $todo) | each { |argv|
+                { ok: true, argv: $argv, pkgs: (argv-pkgs $mgr $argv $todo), err: "" }
+            }
+        }
 
         if $dry_run {
             let prep = (provider-prep-argvs $mgr $effective_sb | each { |a| $a | str join " " })
-            $executed = ($executed | append $prep | append ($argvs | each { |a| $a | str join " " }))
+            $executed = ($executed | append $prep)
+            for entry in $argv_entries {
+                if $entry.ok {
+                    $executed = ($executed | append ($entry.argv | str join " "))
+                } else {
+                    let pkg_str = ($entry.pkgs | str join " ")
+                    $failed = ($failed | append { mgr: $mgr, pkg: $pkg_str, reason: "invalid_spec", exit_code: 1, stderr: $entry.err, tail: $entry.err })
+                }
+            }
             continue
         }
 
@@ -1316,9 +1340,16 @@ export def install-packages [
 
         mut mgr_failed = false
         mut mgr_skipped_runtime = false
-        for row in ($argvs | enumerate) {
-            let argv = $row.item
-            let inv_pkgs = if ($mgr == "psgallery") { [($todo | get $row.index)] } else { argv-pkgs $mgr $argv $todo }
+        for entry in $argv_entries {
+            let inv_pkgs = $entry.pkgs
+            if not $entry.ok {
+                $mgr_failed = true
+                let pkg_str = ($inv_pkgs | str join " ")
+                print -e $"[ygg] Error: package manager '($mgr)' failed for '($pkg_str)' \(invalid_spec\): ($entry.err)"
+                $failed = ($failed | append { mgr: $mgr, pkg: $pkg_str, reason: "invalid_spec", exit_code: 1, stderr: $entry.err, tail: $entry.err })
+                continue
+            }
+            let argv = $entry.argv
             if $mgr == "winget" {
                 let check_rt = (not $mock) or (($env.YGG_MOCK_ACTIVE_RUNTIME? | default "") != "")
                 if $check_rt {
@@ -1473,7 +1504,17 @@ export def prune-unused-packages [
 
         mut pruned_this_mgr: list<string> = []
         for pkg in $stale_pkgs {
-            let argv = (pkg-uninstall-argv $mgr $pkg)
+            let argv_res = (try {
+                { ok: true, argv: (pkg-uninstall-argv $mgr $pkg), err: "" }
+            } catch { |e|
+                { ok: false, argv: [], err: $e.msg }
+            })
+            if not $argv_res.ok {
+                print -e $"[ygg] Warning: Invalid package spec '($pkg)' for '($mgr)': ($argv_res.err)"
+                $failed = ($failed | append $"($mgr): ($pkg) - ($argv_res.err)")
+                continue
+            }
+            let argv = $argv_res.argv
             let cmd_str = ($argv | str join " ")
 
             let unuse_argv = if ($mgr == "mise") {
