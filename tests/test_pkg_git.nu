@@ -790,6 +790,66 @@ os = ["linux", "windows", "macos", "cachyos"]
     }
 }
 
+# regression: #16
+export def test_modules_status_all_lists_unlisted_modules [] {
+    with-temp-ygg { |home|
+        let mods_dir = ($home | path join "modules")
+        let enabled_dir = ($mods_dir | path join "active")
+        let custom_dir = ($home | path dirname | path join "custom_src")
+        let shadow_dir = ($mods_dir | path join "custom")
+        let old_dir = ($mods_dir | path join "old_mod")
+        let git_mod = ($mods_dir | path join "git_old")
+        mkdir $enabled_dir $custom_dir $shadow_dir $old_dir $git_mod ($mods_dir | path join ".git")
+        "ignore\n" | save -f ($mods_dir | path join "README.txt")
+        "name = \"active\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n" | save -f ($enabled_dir | path join "ygg.toml")
+        "name = \"custom\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n" | save -f ($custom_dir | path join "ygg.toml")
+        ^git -C $git_mod init -q -b main
+        "dirty\n" | save -f ($git_mod | path join "note.txt")
+
+        let custom_toml_path = ($custom_dir | str replace --all "\\" "/")
+        $"[[modules]]\nname = \"active\"\n[[modules]]\nname = \"custom\"\npath = \"($custom_toml_path)\"\n" | save -f ($home | path join "host.toml")
+
+        with-env { YGG_HOST_OS_OVERRIDE: "cachyos" } {
+            # Default behavior is unchanged: only host.toml modules, exact 10 columns
+            let def_rows = (modules-status $home)
+            assert equal ($def_rows | get name) ["active", "custom"]
+            assert equal ($def_rows | first | columns) ["name", "scopes", "path", "target", "branch", "dirty", "links_ok", "sync_conflicts", "pending_save", "containers"]
+
+            # --all includes unlisted folders sorted by name (ignoring files and .git) and adds `status`
+            let all_rows = (modules-status $home --all)
+            assert equal ($all_rows | get name) ["active", "custom", "custom", "git_old", "old_mod"]
+            assert equal ($all_rows | get status) ["enabled", "enabled", "disabled", "disabled", "disabled"]
+            assert equal ($all_rows | first | columns) ["name", "scopes", "path", "target", "branch", "dirty", "links_ok", "sync_conflicts", "pending_save", "containers", "status"]
+
+            let old_row = ($all_rows | where name == "old_mod" | first)
+            assert equal $old_row.scopes []
+            assert equal $old_row.path $old_dir
+            assert equal $old_row.target ($old_dir | path expand)
+            assert equal $old_row.branch ""
+            assert equal $old_row.dirty false
+            assert equal $old_row.links_ok null
+            assert equal $old_row.sync_conflicts 0
+            assert equal $old_row.pending_save 0
+            assert equal $old_row.containers "-"
+
+            let git_row = ($all_rows | where name == "git_old" | first)
+            assert equal $git_row.status "disabled"
+            assert equal $git_row.branch "main"
+            assert equal $git_row.dirty true
+
+            # Unlisted folder sharing a name with a custom-path enabled module stays visible as disabled
+            let shadow_row = ($all_rows | where { |r| $r.name == "custom" and $r.status == "disabled" } | first)
+            assert equal $shadow_row.path $shadow_dir
+
+            # status-table-rows preserves status column and shortens paths
+            let tbl_row = (status-table-rows $all_rows $home | where name == "old_mod" | first)
+            assert equal $tbl_row.path "old_mod"
+            assert equal $tbl_row.target "-"
+            assert equal $tbl_row.status "disabled"
+        }
+    }
+}
+
 export def test_add_module_warns_on_non_canonicalizable_volume [] {
     with-temp-ygg { |home|
         let src_dir = ($env.FILE_PWD | path join "../src" | path expand)
