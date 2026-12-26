@@ -3,7 +3,25 @@ use ../src/state.nu *
 use ../src/manifest.nu *
 use ../src/env.nu *
 use ../src/sdk.nu [export-secrets]
-use helpers.nu [with-temp-ygg, stat-mode]
+use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
+use helpers.nu [with-temp-ygg, stat-mode, write-mock-cli]
+
+def assert-restricted [p: string]: nothing -> nothing {
+    if ($nu.os-info.family == "windows") {
+        let acl = (read-windows-acl $p)
+        assert $acl.ok $acl.err
+        assert (not (is-windows-acl-insecure $acl.out)) $acl.out
+    } else {
+        assert equal (ls -l $p | get 0.mode) "rw-------"
+    }
+}
+
+def prepend-path-env [bin_dir: string]: nothing -> record {
+    let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+    let raw = ($env | get $path_key)
+    let cur = if (($raw | describe) starts-with "list") { $raw | str join (char esep) } else { $raw | into string }
+    {} | insert $path_key ([$bin_dir, $cur] | str join (char esep))
+}
 
 export def test_env_special_chars_escaping [] {
     with-temp-ygg { |home|
@@ -43,6 +61,12 @@ export def test_env_special_chars_escaping [] {
         # Verify PowerShell escaping in env.ps1 (single quotes doubled)
         let ps1_content = (open --raw $env_ps1)
         assert ($ps1_content | str contains "$env:WEIRD_SECRET = 'pa$$w0rd=\"foo\" & ''bar''=1'")
+        if (which pwsh | is-not-empty) {
+            let esc_ps1 = ($env_ps1 | str replace --all "'" "''")
+            let ps_res = (^pwsh -NoProfile -NonInteractive -Command $". '($esc_ps1)'; [Console]::Write\($env:WEIRD_SECRET\)" | complete)
+            assert equal $ps_res.exit_code 0 $ps_res.stderr
+            assert equal $ps_res.stdout $expected_secret
+        }
 
         # Verify systemd 99-ygg.conf written in sandbox
         let conf_file = ($sb | path join ".config" "environment.d" "99-ygg.conf")
@@ -50,10 +74,12 @@ export def test_env_special_chars_escaping [] {
         let conf_content = (open --raw $conf_file)
         assert ($conf_content | str contains ("WEIRD_SECRET=\"pa\\$\\$w0rd=\\\"foo\\\" & 'bar'=1\""))
 
-        # Verify 0600 permissions on Unix
+        # Verify owner-only permissions on Unix (0600) and Windows (ACL)
         if ($nu.os-info.family != "windows") {
             assert equal (stat-mode $env_nu) "600"
             assert equal (stat-mode $conf_file) "600"
+        } else {
+            assert-restricted $env_nu
         }
     }
 }
@@ -81,6 +107,11 @@ export def test_env_aliases_powershell_recursion_guard [] {
         assert ($ps1_content | str contains "function ll { eza -la @args }")
         # nu should be guarded with Get-Command -CommandType Application
         assert ($ps1_content | str contains "function nu { &(Get-Command -CommandType Application -Name 'nu') @args }")
+        if (which pwsh | is-not-empty) {
+            let esc_ps1 = ($aliases_ps1 | str replace --all "'" "''")
+            let ps_res = (^pwsh -NoProfile -NonInteractive -Command $". '($esc_ps1)'; if \(-not \(Get-Command git -CommandType Function -ErrorAction SilentlyContinue\)\) { exit 1 }" | complete)
+            assert equal $ps_res.exit_code 0 $ps_res.stderr
+        }
     }
 }
 
@@ -422,9 +453,7 @@ export def test_validate_secret_providers_reports_missing_cli [] {
 }
 
 def write-mock-op [dir: string] {
-    mkdir $dir
-    "#!/bin/sh\necho S3CRET\n" | save -f ($dir | path join "op")
-    ^chmod +x ($dir | path join "op")
+    write-mock-cli $dir "op" "echo S3CRET" "echo S3CRET"
 }
 
 def setup-secret-home [home: string, materialize: bool] {
@@ -444,22 +473,21 @@ export def test_secret_provider_argv [] {
 }
 
 export def test_restrict_file_access [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         let p = ($home | path join "secret.txt")
         "secret" | save -f $p
         assert (restrict-file-access $p)
-        assert equal (ls -l $p | get 0.mode) "rw-------"
+        assert-restricted $p
     }
 }
 
 export def test_external_secret_is_lazy_by_default [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         let sb = ($home | path join "sb"); mkdir $sb
         let bin = ($home | path join "mock-bin"); write-mock-op $bin
         setup-secret-home $home false
-        with-env { YGG_HOST_OS_OVERRIDE: "cachyos", PATH: ($env.PATH | prepend $bin) } {
+        let host_os_ovr = if ($nu.os-info.family == "windows") { "windows" } else { "cachyos" }
+        with-env ({ YGG_HOST_OS_OVERRIDE: $host_os_ovr } | merge (prepend-path-env $bin)) {
             compile-environment $home (resolve-effective-plan $home) --sandbox $sb
             let leaked = (glob (($home | path join "**" "*") | str replace --all '\' '/') | where { |p| ($p | path type) == "file" and not ($p | str contains "mock-bin") }
                 | where { |p| open --raw $p | str contains "S3CRET" })
@@ -474,23 +502,23 @@ export def test_external_secret_is_lazy_by_default [] {
             }
             assert (not ($zsh | str contains "$(id)\"")) "ref must stay inside single quotes"
             let env_nu = ($home | path join ".state" "env" "env.nu")
-            assert equal (^nu -c $"source '($env_nu)'; $env.K" | complete | get stdout | str trim) "S3CRET"
+            assert equal (^$nu.current-exe -c $"source '($env_nu)'; $env.K" | complete | get stdout | str trim) "S3CRET"
         }
     }
 }
 
 export def test_external_secret_materialized_on_opt_in [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         let sb = ($home | path join "sb"); mkdir $sb
         let bin = ($home | path join "mock-bin"); write-mock-op $bin
         setup-secret-home $home true
-        with-env { YGG_HOST_OS_OVERRIDE: "cachyos", PATH: ($env.PATH | prepend $bin) } {
+        let host_os_ovr = if ($nu.os-info.family == "windows") { "windows" } else { "cachyos" }
+        with-env ({ YGG_HOST_OS_OVERRIDE: $host_os_ovr } | merge (prepend-path-env $bin)) {
             compile-environment $home (resolve-effective-plan $home) --sandbox $sb
         }
         let f = ($home | path join ".state" "env" "env.zsh")
         assert (open --raw $f | str contains "export K='S3CRET'")
-        assert equal (ls -l $f | get 0.mode) "rw-------"
+        assert-restricted $f
     }
 }
 
@@ -575,10 +603,10 @@ export def test_lazy_provider_quotes_every_argv_element [] {
         cd $home  # the relative marker must land inside the temp home, never in the caller's cwd
         let marker = "YGG_INJECT_MARK"
         ("B = \"bw://my item/fld$(touch " + $marker + ")\"\n") | save -f ($home | path join "secrets.toml")
-        let bin = ($home | path join "mock-bin"); mkdir $bin
-        "#!/bin/sh\necho S3CRET\n" | save -f ($bin | path join "bw")
-        ^chmod +x ($bin | path join "bw")
-        with-env { YGG_HOST_OS_OVERRIDE: "cachyos", PATH: ($env.PATH | prepend $bin) } {
+        let bin = ($home | path join "mock-bin")
+        write-mock-cli $bin "bw" "echo S3CRET" "echo S3CRET"
+        let host_os_ovr = if ($nu.os-info.family == "windows") { "windows" } else { "cachyos" }
+        with-env ({ YGG_HOST_OS_OVERRIDE: $host_os_ovr } | merge (prepend-path-env $bin)) {
             compile-environment $home (resolve-effective-plan $home) --sandbox $sb
         }
         let env_dir = ($home | path join ".state" "env")
@@ -591,6 +619,12 @@ export def test_lazy_provider_quotes_every_argv_element [] {
         if (which zsh | is-not-empty) {
             assert equal (^zsh -n ($env_dir | path join "env.zsh") | complete | get exit_code) 0
         }
+        if (which pwsh | is-not-empty) {
+            let esc_ps1 = (($env_dir | path join "env.ps1") | str replace --all "'" "''")
+            let ps_cmd = "$errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('" + $esc_ps1 + "', [ref]$null, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+            let ps_res = (^pwsh -NoProfile -NonInteractive -Command $ps_cmd | complete)
+            assert equal $ps_res.exit_code 0 $ps_res.stderr
+        }
         assert (not ($marker | path exists))
     }
 }
@@ -598,7 +632,6 @@ export def test_lazy_provider_quotes_every_argv_element [] {
 # BUG-1: an argv element holding both ' and " must round-trip through every generated env file
 # and never execute when the file is loaded.
 export def test_lazy_provider_quotes_mixed_quotes_round_trip [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         let sb = ($home | path join "sb"); mkdir $sb
         setup-secret-home $home false
@@ -607,27 +640,72 @@ export def test_lazy_provider_quotes_mixed_quotes_round_trip [] {
         let marker = ($home | path join "pwned")
         let field = "x'\"; touch pwned; \"a\\b$(id)"
         ({ B: $"bw://my item/($field)" } | to toml) | save -f ($home | path join "secrets.toml")
-        let bin = ($home | path join "mock-bin"); mkdir $bin
-        "#!/bin/sh\nprintf '%s' \"$2\"\n" | save -f ($bin | path join "bw")
-        ^chmod +x ($bin | path join "bw")
-        with-env { YGG_HOST_OS_OVERRIDE: "cachyos", PATH: ($env.PATH | prepend $bin) } {
+        let bin = ($home | path join "mock-bin")
+        write-mock-cli $bin "bw" "printf '%s' \"$2\"" "echo %~2"
+        let host_os_ovr = if ($nu.os-info.family == "windows") { "windows" } else { "cachyos" }
+        with-env ({ YGG_HOST_OS_OVERRIDE: $host_os_ovr } | merge (prepend-path-env $bin)) {
             compile-environment $home (resolve-effective-plan $home) --sandbox $sb
             let env_dir = ($home | path join ".state" "env")
-            let nu_res = (^$nu.current-exe -n -c $"source '($env_dir | path join "env.nu")'; print -n $env.B" | complete)
-            assert equal $nu_res.exit_code 0 $nu_res.stderr
-            assert equal $nu_res.stdout $field
-            if (which zsh | is-not-empty) {
-                let zsh_res = (^zsh -f -c $"source '($env_dir | path join "env.zsh")'; printf '%s' \"$B\"" | complete)
-                assert equal $zsh_res.exit_code 0 $zsh_res.stderr
-                assert equal $zsh_res.stdout $field
+            if (which pwsh | is-not-empty) {
+                let esc_ps1 = (($env_dir | path join "env.ps1") | str replace --all "'" "''")
+                let ps_cmd = "$errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseFile('" + $esc_ps1 + "', [ref]$null, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+                let ps_res = (^pwsh -NoProfile -NonInteractive -Command $ps_cmd | complete)
+                assert equal $ps_res.exit_code 0 $ps_res.stderr
             }
-            if (which fish | is-not-empty) {
-                let fish_res = (^fish --no-config -c $"source '($env_dir | path join "env.fish")'; printf '%s' \"$B\"" | complete)
-                assert equal $fish_res.exit_code 0 $fish_res.stderr
-                assert equal $fish_res.stdout $field
+            # cmd.exe cannot round-trip raw semicolons and mixed quotes via %~2
+            if ($nu.os-info.family != "windows") {
+                let nu_res = (^$nu.current-exe -n -c $"source '($env_dir | path join "env.nu")'; print -n $env.B" | complete)
+                assert equal $nu_res.exit_code 0 $nu_res.stderr
+                assert equal $nu_res.stdout $field
+                if (which zsh | is-not-empty) {
+                    let zsh_res = (^zsh -f -c $"source '($env_dir | path join "env.zsh")'; printf '%s' \"$B\"" | complete)
+                    assert equal $zsh_res.exit_code 0 $zsh_res.stderr
+                    assert equal $zsh_res.stdout $field
+                }
+                if (which fish | is-not-empty) {
+                    let fish_res = (^fish --no-config -c $"source '($env_dir | path join "env.fish")'; printf '%s' \"$B\"" | complete)
+                    assert equal $fish_res.exit_code 0 $fish_res.stderr
+                    assert equal $fish_res.stdout $field
+                }
             }
         }
         assert (not ($marker | path exists))
+    }
+}
+
+export def test_env_non_ascii_path_with_spaces [] {
+    with-temp-ygg { |home|
+        let nested_home = ($home | path join "папка тест" "ygg")
+        let nested_sb = ($home | path join "папка тест" "дом")
+        mkdir $nested_home $nested_sb
+        ensure-ygg-dirs $nested_home
+        let m1 = ($nested_home | path join "modules" "core")
+        mkdir $m1
+        "name = \"core\"\nos = [\"linux\", \"windows\", \"macos\"]" | save -f ($m1 | path join "ygg.toml")
+        "APP_DIR = \"~/приложение\"" | save -f ($m1 | path join "env.toml")
+        "ll = \"echo ok\"" | save -f ($m1 | path join "aliases.toml")
+        "[[modules]]\nname = \"core\"" | save -f ($nested_home | path join "host.toml")
+
+        let plan = (resolve-effective-plan $nested_home)
+        compile-environment $nested_home $plan --sandbox $nested_sb
+        let env_dir = ($nested_home | path join ".state" "env")
+        let env_nu = ($env_dir | path join "env.nu")
+        let env_ps1 = ($env_dir | path join "env.ps1")
+        let aliases_ps1 = ($env_dir | path join "aliases.ps1")
+        assert ($env_nu | path exists)
+        assert ($env_ps1 | path exists)
+        assert ($aliases_ps1 | path exists)
+
+        let nu_res = (^$nu.current-exe -n -c $"source '($env_nu)'; print -n $env.APP_DIR" | complete)
+        assert equal $nu_res.exit_code 0 $nu_res.stderr
+        assert equal $nu_res.stdout ($nested_sb | path join "приложение")
+        if (which pwsh | is-not-empty) {
+            for f in [$env_ps1, $aliases_ps1] {
+                let esc = ($f | str replace --all "'" "''")
+                let ps_res = (^pwsh -NoProfile -NonInteractive -Command $". '($esc)'" | complete)
+                assert equal $ps_res.exit_code 0 $ps_res.stderr
+            }
+        }
     }
 }
 

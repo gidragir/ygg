@@ -652,7 +652,6 @@ export def test_windows_acl_sid_parser_case_and_bom [] {
 }
 
 export def test_doctor_fix_leaves_foreign_dangling_links [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         let sb = ($home | path join "sb"); mkdir ($sb | path join ".config")
@@ -661,9 +660,10 @@ export def test_doctor_fix_leaves_foreign_dangling_links [] {
         "[[modules]]\nname = \"m\"\n" | save -f ($home | path join "host.toml")
         let foreign = ($sb | path join ".config" "foreign")
         let owned = ($sb | path join ".config" "owned")
-        ^ln -s ($home | path dirname | path join "unmounted" "x") $foreign
-        ^ln -s ($m | path join "gone.conf") $owned
-        with-env { YGG_HOST_OS_OVERRIDE: "cachyos" } {
+        test-dangling-link ($home | path dirname | path join "unmounted" "x") $foreign
+        test-dangling-link ($m | path join "gone.conf") $owned
+        let host_os_ovr = if ($nu.os-info.family == "windows") { "windows" } else { "cachyos" }
+        with-env { YGG_HOST_OS_OVERRIDE: $host_os_ovr } {
             let findings = (run-doctor $home --sandbox $sb)
             let f = ($findings | where check == "orphan_link")
             assert equal ($f | where target == $foreign | get 0.owned) false
@@ -671,30 +671,31 @@ export def test_doctor_fix_leaves_foreign_dangling_links [] {
             assert equal ($f | where target == $owned | get 0.owned) true
             doctor-fix $home $findings --sandbox $sb | ignore
         }
-        assert (($foreign | path type) == "symlink")
-        assert (not ($owned | path exists -n))
+        assert (is-link-or-junction $foreign)
+        assert equal ($owned | path type) null
     }
 }
 
 export def test_doctor_fix_state_orphan_removes_link_too [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         let sb = ($home | path join "sb"); mkdir $sb
+        let target_dir = ($home | path join "old-target")
+        mkdir $target_dir
         let dest = ($sb | path join "old-link")
-        ^ln -s ($home | path join "host.toml") $dest
+        test-link-dir $target_dir $dest
         "modules = []\n" | save -f ($home | path join "host.toml")
         save-state $home { links: { ($dest): { module: "removed-mod", src: "x" } }, copies: {}, hashes: {}, packages: {} }
         let findings = [{ check: "state_orphan", severity: "warn", target: $dest, detail: "", fix: "" }]
         let res = (doctor-fix $home $findings --sandbox $sb)
         assert equal ($res | get 0.action) "link and record removed"
-        assert (not ($dest | path exists -n))
+        assert equal ($dest | path type) null
+        assert (($target_dir | path type) == "dir")
         assert equal ((load-state $home).links | columns) []
     }
 }
 
 export def test_doctor_fix_state_orphan_keeps_regular_file [] {
-    if $nu.os-info.family == "windows" { return }
     with-temp-ygg { |home|
         ensure-ygg-dirs $home
         let sb = ($home | path join "sb"); mkdir $sb

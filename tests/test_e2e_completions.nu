@@ -559,3 +559,24 @@ export def test_completions_carapace_executes_with_carapace_cli [] {
     }
 }
 
+export def test_completions_ps1_executes_in_pwsh [] {
+    if (which pwsh | is-empty) {
+        return
+    }
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let out_dir = ($home | path join "папка тест")
+        mkdir $out_dir
+        let ps1_path = ($out_dir | path join "ygg.ps1")
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let res = (with-env { YGG_HOME: $home, YGG_SANDBOX: $sb } {
+            ^$nu.current-exe $ygg_bin completions ps1 | complete
+        })
+        assert equal $res.exit_code 0 $res.stderr
+        $res.stdout | save -f $ps1_path
+        let esc_ps1 = ($ps1_path | str replace --all "'" "''")
+        let ps_res = (^pwsh -NoProfile -NonInteractive -Command $". '($esc_ps1)'" | complete)
+        assert equal $ps_res.exit_code 0 $ps_res.stderr
+    }
+}
+
