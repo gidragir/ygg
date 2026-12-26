@@ -38,6 +38,10 @@ def main [
     print "      [--pkg <m1,m2>] [--pkg-timeout <sec>] [--refresh-packages] [--skip-packages] [--prune-packages] [--force-system-prune] [--no-lock] [--locked]"
     print "  ygg diff [--all] [--pkg <m1,m2>]         Show planned changes without modifying anything"
     print "  ygg update [--no-lock]                   Update git modules via rebase and apply"
+    print "  ygg pin <module> <target> [--dry-run] [--no-lock]  Pin a module to a tag, branch, or commit and apply"
+    print "  ygg unpin <module> [--dry-run] [--no-lock]  Clear a module pin in host.toml and apply"
+    print "  ygg versions <module> [--json]           List release tags of a module (local tags after fetch)"
+    print "  ygg rollback [module] [--dry-run] [--no-lock]  Roll back module(s) to commits from before the last update"
     print "  ygg save [--no-lock]                     Save reverse-copied GUI/app edits back to modules"
     print "  ygg clean [--backups] [--hashes] [--dry-run] [--no-lock]  Clean old backups and orphaned state hashes"
     print "  ygg status [--all] [--json]              Display module sync and git status table"
@@ -761,8 +765,14 @@ def "main update" [
 
     let lock_file = (acquire-host-lock $ygg_home "update" --no-lock=$no_lock)
     try {
+        let pre_update_lock = (capture-lock-snapshot-data $ygg_home)
         progress-step "git" "updating modules"
         let results = (update-modules $ygg_home)
+        let any_updated = ($results | any { |r| ($r.updated? | default false) })
+        if $any_updated {
+            let max_count = (try { (load-host-config $ygg_home) | get -o ygg.backups.max_count | default 20 } catch { 20 })
+            save-lock-snapshot $ygg_home $pre_update_lock --max-count $max_count | ignore
+        }
         let failed = ($results | where { |r| $r.status in ["conflict", "error"] })
         if ($failed | is-not-empty) {
             let names = ($failed | get name | str join ", ")
@@ -773,6 +783,158 @@ def "main update" [
         }
 
         apply-plan
+        release-host-lock $lock_file
+    } catch { |e|
+        progress-clear-line
+        release-host-lock $lock_file
+        error make $e
+    }
+}
+
+# Pin a module to a tag, branch, or commit SHA in host.toml and apply
+def "main pin" [
+    module: string, # Module name from host.toml
+    target: string, # Tag, branch name, or commit SHA to pin
+    --dry-run (-n), # Show what would change without modifying anything
+    --sandbox: string = "", # Use this directory as HOME instead of the real one
+    --no-lock # Do not take the host lock
+] {
+    let effective_sandbox = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
+    assert-sandbox-home $effective_sandbox
+    let ygg_home = (get-ygg-home)
+    if $dry_run {
+        let clean = ($target | str trim)
+        if ($clean == "") or ($clean | str starts-with "-") {
+            error make { msg: $"Invalid ref '($clean)': must be non-empty and must not start with '-'" }
+        }
+        let mod_entry = (load-host-config $ygg_home | get -o modules | default [] | where name == $module | get -o 0)
+        if ($mod_entry == null) {
+            error make { msg: $"Module '($module)' is not registered in host.toml" }
+        }
+        print $"Would pin '($module)' to '($clean)' and run apply."
+        return
+    }
+    ensure-ygg-dirs $ygg_home
+    let lock_file = (acquire-host-lock $ygg_home "pin" --no-lock=$no_lock)
+    try {
+        progress-step "git" $"pinning ($module)"
+        let r = (pin-module $ygg_home $module $target)
+        let short_head = ($r.head | str substring 0..7)
+        print $"Pinned '($r.name)' to ($r.kind) = '($r.value)' \(HEAD ($short_head)\)."
+        apply-plan --sandbox=$effective_sandbox
+        release-host-lock $lock_file
+    } catch { |e|
+        progress-clear-line
+        release-host-lock $lock_file
+        error make $e
+    }
+}
+
+# Clear a module pin/ref/rev in host.toml and apply
+def "main unpin" [
+    module: string, # Module name from host.toml
+    --dry-run (-n), # Show what would change without modifying anything
+    --sandbox: string = "", # Use this directory as HOME instead of the real one
+    --no-lock # Do not take the host lock
+] {
+    let effective_sandbox = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
+    assert-sandbox-home $effective_sandbox
+    let ygg_home = (get-ygg-home)
+    if $dry_run {
+        let r = (unpin-module $ygg_home $module --dry-run)
+        if ($r.cleared | is-empty) {
+            print $"Module '($module)' is not pinned."
+        } else {
+            print $"Would clear ($r.cleared | str join ', ') on '($module)' and run apply."
+        }
+        return
+    }
+    ensure-ygg-dirs $ygg_home
+    let lock_file = (acquire-host-lock $ygg_home "unpin" --no-lock=$no_lock)
+    try {
+        let r = (unpin-module $ygg_home $module)
+        if ($r.warning != "") {
+            print -e $"[ygg] Warning: ($r.warning)"
+        }
+        if ($r.cleared | is-empty) {
+            print $"Module '($module)' is not pinned."
+        } else {
+            let br_note = if ($r.branch != "") { $" \(switched to '($r.branch)'\)" } else { "" }
+            print $"Unpinned '($module)' \(cleared: ($r.cleared | str join ', ')\)($br_note)."
+            apply-plan --sandbox=$effective_sandbox
+        }
+        release-host-lock $lock_file
+    } catch { |e|
+        progress-clear-line
+        release-host-lock $lock_file
+        error make $e
+    }
+}
+
+# List release tags of a module (local tags after fetch)
+def "main versions" [
+    module: string, # Module name from host.toml
+    --json # Print result as JSON
+] {
+    let ygg_home = (get-ygg-home)
+    let res = (list-module-versions $ygg_home $module)
+    if ($res.warning != "") {
+        print -e $"[ygg] Warning: ($res.warning) \(showing local tags\)."
+    }
+    if $json {
+        print ($res | to json --raw)
+    } else if ($res.versions | is-empty) {
+        print $"No tags found for module '($module)'."
+    } else {
+        print ($res.versions | select tag commit date current pinned | table)
+    }
+}
+
+def print-rollback-report [r: record, --dry-run]: nothing -> nothing {
+    for w in $r.warnings {
+        print -e $"[ygg] Warning: ($w)"
+    }
+    if ($r.rolled_back | is-empty) {
+        print $"Already at snapshot '($r.snapshot_id)'."
+    } else {
+        let heading = if $dry_run { "Would roll back" } else { "Rolled back" }
+        print $"($heading) to snapshot '($r.snapshot_id)':"
+        for op in $r.rolled_back {
+            print $"  ($op.name): ($op.from | str substring 0..7) -> ($op.to | str substring 0..7)"
+        }
+    }
+}
+
+# Roll back module(s) to commits recorded before the last ygg update
+def "main rollback" [
+    module?: string, # Optional module name (default: all modules in snapshot)
+    --dry-run (-n), # Show planned commit rollbacks without modifying anything
+    --sandbox: string = "", # Use this directory as HOME instead of the real one
+    --no-lock # Do not take the host lock
+] {
+    let effective_sandbox = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
+    assert-sandbox-home $effective_sandbox
+    let ygg_home = (get-ygg-home)
+    let target_mod = ($module | default "")
+    let rollback_note = "Note: rollback restores module files and links only; installed packages and setup.nu side effects are not reverted."
+
+    if $dry_run {
+        let r = (rollback-modules $ygg_home --module=$target_mod --dry-run)
+        print-rollback-report $r --dry-run
+        print $rollback_note
+        return
+    }
+
+    ensure-ygg-dirs $ygg_home
+    let lock_file = (acquire-host-lock $ygg_home "rollback" --no-lock=$no_lock)
+    try {
+        progress-step "git" "rolling back modules"
+        let r = (rollback-modules $ygg_home --module=$target_mod)
+        print-rollback-report $r
+        if ($r.rolled_back | is-not-empty) {
+            apply-plan --sandbox=$effective_sandbox
+        }
+        print $rollback_note
         release-host-lock $lock_file
     } catch { |e|
         progress-clear-line
@@ -1123,6 +1285,10 @@ def cli-root-flags []: nothing -> table {
 def completion-kind [command: string, positional: string]: nothing -> string {
     match ($command + " " + ($positional | str replace '?' '')) {
         "remove name" => "modules"
+        "pin module" => "modules"
+        "unpin module" => "modules"
+        "versions module" => "modules"
+        "rollback module" => "modules"
         "completions shell" => "shells"
         "add source" => "path"
         "lint path" => "path"

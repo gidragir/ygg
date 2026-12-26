@@ -2297,3 +2297,302 @@ export def test_register_staged_module_fs_windows_emulation_and_failure [] {
         }
     }
 }
+
+# Helper: bare upstream with tagged commits for #37 pin/unpin/versions/rollback tests
+def make-tagged-upstream [home: string, name: string]: nothing -> record {
+    let upstream = ($home | path join $"($name).git")
+    let work = ($home | path join $"($name)-work")
+    let git_c = [-c user.email=t@t.local -c user.name=Tester]
+    ^git init --bare -b main $upstream | complete | ignore
+    ^git clone -q $upstream $work | complete | ignore
+    $"name = \"($name)\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n[links]\n\"cfg.txt\" = \"~/.config/($name)/cfg.txt\"\n" | save -f ($work | path join "ygg.toml")
+    "v09\n" | save -f ($work | path join "cfg.txt")
+    ^git ...$git_c -C $work add -A | complete | ignore
+    ^git ...$git_c -C $work commit -q -m "v0.9.0" | complete | ignore
+    ^git ...$git_c -C $work tag v0.9.0 | complete | ignore
+    let c09 = (^git -C $work rev-parse HEAD | str trim)
+
+    "v10\n" | save -f ($work | path join "cfg.txt")
+    ^git ...$git_c -C $work commit -q -am "v1.0.0" | complete | ignore
+    ^git ...$git_c -C $work tag v1.0.0 | complete | ignore
+    let c10 = (^git -C $work rev-parse HEAD | str trim)
+
+    "v110\n" | save -f ($work | path join "cfg.txt")
+    ^git ...$git_c -C $work commit -q -am "v1.10.0" | complete | ignore
+    ^git ...$git_c -C $work tag v1.10.0 | complete | ignore
+    let c110 = (^git -C $work rev-parse HEAD | str trim)
+
+    ^git -C $work push -q -u origin main --tags | complete | ignore
+    { upstream: $upstream, work: $work, c09: $c09, c10: $c10, c110: $c110 }
+}
+
+# regression: #37
+export def test_pin_unpin_tag_rev_and_errors [] {
+    with-temp-ygg { |home|
+        let u = (make-tagged-upstream $home "demo")
+        with-env { YGG_HOST_OS_OVERRIDE: "cachyos" } {
+            add-module $home $u.upstream | ignore
+        }
+        let clone = ($home | path join "modules" "demo")
+
+        # Pin to tag -> stored as ref
+        let p_tag = (pin-module $home "demo" "v1.0.0")
+        assert equal $p_tag.kind "ref"
+        assert equal $p_tag.value "v1.0.0"
+        assert equal $p_tag.head $u.c10
+        assert equal (^git -C $clone rev-parse HEAD | str trim) $u.c10
+        let mod_after_tag = (load-host-config $home | get modules | where name == "demo" | first)
+        assert equal ($mod_after_tag.ref? | default "") "v1.0.0"
+        assert equal ($mod_after_tag.rev? | default "") ""
+
+        # Pin to commit SHA -> stored as rev, clearing ref
+        let p_rev = (pin-module $home "demo" ($u.c09 | str substring 0..7))
+        assert equal $p_rev.kind "rev"
+        assert equal $p_rev.value $u.c09
+        assert equal $p_rev.head $u.c09
+        let mod_after_rev = (load-host-config $home | get modules | where name == "demo" | first)
+        assert equal ($mod_after_rev.rev? | default "") $u.c09
+        assert equal ($mod_after_rev.ref? | default "") ""
+
+        # Reject option-like target and nonexistent tag without touching host.toml
+        let err_opt = (try { pin-module $home "demo" "--bad"; "" } catch { |e| $e.msg })
+        assert ($err_opt | str contains "Invalid ref") $err_opt
+        let err_missing = (try { pin-module $home "demo" "no-such-tag"; "" } catch { |e| $e.msg })
+        assert ($err_missing | str contains "Failed to pin") $err_missing
+        assert equal ((load-host-config $home | get modules | where name == "demo" | first).rev? | default "") $u.c09
+
+        # Dirty working tree blocks pin without mutating host.toml
+        "dirty\n" | save -f ($clone | path join "cfg.txt")
+        let err_dirty = (try { pin-module $home "demo" "v1.10.0"; "" } catch { |e| $e.msg })
+        assert ($err_dirty | str contains "uncommitted changes") $err_dirty
+        assert equal ((load-host-config $home | get modules | where name == "demo" | first).rev? | default "") $u.c09
+        ^git -C $clone checkout -- cfg.txt | complete | ignore
+
+        # Unpin --dry-run does not mutate host.toml
+        let un_dry = (unpin-module $home "demo" --dry-run)
+        assert equal $un_dry.cleared ["rev"]
+        assert equal ((load-host-config $home | get modules | where name == "demo" | first).rev? | default "") $u.c09
+
+        # Real unpin clears pin/ref/rev and returns detached HEAD to default branch; second call is a clean no-op
+        let un = (unpin-module $home "demo")
+        assert equal $un.cleared ["rev"]
+        assert equal $un.branch "main"
+        assert equal $un.warning ""
+        assert equal (^git -C $clone branch --show-current | str trim) "main"
+        let mod_after_un = (load-host-config $home | get modules | where name == "demo" | first)
+        assert ("ref" not-in ($mod_after_un | columns))
+        assert ("rev" not-in ($mod_after_un | columns))
+        assert ("pin" not-in ($mod_after_un | columns))
+        assert equal (unpin-module $home "demo").cleared []
+
+        # Pin to a branch -> stored as ref
+        let p_br = (pin-module $home "demo" "main")
+        assert equal $p_br.kind "ref"
+        assert equal $p_br.value "main"
+        assert equal ((load-host-config $home | get modules | where name == "demo" | first).ref? | default "") "main"
+    }
+}
+
+# regression: #37
+export def test_list_module_versions_fetches_sorts_and_marks [] {
+    with-temp-ygg { |home|
+        let u = (make-tagged-upstream $home "vers")
+        with-env { YGG_HOST_OS_OVERRIDE: "cachyos" } {
+            add-module $home $u.upstream | ignore
+        }
+        # Create a new tag on upstream after clone to verify fetch
+        let git_c = [-c user.email=t@t.local -c user.name=Tester]
+        ^git ...$git_c -C $u.work tag v1.2.0 $u.c10 | complete | ignore
+        ^git -C $u.work push -q origin v1.2.0 | complete | ignore
+
+        let v1 = (list-module-versions $home "vers")
+        assert equal $v1.warning ""
+        assert equal ($v1.versions | get tag) ["v1.10.0", "v1.2.0", "v1.0.0", "v0.9.0"]
+        assert ($v1.versions | where tag == "v1.10.0" | first | get current)
+        assert (not ($v1.versions | where tag == "v1.0.0" | first | get pinned))
+
+        pin-module $home "vers" "v1.0.0" | ignore
+        let v2 = (list-module-versions $home "vers")
+        let row_10 = ($v2.versions | where tag == "v1.0.0" | first)
+        assert $row_10.current
+        assert $row_10.pinned
+    }
+}
+
+# regression: #37
+export def test_lock_snapshot_history_and_rollback_preflight [] {
+    with-temp-ygg { |home|
+        let ua = (make-tagged-upstream $home "moda")
+        let ub = (make-tagged-upstream $home "modb")
+        let git_c = [-c user.email=t@t.local -c user.name=Tester]
+
+        with-env { YGG_HOST_OS_OVERRIDE: "cachyos" } {
+            add-module $home $ua.upstream | ignore
+            add-module $home $ub.upstream | ignore
+        }
+        let ca = ($home | path join "modules" "moda")
+        let cb = ($home | path join "modules" "modb")
+
+        # Save snapshot at v1.10.0, then prune check with max-count = 2
+        let s1 = (capture-lock-snapshot-data $home)
+        save-lock-snapshot $home $s1 --max-count 2 | ignore
+        save-lock-snapshot $home $s1 --max-count 2 | ignore
+        save-lock-snapshot $home $s1 --max-count 2 | ignore
+        assert equal (list-lock-snapshots $home | length) 2
+
+        # Advance both modules on upstream and pull via update-modules
+        "a-new\n" | save -f ($ua.work | path join "cfg.txt")
+        ^git ...$git_c -C $ua.work commit -q -am "a-new" | complete | ignore
+        ^git -C $ua.work push -q | complete | ignore
+        let a_new = (^git -C $ua.work rev-parse HEAD | str trim)
+
+        "b-new\n" | save -f ($ub.work | path join "cfg.txt")
+        ^git ...$git_c -C $ub.work commit -q -am "b-new" | complete | ignore
+        ^git -C $ub.work push -q | complete | ignore
+        let b_new = (^git -C $ub.work rev-parse HEAD | str trim)
+
+        update-modules $home | ignore
+        assert equal (^git -C $ca rev-parse HEAD | str trim) $a_new
+        assert equal (^git -C $cb rev-parse HEAD | str trim) $b_new
+
+        # Dry-run shows both without moving HEAD
+        let dr = (rollback-modules $home --dry-run)
+        assert equal ($dr.rolled_back | get name | sort) ["moda", "modb"]
+        assert equal (^git -C $ca rev-parse HEAD | str trim) $a_new
+
+        # Dirty modb aborts rollback BEFORE moving moda
+        "dirty\n" | save -f ($cb | path join "cfg.txt")
+        let err_dirty = (try { rollback-modules $home; "" } catch { |e| $e.msg })
+        assert ($err_dirty | str contains "uncommitted changes") $err_dirty
+        assert equal (^git -C $ca rev-parse HEAD | str trim) $a_new
+        ^git -C $cb checkout -- cfg.txt | complete | ignore
+
+        # Single-module rollback touches only moda
+        let r1 = (rollback-modules $home --module "moda")
+        assert equal ($r1.rolled_back | get name) ["moda"]
+        assert equal (^git -C $ca rev-parse HEAD | str trim) $ua.c110
+        assert equal (^git -C $cb rev-parse HEAD | str trim) $b_new
+
+        # Full rollback skips moda and restores modb (with detached HEAD warning)
+        let r2 = (rollback-modules $home)
+        assert equal ($r2.rolled_back | get name) ["modb"]
+        assert equal $r2.skipped ["moda"]
+        assert equal (^git -C $cb rev-parse HEAD | str trim) $ub.c110
+        assert ($r2.warnings | any { |w| $w | str contains "detached HEAD" })
+
+        # Module removed from host.toml after snapshot produces a warning and is skipped
+        let cfg_wo_b = (load-host-config $home)
+        save-host-config $home ($cfg_wo_b | upsert modules ($cfg_wo_b.modules | where name != "modb"))
+        let r3 = (rollback-modules $home)
+        assert ($r3.warnings | any { |w| ($w | str contains "modb") and ($w | str contains "not registered") })
+
+        # Active pin in host.toml triggers a warning during rollback
+        save-host-config $home $cfg_wo_b
+        pin-module $home "moda" "v1.0.0" | ignore
+        let r_pin = (rollback-modules $home --module "moda")
+        assert equal ($r_pin.rolled_back | get name) ["moda"]
+        assert ($r_pin.warnings | any { |w| $w | str contains "still has a pin in host.toml" })
+    }
+}
+
+# regression: #37
+export def test_rollback_skips_symlink_dev_module [] {
+    with-temp-ygg { |home|
+        let u = (make-tagged-upstream $home "linkmod")
+        let git_c = [-c user.email=t@t.local -c user.name=Tester]
+        with-env { YGG_HOST_OS_OVERRIDE: "cachyos" } {
+            add-module $home $u.work | ignore
+        }
+        let s1 = (capture-lock-snapshot-data $home)
+        save-lock-snapshot $home $s1 | ignore
+        "v-dev\n" | save -f ($u.work | path join "cfg.txt")
+        ^git ...$git_c -C $u.work commit -q -am "v-dev" | complete | ignore
+        let dev_head = (^git -C $u.work rev-parse HEAD | str trim)
+
+        let rb = (rollback-modules $home)
+        assert ($rb.rolled_back | is-empty)
+        assert ($rb.warnings | any { |w| ($w | str contains "linkmod") and ($w | str contains "link/junction") })
+        assert equal (^git -C $u.work rev-parse HEAD | str trim) $dev_head
+    }
+}
+
+# regression: #37
+export def test_cli_pin_unpin_versions_rollback_e2e [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb"); mkdir $sb
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let u = (make-tagged-upstream $home "demo")
+        let git_c = [-c user.email=t@t.local -c user.name=Tester]
+
+        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: "cachyos" } {
+            add-module $home $u.upstream | ignore
+            let apply0 = (^nu $ygg_bin apply --sandbox $sb | complete)
+            assert equal $apply0.exit_code 0 $apply0.stderr
+            let dest = ($sb | path join ".config" "demo" "cfg.txt")
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v110\n"
+
+            # No history yet -> rollback exits non-zero
+            let rb_empty = (^nu $ygg_bin rollback --sandbox $sb | complete)
+            assert ($rb_empty.exit_code != 0) "rollback must fail without history"
+
+            # versions --json is read-only and lists tags
+            let ver = (^nu $ygg_bin versions demo --json | complete)
+            assert equal $ver.exit_code 0 $ver.stderr
+            let ver_data = ($ver.stdout | from json)
+            assert equal ($ver_data.versions | get tag) ["v1.10.0", "v1.0.0", "v0.9.0"]
+
+            # pin --dry-run does not modify host.toml or deployed file
+            let pin_dr = (^nu $ygg_bin pin demo v1.0.0 --dry-run --sandbox $sb | complete)
+            assert equal $pin_dr.exit_code 0 $pin_dr.stderr
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v110\n"
+            assert equal ((load-host-config $home | get modules | where name == "demo" | first).ref? | default "") ""
+
+            # real pin checks out v1.0.0, sets ref in host.toml, and applies
+            let pin_ok = (^nu $ygg_bin pin demo v1.0.0 --sandbox $sb | complete)
+            assert equal $pin_ok.exit_code 0 $pin_ok.stderr
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v10\n"
+            assert equal ((load-host-config $home | get modules | where name == "demo" | first).ref? | default "") "v1.0.0"
+
+            # unpin clears ref in host.toml and returns module to main (no manual git checkout needed)
+            let unpin_ok = (^nu $ygg_bin unpin demo --sandbox $sb | complete)
+            assert equal $unpin_ok.exit_code 0 $unpin_ok.stderr
+            assert ("ref" not-in ((load-host-config $home | get modules | where name == "demo" | first) | columns))
+            let clone = ($home | path join "modules" "demo")
+            assert equal (^git -C $clone branch --show-current | str trim) "main"
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v110\n"
+
+            # Advance upstream and run ygg update directly after unpin
+            "vnext\n" | save -f ($u.work | path join "cfg.txt")
+            ^git ...$git_c -C $u.work commit -q -am "vnext" | complete | ignore
+            ^git -C $u.work push -q | complete | ignore
+
+            let upd1 = (^nu $ygg_bin update | complete)
+            assert equal $upd1.exit_code 0 $upd1.stderr
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "vnext\n"
+            assert equal (list-lock-snapshots $home | length) 1
+
+            # Second no-op update must NOT overwrite history with a duplicate snapshot
+            let upd2 = (^nu $ygg_bin update | complete)
+            assert equal $upd2.exit_code 0 $upd2.stderr
+            assert equal (list-lock-snapshots $home | length) 1
+
+            # rollback --dry-run prints the note and leaves files untouched
+            let rb_dr = (^nu $ygg_bin rollback --dry-run --sandbox $sb | complete)
+            assert equal $rb_dr.exit_code 0 $rb_dr.stderr
+            assert ($rb_dr.stdout | str contains "packages")
+            assert ($rb_dr.stdout | str contains "setup.nu")
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "vnext\n"
+
+            # real rollback restores c110, deployed file, note, and valid ygg.lock
+            let rb_ok = (^nu $ygg_bin rollback --sandbox $sb | complete)
+            assert equal $rb_ok.exit_code 0 $rb_ok.stderr
+            assert ($rb_ok.stdout | str contains "packages")
+            assert ($rb_ok.stdout | str contains "setup.nu")
+            assert equal (^git -C $clone rev-parse HEAD | str trim) $u.c110
+            assert equal (open --raw $dest | str replace --all "\r\n" "\n") "v110\n"
+
+            let locked = (^nu $ygg_bin apply --locked --sandbox $sb | complete)
+            assert equal $locked.exit_code 0 $locked.stderr
+        }
+    }
+}

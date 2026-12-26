@@ -3,7 +3,7 @@
 
 use manifest.nu [load-container-settings, load-host-config, save-host-config, load-module-manifest, validate-module-os, collect-scope-container-files, resolve-effective-plan]
 use link.nu [unlink-module, is-link-or-junction, remove-link-only, backup-with-notice, link-target-matches, resolve-link-targets, compute-link-ops, normalize-case]
-use state.nu [detect-host-os, load-state, ensure-ygg-dirs, to-win32-path, fs-windows]
+use state.nu [detect-host-os, load-state, ensure-ygg-dirs, to-win32-path, fs-windows, atomic-save, new-backup-id]
 use container.nu [down-module-stacks, discover-stacks, detect-container-runtime, list-running-projects, container-status-label]
 use pkg.nu [run-with-timeout]
 
@@ -642,21 +642,195 @@ export def status-table-rows [rows: table, ygg_home: string]: nothing -> table {
     }
 }
 
-# Generate or update ygg.lock fixing exact commits of all Git modules in plan (RFC-032)
-export def generate-ygg-lock [ygg_home: string, plan: record]: nothing -> record {
-    let plan_mods = ($plan.modules? | default [])
+# Resolve a registered module entry and its filesystem path from host.toml
+def resolve-host-module [ygg_home: string, name: string]: nothing -> record {
+    let host_cfg = (load-host-config $ygg_home)
+    let host_mods = ($host_cfg.modules? | default [])
+    let mod_cfg = ($host_mods | where name == $name | get -o 0)
+    if ($mod_cfg == null) {
+        error make { msg: $"Module '($name)' is not registered in host.toml" }
+    }
+    let custom = ($mod_cfg.path? | default "")
+    let mod_path = if ($custom != "") { $custom } else { ($ygg_home | path join "modules" $name) }
+    { host_cfg: $host_cfg, mod_cfg: $mod_cfg, mod_path: $mod_path }
+}
+
+# Pin a module in host.toml to a tag, branch (ref) or commit SHA (rev) after checking it out.
+# Only updates host.toml if checkout succeeds (leaves host.toml untouched on dirty tree or bad ref).
+export def pin-module [
+    ygg_home: string,
+    name: string,
+    target: string
+]: nothing -> record<name: string, kind: string, value: string, head: string> {
+    let clean_target = ($target | str trim)
+    if ($clean_target == "") {
+        error make { msg: "Pin target must not be empty" }
+    }
+    if ($clean_target | str starts-with "-") {
+        error make { msg: $"Invalid ref '($clean_target)': must not start with '-'" }
+    }
+    let info = (resolve-host-module $ygg_home $name)
+    let mod_path = $info.mod_path
+    if not ($mod_path | path join ".git" | path exists) {
+        error make { msg: $"Module '($name)' is not a git repository at '($mod_path)'" }
+    }
+    let r = (checkout-module-ref $mod_path $clean_target "")
+    if $r.status == "error" {
+        error make { msg: $"Failed to pin module '($name)' to '($clean_target)': ($r.message)" }
+    }
+    let is_tag = ((^git -C $mod_path show-ref --verify --quiet $"refs/tags/($clean_target)" | complete).exit_code == 0)
+    let is_branch = (
+        ((^git -C $mod_path show-ref --verify --quiet $"refs/heads/($clean_target)" | complete).exit_code == 0)
+        or ((^git -C $mod_path show-ref --verify --quiet $"refs/remotes/origin/($clean_target)" | complete).exit_code == 0)
+    )
+    let kind = if ($is_tag or $is_branch) { "ref" } else { "rev" }
+    let value = if ($kind == "ref") { $clean_target } else { $r.head }
+
+    let updated_mod = ($info.mod_cfg | reject -o pin ref rev | upsert $kind $value)
+    let updated_mods = ($info.host_cfg.modules | each { |m| if $m.name == $name { $updated_mod } else { $m } })
+    save-host-config $ygg_home ($info.host_cfg | upsert modules $updated_mods)
+
+    { name: $name, kind: $kind, value: $value, head: $r.head }
+}
+
+# Resolve the module's default branch (origin/HEAD, else local main/master; "" if none).
+def resolve-default-branch [mod_path: string]: nothing -> string {
+    let sym = (^git -C $mod_path symbolic-ref --quiet refs/remotes/origin/HEAD | complete)
+    if $sym.exit_code == 0 {
+        let b = ($sym.stdout | str trim | str replace --regex '^refs/remotes/origin/' '')
+        if ($b != "") and (not ($b | str starts-with "-")) {
+            return $b
+        }
+    }
+    for cand in ["main", "master"] {
+        if ((^git -C $mod_path show-ref --verify --quiet $"refs/heads/($cand)" | complete).exit_code == 0) {
+            return $cand
+        }
+    }
+    ""
+}
+
+# Clear pin/ref/rev fields of a module in host.toml (returns which keys were removed).
+# When detached and clean, switches back to the default branch so subsequent `ygg update` succeeds.
+export def unpin-module [
+    ygg_home: string,
+    name: string,
+    --dry-run
+]: nothing -> record<name: string, cleared: list<string>, mod_path: string, branch: string, warning: string> {
+    let info = (resolve-host-module $ygg_home $name)
+    let cleared = (["pin", "ref", "rev"] | where { |k| $k in ($info.mod_cfg | columns) })
+    mut switched_branch = ""
+    mut warning = ""
+    if ($cleared | is-not-empty) and (not $dry_run) {
+        let updated_mod = ($info.mod_cfg | reject -o pin ref rev)
+        let updated_mods = ($info.host_cfg.modules | each { |m| if $m.name == $name { $updated_mod } else { $m } })
+        save-host-config $ygg_home ($info.host_cfg | upsert modules $updated_mods)
+
+        let mod_path = $info.mod_path
+        if ($mod_path | path join ".git" | path exists) {
+            let cur_br = (^git -C $mod_path branch --show-current | complete)
+            if ($cur_br.exit_code == 0) and (($cur_br.stdout | str trim) == "") {
+                let st = (^git -C $mod_path status --porcelain | complete)
+                if ($st.exit_code != 0) or ($st.stdout | str trim | is-not-empty) {
+                    $warning = $"module '($name)' has uncommitted changes; HEAD remains detached"
+                } else {
+                    let branch = (resolve-default-branch $mod_path)
+                    if ($branch == "") {
+                        $warning = $"could not determine default branch for '($name)'; HEAD remains detached"
+                    } else {
+                        let co = (^git -C $mod_path checkout $branch | complete)
+                        if $co.exit_code == 0 {
+                            $switched_branch = $branch
+                        } else {
+                            $warning = $"could not switch '($name)' to default branch '($branch)': ($co.stderr | str trim)"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    { name: $name, cleared: $cleared, mod_path: $info.mod_path, branch: $switched_branch, warning: $warning }
+}
+
+# List tags of a git module sorted newest-first by version (fetches tags when remotes exist; read-only).
+export def list-module-versions [
+    ygg_home: string,
+    name: string
+]: nothing -> record<module: string, current_head: string, pinned_ref: string, pinned_rev: string, pin: bool, warning: string, versions: list<record>> {
+    let info = (resolve-host-module $ygg_home $name)
+    let mod_path = $info.mod_path
+    if not ($mod_path | path join ".git" | path exists) {
+        error make { msg: $"Module '($name)' is not a git repository at '($mod_path)'" }
+    }
+
+    mut warning = ""
+    let remotes = (^git -C $mod_path remote | complete).stdout | str trim
+    if ($remotes != "") {
+        # Read-only query: no --progress / --label (AGENTS.md §2.1)
+        let fetch = (run-with-timeout ["git" "-C" $mod_path "fetch" "--tags"] $GIT_NET_TIMEOUT_SEC)
+        if $fetch.exit_code != 0 {
+            $warning = $"git fetch --tags failed: ($fetch.stderr | str trim)"
+        }
+    }
+
+    let head = (^git -C $mod_path rev-parse HEAD | complete).stdout | str trim
+    let pin_ref = ($info.mod_cfg.ref? | default "")
+    let pin_rev = ($info.mod_cfg.rev? | default "")
+    let pin_flag = (($info.mod_cfg.pin? | default false) == true)
+
+    let fmt = "%(refname:short)%09%(if)%(*objectname:short)%(then)%(*objectname:short)%(else)%(objectname:short)%(end)%09%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)%09%(creatordate:short)"
+    let tag_res = (^git -C $mod_path for-each-ref --sort=-v:refname $"--format=($fmt)" refs/tags | complete)
+    if $tag_res.exit_code != 0 {
+        error make { msg: $"Failed to list tags for module '($name)': ($tag_res.stderr | str trim)" }
+    }
+
+    let versions = ($tag_res.stdout
+        | lines
+        | where { |l| ($l | str trim) != "" }
+        | each { |line|
+            let parts = ($line | split row "\t")
+            let tag = ($parts | get -o 0 | default "")
+            let short_commit = ($parts | get -o 1 | default "")
+            let full_commit = ($parts | get -o 2 | default "")
+            let date = ($parts | get -o 3 | default "")
+            {
+                tag: $tag,
+                commit: $short_commit,
+                full_commit: $full_commit,
+                date: $date,
+                current: (($head != "") and ($full_commit == $head)),
+                pinned: (($pin_ref == $tag) or (($pin_rev != "") and ($full_commit | str starts-with $pin_rev)))
+            }
+        })
+
+    {
+        module: $name,
+        current_head: $head,
+        pinned_ref: $pin_ref,
+        pinned_rev: $pin_rev,
+        pin: $pin_flag,
+        warning: $warning,
+        versions: $versions
+    }
+}
+
+# Build lock data record ({ version: 1, modules: [...] }) from plan or host.toml module entries
+def build-ygg-lock-data [ygg_home: string, modules: list<record>]: nothing -> record {
     mut locked_mods = []
 
-    for mod in $plan_mods {
-        let mod_name = $mod.name
-        let mod_dir = if ($mod.dir? != null) and ($mod.dir != "") {
-            $mod.dir
+    for mod in $modules {
+        let mod_name = ($mod.name? | default "")
+        if $mod_name == "" {
+            continue
+        }
+        let custom_dir = ($mod.dir? | default ($mod.path? | default ""))
+        let mod_dir = if ($custom_dir != "") {
+            $custom_dir
         } else {
             ($ygg_home | path join "modules" $mod_name)
         }
 
-        let git_dir = ($mod_dir | path join ".git")
-        if not ($git_dir | path exists) {
+        if not ($mod_dir | path join ".git" | path exists) {
             continue
         }
 
@@ -688,10 +862,222 @@ export def generate-ygg-lock [ygg_home: string, plan: record]: nothing -> record
         })
     }
 
-    let lock_data = {
+    {
         version: 1,
         modules: ($locked_mods | sort-by name)
     }
+}
+
+# Capture current HEAD commits of all registered Git modules (for pre-update lock snapshots)
+export def capture-lock-snapshot-data [ygg_home: string]: nothing -> record {
+    let host_cfg = (try { load-host-config $ygg_home } catch { { modules: [] } })
+    build-ygg-lock-data $ygg_home ($host_cfg.modules? | default [])
+}
+
+# Return lockfile snapshot entries under .state/lock-history/, newest first
+def lock-history-files [ygg_home: string]: nothing -> list<record> {
+    let hist_dir = ($ygg_home | path join ".state" "lock-history")
+    if (($hist_dir | path type) != "dir") {
+        return []
+    }
+    try {
+        ls $hist_dir | where { |f| ($f.type == "file") and ($f.name | str ends-with ".toml") } | sort-by name --reverse
+    } catch { [] }
+}
+
+# Persist a lock snapshot under .state/lock-history/ and prune snapshots older than max_count
+export def save-lock-snapshot [
+    ygg_home: string,
+    lock_data: record,
+    --max-count: int = 20
+]: nothing -> string {
+    if (($lock_data.modules? | default []) | is-empty) {
+        return ""
+    }
+    let hist_dir = ($ygg_home | path join ".state" "lock-history")
+    if not ($hist_dir | path exists) {
+        mkdir $hist_dir
+    }
+    let base_id = (new-backup-id)
+    mut snap_path = ($hist_dir | path join $"($base_id).toml")
+    mut suffix = 1
+    while (($snap_path | path type) != null) {
+        $snap_path = ($hist_dir | path join $"($base_id)_($suffix).toml")
+        $suffix += 1
+    }
+    let content = $"# ygg.lock snapshot — generated automatically before ygg update\n\n($lock_data | to toml)"
+    atomic-save $snap_path $content
+
+    if $max_count > 0 {
+        let files = (lock-history-files $ygg_home)
+        if ($files | length) > $max_count {
+            for old in ($files | skip $max_count) {
+                rm -f $old.name
+            }
+        }
+    }
+    $snap_path
+}
+
+# List saved lockfile snapshots newest-first ({ id, path, modules })
+export def list-lock-snapshots [ygg_home: string]: nothing -> list<record> {
+    lock-history-files $ygg_home | each { |f|
+        let id = ($f.name | path basename | str replace --regex '\.toml$' '')
+        let parsed = (try { open --raw $f.name | from toml } catch { { modules: [] } })
+        {
+            id: $id,
+            path: $f.name,
+            modules: ($parsed.modules? | default ($parsed.module? | default []))
+        }
+    }
+}
+
+# Roll back all registered modules (or a single module) to commits recorded in the newest
+# .state/lock-history/ snapshot. Validates clean trees and commit existence before mutating.
+export def rollback-modules [
+    ygg_home: string,
+    --module: string = "",
+    --dry-run
+]: nothing -> record<snapshot_id: string, rolled_back: list<record>, skipped: list<string>, warnings: list<string>> {
+    let snapshots = (list-lock-snapshots $ygg_home)
+    if ($snapshots | is-empty) {
+        error make { msg: "No lockfile snapshot history found in '.state/lock-history'. Run 'ygg update' first." }
+    }
+    let snap = ($snapshots | first)
+    let snap_mods = $snap.modules
+    let host_cfg = (load-host-config $ygg_home)
+    let host_mods = ($host_cfg.modules? | default [])
+
+    let targets = if ($module != "") {
+        let entry = ($snap_mods | where name == $module | get -o 0)
+        if ($entry == null) {
+            error make { msg: $"Module '($module)' not found in latest lock snapshot '($snap.id)'" }
+        }
+        [$entry]
+    } else {
+        $snap_mods
+    }
+
+    mut warnings = []
+    mut skipped = []
+    mut plan_ops = []
+
+    for entry in $targets {
+        let name = ($entry.name? | default "")
+        let target_commit = ($entry.commit? | default "" | str trim)
+        if ($name == "") {
+            continue
+        }
+        let mod_cfg = ($host_mods | where name == $name | get -o 0)
+        if ($mod_cfg == null) {
+            if ($module != "") {
+                error make { msg: $"Module '($name)' is not registered in host.toml" }
+            }
+            $warnings = ($warnings | append $"skipping '($name)' from snapshot \(not registered in host.toml\)")
+            continue
+        }
+        let custom = ($mod_cfg.path? | default "")
+        let mod_path = if ($custom != "") { $custom } else { ($ygg_home | path join "modules" $name) }
+        if (is-link-or-junction $mod_path) {
+            if ($module == "") {
+                $warnings = ($warnings | append $"skipping '($name)' \(local link/junction dev module\)")
+                continue
+            }
+            $warnings = ($warnings | append $"module '($name)' is a local link/junction dev module")
+        }
+        if not ($mod_path | path join ".git" | path exists) {
+            if ($module != "") {
+                error make { msg: $"Module '($name)' is not a git repository at '($mod_path)'" }
+            }
+            $warnings = ($warnings | append $"skipping '($name)' \(not a git repository at '($mod_path)'\)")
+            continue
+        }
+        if ($target_commit == "") or ($target_commit | str starts-with "-") {
+            error make { msg: $"Invalid commit '($target_commit)' for module '($name)' in snapshot '($snap.id)'" }
+        }
+        let dirty = (^git -C $mod_path status --porcelain | complete)
+        if ($dirty.exit_code != 0) or ($dirty.stdout | str trim | is-not-empty) {
+            error make { msg: $"Cannot rollback module '($name)': directory has uncommitted changes in '($mod_path)'" }
+        }
+        let exists_res = (^git -C $mod_path cat-file -e $"($target_commit)^{commit}" | complete)
+        if $exists_res.exit_code != 0 {
+            error make { msg: $"Cannot rollback module '($name)': commit '($target_commit)' not found in '($mod_path)'" }
+        }
+        let head = (^git -C $mod_path rev-parse HEAD | complete).stdout | str trim
+        if $head == $target_commit {
+            $skipped = ($skipped | append $name)
+            continue
+        }
+        let has_pin = (
+            (($mod_cfg.pin? | default false) == true)
+            or (($mod_cfg.ref? | default "") != "")
+            or (($mod_cfg.rev? | default "") != "")
+        )
+        if $has_pin {
+            $warnings = ($warnings | append $"module '($name)' still has a pin in host.toml; the next 'ygg update' will move HEAD back to it")
+        }
+        let branch_before = (^git -C $mod_path branch --show-current | complete).stdout | str trim
+        let default_branch = (resolve-default-branch $mod_path)
+        let matches_origin_tip = (
+            (not $has_pin)
+            and ($default_branch != "")
+            and (((^git -C $mod_path rev-parse --verify --quiet $"refs/remotes/origin/($default_branch)" | complete).stdout | str trim) == $target_commit)
+        )
+        let checkout_branch = if $matches_origin_tip { $default_branch } else { "" }
+        $plan_ops = ($plan_ops | append {
+            name: $name,
+            mod_path: $mod_path,
+            from: $head,
+            to: $target_commit,
+            branch_before: $branch_before,
+            checkout_branch: $checkout_branch
+        })
+    }
+
+    if $dry_run {
+        return {
+            snapshot_id: $snap.id,
+            rolled_back: ($plan_ops | select name from to),
+            skipped: $skipped,
+            warnings: $warnings
+        }
+    }
+
+    mut done = []
+    for op in $plan_ops {
+        let res = if ($op.checkout_branch != "") {
+            ^git -C $op.mod_path checkout $op.checkout_branch | complete
+        } else {
+            ^git -C $op.mod_path checkout --detach $op.to | complete
+        }
+        if $res.exit_code != 0 {
+            # Best-effort restore previously moved modules so rollback stays consistent
+            for prev in $done {
+                if ($prev.branch_before != "") {
+                    ^git -C $prev.mod_path checkout $prev.branch_before | complete | ignore
+                } else {
+                    ^git -C $prev.mod_path checkout --detach $prev.from | complete | ignore
+                }
+            }
+            error make { msg: $"Failed to rollback module '($op.name)' to '($op.to)': ($res.stderr | str trim)" }
+        }
+        if ($op.checkout_branch == "") {
+            $warnings = ($warnings | append $"module '($op.name)' rolled back to detached HEAD; run 'ygg unpin ($op.name)' or switch to a branch before 'ygg update'")
+        }
+        $done = ($done | append $op)
+    }
+
+    {
+        snapshot_id: $snap.id,
+        rolled_back: ($done | select name from to),
+        skipped: $skipped,
+        warnings: $warnings
+    }
+}
+
+# Generate or update ygg.lock fixing exact commits of all Git modules in plan (RFC-032)
+export def generate-ygg-lock [ygg_home: string, plan: record]: nothing -> record {
+    let lock_data = (build-ygg-lock-data $ygg_home ($plan.modules? | default []))
 
     let lock_file = ($ygg_home | path join "ygg.lock")
     let content = $"# ygg.lock — generated automatically, do not edit\n\n($lock_data | to toml)"
