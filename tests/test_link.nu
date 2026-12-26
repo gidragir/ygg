@@ -5,7 +5,7 @@ use std/assert
 use ../src/state.nu *
 use ../src/manifest.nu *
 use ../src/link.nu *
-use helpers.nu [with-temp-ygg, stat-inode, safe-glob, test-link-dir, test-dangling-link]
+use helpers.nu [with-temp-ygg, stat-inode, safe-glob, test-link-dir, test-dangling-link, write-mock-cli]
 
 export def test_glob_shared_dir_and_ownership_conflict [] {
     with-temp-ygg { |home|
@@ -941,7 +941,7 @@ export def test_compute_link_ops_and_prune_first_on_dir_to_glob_transition [] {
         let ops0 = (compute-link-ops $home (resolve-link-targets $p0 --sandbox $sb) --sandbox $sb)
         assert equal ($ops0 | get op) ["LINK"]
         assert equal ($ops0 | first | get dest) $dest
-        assert equal ($ops0 | columns | sort) ([op dest src module key detail] | sort)
+        assert equal ($ops0 | columns | sort) ([op dest src module key detail src_hash dest_hash] | sort)
 
         apply-links $home $p0 --sandbox $sb | ignore
         assert (is-link-or-junction $dest)
@@ -1431,5 +1431,109 @@ export def test_probe_locked_targets_recovers_orphaned_probe [] {
             assert equal (open --raw ($d | path join "data.txt")) "important"
             assert equal (open --raw ($probe | path join "data.txt")) "stale"
         }
+    }
+}
+
+# regression: #56
+export def test_compute_link_ops_exposes_hashes_and_apply_links_reuses_precomputed [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        let m = ($home | path join "modules" "app")
+        mkdir $m
+        "hello-content\n" | save -f ($m | path join "app.conf")
+        "save-content\n" | save -f ($m | path join "prefs.json")
+        'name = "app"
+os = ["linux", "windows", "macos"]
+[links]
+"app.conf" = "~/.config/app/app.conf"
+[save]
+"prefs.json" = "~/.config/app/prefs.json"' | save -f ($m | path join "ygg.toml")
+        "[[modules]]\nname = \"app\"\n" | save -f ($home | path join "host.toml")
+
+        with-env { YGG_HOST_OS_OVERRIDE: "windows" } {
+            let plan = (resolve-effective-plan $home)
+            let resolved = (resolve-link-targets $plan --sandbox $sb)
+            let ops = (compute-link-ops $home $resolved --sandbox $sb)
+            let app_row = ($ops | where { |o| ($o.dest | path basename) == "app.conf" } | first)
+            let save_row = ($ops | where { |o| ($o.dest | path basename) == "prefs.json" } | first)
+            assert equal $app_row.src_hash ("hello-content\n" | hash sha256)
+            assert equal $app_row.dest_hash ""
+            assert equal $save_row.src_hash ("save-content\n" | hash sha256)
+            assert equal $save_row.dest_hash ""
+
+            let r = (apply-links $home $plan --sandbox $sb --resolved $resolved --ops $ops --skip-preflight)
+            assert equal ($r.failed | length) 0
+            let copies = (load-state $home).copies
+            assert equal ($copies | get ($sb | path join ".config" "app" "app.conf")).last_synced_hash $app_row.src_hash
+            assert equal ($copies | get ($sb | path join ".config" "app" "prefs.json")).last_synced_hash $save_row.src_hash
+
+            # Second pass: both src_hash and dest_hash are populated and match
+            let ops2 = (compute-link-ops $home $resolved --sandbox $sb)
+            assert ($ops2 | all { |o| ($o.op == "OK") and ($o.src_hash != "") and ($o.src_hash == $o.dest_hash) })
+        }
+    }
+}
+
+# regression: #56
+export def test_apply_links_noop_preserves_existing_cmd_shim [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        let m = ($home | path join "modules" "tools")
+        mkdir ($m | path join "bin")
+        "print 'hi'\n" | save -f ($m | path join "bin" "hello.nu")
+        'name = "tools"
+os = ["linux", "windows", "macos"]
+[links]
+"bin/hello.nu" = "~/.local/bin/hello.nu"' | save -f ($m | path join "ygg.toml")
+        "[[modules]]\nname = \"tools\"\n" | save -f ($home | path join "host.toml")
+
+        let shim = ($sb | path join ".local" "bin" "hello.cmd")
+        with-env { YGG_HOST_OS_OVERRIDE: "windows" } {
+            let plan = (resolve-effective-plan $home)
+            apply-links $home $plan --sandbox $sb | ignore
+            assert (($shim | path type) == "file")
+            let marker = "@echo off\r\nsetlocal\r\nrem sentinel-no-rewrite\r\n"
+            $marker | save -f $shim
+
+            # No-op apply (op == "OK") must keep existing .cmd shim with setlocal untouched AND keep cmd_shim in state
+            apply-links $home $plan --sandbox $sb | ignore
+            assert equal (open --raw $shim) $marker
+            let dest = ($sb | path join ".local" "bin" "hello.nu")
+            assert equal ((load-state $home).links | get $dest).cmd_shim $shim
+
+            # Legacy shim without setlocal must be migrated once even on op == "OK"
+            "@echo off\r\nrem legacy\r\n" | save -f $shim
+            apply-links $home $plan --sandbox $sb | ignore
+            assert (open --raw $shim | str contains "setlocal")
+        }
+    }
+}
+
+# regression: #56
+export def test_link_target_matches_fast_path_without_powershell [] {
+    with-temp-ygg { |home|
+        let src = ($home | path join "src_dir")
+        let dest = ($home | path join "dest_link")
+        mkdir $src
+        test-link-dir $src $dest
+
+        let bin_dir = ($home | path join "mock-bin")
+        let log_file = ($home | path join "ps.log")
+        let sh_body = "echo called >> \"$YGG_MOCK_PS_LOG\"\nexit 1"
+        let cmd_body = "echo called>>\"%YGG_MOCK_PS_LOG%\"\r\nexit /b 1"
+        write-mock-cli $bin_dir "powershell" $sh_body $cmd_body
+        write-mock-cli $bin_dir "powershell.exe" $sh_body $cmd_body
+        let src_dir = ($env.FILE_PWD | path join ".." "src" | path expand)
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+        let sub_path = ($env | get $path_key | prepend $bin_dir | str join (char esep))
+        let script = (
+            "use link.nu [link-target-matches]; "
+            + $"link-target-matches '($dest | str replace --all "'" "''")' '($src | str replace --all "'" "''")' | to json --raw"
+        )
+        let env_map = ({ YGG_MOCK_PS_LOG: $log_file } | insert $path_key $sub_path)
+        let r = (with-env $env_map { ^($nu.current-exe) -I $src_dir -c $script | complete })
+        assert equal $r.exit_code 0 $"child failed: ($r.stderr)"
+        assert equal ($r.stdout | from json) true
+        assert (not ($log_file | path exists)) "link-target-matches must not spawn powershell when path expand matches"
     }
 }

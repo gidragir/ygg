@@ -576,3 +576,67 @@ export def test_acquire_host_lock_reports_hard_link_failure [] {
         assert (not ($err | str contains "stale lock")) $"Should not blame stale lock: ($err)"
     }
 }
+
+# regression: #56
+export def test_save_state_noop_and_journal_bak_snapshot [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let bak = ($home | path join ".state" "state.json.bak")
+        let s1 = { links: {}, copies: {}, hashes: { a: "1" }, packages: {}, acks: {}, containers: [] }
+        save-state $home $s1
+        assert (not ($bak | path exists))
+        # Saving identical state must be a no-op and must not create state.json.bak
+        save-state $home $s1
+        assert (not ($bak | path exists))
+
+        # Starting a journal snapshots state.json.bak once before mutations
+        begin-journal-transaction $home { modules: [] } | ignore
+        assert ($bak | path exists)
+        assert equal (open --raw $bak | from json).hashes.a "1"
+
+        # Multiple phase saves during the active journal must NOT overwrite state.json.bak
+        save-state $home ($s1 | upsert hashes { a: "2" })
+        save-state $home ($s1 | upsert hashes { a: "3" })
+        assert equal (open --raw $bak | from json).hashes.a "1"
+
+        # After commit, standalone save-state resumes rotating state.json.bak
+        commit-journal-transaction $home
+        save-state $home ($s1 | upsert hashes { a: "4" })
+        assert equal (open --raw $bak | from json).hashes.a "3"
+    }
+}
+
+# regression: #56
+export def test_journal_restricts_once_and_skips_record_step_icacls [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let log_file = ($home | path join "restrict.log")
+        let count_calls = { ||
+            if ($log_file | path exists) {
+                open --raw $log_file | lines | where { |l| ($l | str trim) != "" } | length
+            } else {
+                0
+            }
+        }
+        with-env { YGG_HOST_OS_OVERRIDE: "windows", YGG_MOCK_ICACLS_LOG: $log_file } {
+            begin-journal-transaction $home { modules: [] } | ignore
+            assert equal (do $count_calls) 1 "expected 1 restrict-file-access call in begin-journal-transaction"
+            record-journal-step $home "packages" "IN_PROGRESS"
+            record-journal-step $home "packages" "COMMITTED"
+            record-journal-step $home "links" "IN_PROGRESS"
+            assert equal (do $count_calls) 1 "expected 0 restrict-file-access calls in record-journal-step"
+            fail-journal-transaction $home "boom"
+            assert equal (do $count_calls) 2 "expected 1 restrict-file-access call in fail-journal-transaction"
+        }
+    }
+}
+
+# regression: #56
+export def test_resolve_documents_dir_uses_env_cache [] {
+    with-temp-ygg { |home|
+        let docs = ($home | path join "CustomDocs")
+        with-env { YGG_DOCUMENTS_DIR: $docs } {
+            assert equal (resolve-documents-dir) $docs
+        }
+    }
+}

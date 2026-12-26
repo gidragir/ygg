@@ -193,6 +193,8 @@ def "main add" [
             return
         }
 
+        # Pre-validate against staged clone before registration because register-staged-module moves
+        # `.state/tmp/clone-XXXX` to `modules/<name>` and may check out a pinned ref/rev.
         try {
             let plan = (resolve-effective-plan $ygg_home --extra-modules $extra)
             let resolved = (resolve-link-targets $plan --sandbox=$effective_sandbox)
@@ -444,7 +446,13 @@ def apply-plan [
     }
 
     let plan = (apply-container-overrides (resolve-effective-plan $ygg_home --extra-modules $extra_modules) $containers_enable $containers_disable)
+    let docs_env = if ($nu.os-info.family == "windows") and ($effective_sandbox == "") and (($env.YGG_DOCUMENTS_DIR? | default "") == "") and (($plan | to json --raw) | str contains "$DOCUMENTS") {
+        { YGG_DOCUMENTS_DIR: (resolve-documents-dir) }
+    } else {
+        {}
+    }
 
+    with-env $docs_env {
     if $locked {
         let lock_errors = (verify-ygg-lock $ygg_home $plan)
         if ($lock_errors | is-not-empty) {
@@ -460,19 +468,31 @@ def apply-plan [
     }
 
     # 0. Pre-flight barrier (RFC-020): before package managers and before any link change.
-    # On a real run the shadowing warning is printed later by apply-links.
+    # Result is reused by apply-links (--resolved/--ops/--skip-preflight) so planning and hashing run once (ADR-04);
+    # assumes package installation does not mutate existing link targets.
     let resolved = (resolve-link-targets $plan --sandbox=$effective_sandbox)
-    let ops = (compute-link-ops $ygg_home $resolved --force=$force --sandbox=$effective_sandbox)
+    let initial_ops = (compute-link-ops $ygg_home $resolved --force=$force --sandbox=$effective_sandbox)
     if not $dry_run { progress-step "preflight" "checking plan" }
-    let problems = (preflight-check $ygg_home $plan $resolved $ops --force=$force --quiet=(not $dry_run) --sandbox=$effective_sandbox)
+    let problems = (preflight-check $ygg_home $plan $resolved $initial_ops --force=$force --sandbox=$effective_sandbox)
     if ($problems | is-not-empty) {
         error make { msg: (format-preflight-errors $problems) }
     }
-    if not $dry_run {
-        let locked = (probe-locked-targets $ops)
+    let ops = if not $dry_run {
+        let had_orphan_probes = ($initial_ops | any { |o|
+            let clean = (($o.dest? | default "") | str replace --regex '(?<=[^:/\\])[/\\]+$' '')
+            ($clean != "") and (not ($clean | str contains "*")) and (not ($clean | str contains "?")) and (($clean + ".ygg-probe" | path type) != null)
+        })
+        let locked = (probe-locked-targets $initial_ops)
         if ($locked | is-not-empty) {
             error make { msg: (format-preflight-errors $locked) }
         }
+        if $had_orphan_probes {
+            compute-link-ops $ygg_home $resolved --force=$force --sandbox=$effective_sandbox
+        } else {
+            $initial_ops
+        }
+    } else {
+        $initial_ops
     }
 
     let mod_count = ($plan_mods | length)
@@ -585,7 +605,7 @@ def apply-plan [
         # 3. Deploy links and file copies (PRUNE first; per-link failures are collected)
         record-journal-step $ygg_home "links" "IN_PROGRESS"
         progress-step "links" "applying symlinks and copies"
-        let link_res = (apply-links $ygg_home $plan --force=$force --sandbox=$effective_sandbox)
+        let link_res = (apply-links $ygg_home $plan --force=$force --sandbox=$effective_sandbox --resolved $resolved --ops $ops --skip-preflight)
         if ($link_res.failed | is-not-empty) {
             record-journal-step $ygg_home "links" "FAILED"
         } else {
@@ -709,6 +729,7 @@ def apply-plan [
         fail-journal-transaction $ygg_home ($e.msg? | default ($e | to text))
         print-backup-summary $ygg_home $run_backup_id
         error make $e
+    }
     }
     }
 }
@@ -908,50 +929,77 @@ def "main doctor" [
     let effective_sandbox = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
     assert-sandbox-home $effective_sandbox
     let ygg_home = (get-ygg-home)
-    mut report = (run-doctor $ygg_home --sandbox=$effective_sandbox)
-
+    let is_fixable = { |r| ($r.check in ["perm", "state_orphan"]) or (($r.check == "orphan_link") and ($r.owned? | default false)) }
+    mut report = []
     mut fixed_findings = []
-    if $fix {
-        let fixable = ($report | where { |r| ($r.check in ["perm", "state_orphan"]) or (($r.check == "orphan_link") and ($r.owned? | default false)) })
-        if ($fixable | is-not-empty) {
-            let confirmed = if $yes {
-                true
-            } else {
-                if not $json {
-                    print $"Doctor --fix: found (($fixable | length)) fixable finding\(s\)."
-                }
-                let answer = (try { input "Apply automatic fixes? [y/N]: " } catch { "n" })
-                ($answer | str trim | str lowercase) in ["y", "yes"]
-            }
-            if $confirmed {
-                let lock_file = (acquire-host-lock $ygg_home "doctor-fix")
-                try {
-                    # Re-audit under the lock so that the fix sees the current state
-                    let fresh = (run-doctor $ygg_home --sandbox=$effective_sandbox)
-                    $fixed_findings = (doctor-fix $ygg_home ($fresh | where { |r| ($r.check in ["perm", "state_orphan"]) or (($r.check == "orphan_link") and ($r.owned? | default false)) }) --sandbox=$effective_sandbox)
-                    $report = (run-doctor $ygg_home --sandbox=$effective_sandbox)
-                } catch { |e|
-                    release-host-lock $lock_file
-                    error make { msg: $e.msg }
-                }
-                release-host-lock $lock_file
-            } else if not $json {
-                print "Doctor --fix aborted by user."
-            }
-        }
-    }
-
     mut acknowledged = []
-    if $ack_shadow {
-        let lock_file = (acquire-host-lock $ygg_home "doctor-ack")
+
+    if ($fix and $yes) or ($ack_shadow and (not $fix)) {
+        # Non-interactive mutating path: acquire lock up front so run-doctor executes once under the lock.
+        let lock_cmd = if $fix { "doctor-fix" } else { "doctor-ack" }
+        let lock_file = (acquire-host-lock $ygg_home $lock_cmd)
         try {
-            $acknowledged = (ack-shadow $ygg_home (run-doctor $ygg_home --sandbox=$effective_sandbox))
             $report = (run-doctor $ygg_home --sandbox=$effective_sandbox)
+            if $fix {
+                let fixable = ($report | where $is_fixable)
+                if ($fixable | is-not-empty) {
+                    $fixed_findings = (doctor-fix $ygg_home $fixable --sandbox=$effective_sandbox)
+                    if ($fixed_findings | where status == "fixed" | is-not-empty) {
+                        $report = (run-doctor $ygg_home --sandbox=$effective_sandbox)
+                    }
+                }
+            }
+            if $ack_shadow {
+                $acknowledged = (ack-shadow $ygg_home $report)
+                if ($acknowledged | is-not-empty) {
+                    $report = (run-doctor $ygg_home --sandbox=$effective_sandbox)
+                }
+            }
         } catch { |e|
             release-host-lock $lock_file
             error make { msg: $e.msg }
         }
         release-host-lock $lock_file
+    } else {
+        $report = (run-doctor $ygg_home --sandbox=$effective_sandbox)
+        mut confirmed_fix = false
+        if $fix {
+            let fixable = ($report | where $is_fixable)
+            if ($fixable | is-not-empty) {
+                if not $json {
+                    print $"Doctor --fix: found (($fixable | length)) fixable finding\(s\)."
+                }
+                let answer = (try { input "Apply automatic fixes? [y/N]: " } catch { "n" })
+                $confirmed_fix = (($answer | str trim | str lowercase) in ["y", "yes"])
+                if (not $confirmed_fix) and (not $json) {
+                    print "Doctor --fix aborted by user."
+                }
+            }
+        }
+        if $confirmed_fix or $ack_shadow {
+            let lock_cmd = if $confirmed_fix { "doctor-fix" } else { "doctor-ack" }
+            let lock_file = (acquire-host-lock $ygg_home $lock_cmd)
+            try {
+                let fresh = (run-doctor $ygg_home --sandbox=$effective_sandbox)
+                $report = $fresh
+                if $confirmed_fix {
+                    $fixed_findings = (doctor-fix $ygg_home ($fresh | where $is_fixable) --sandbox=$effective_sandbox)
+                    if ($fixed_findings | where status == "fixed" | is-not-empty) {
+                        $report = (run-doctor $ygg_home --sandbox=$effective_sandbox)
+                    }
+                }
+                if $ack_shadow {
+                    $acknowledged = (ack-shadow $ygg_home $report)
+                    if ($acknowledged | is-not-empty) {
+                        $report = (run-doctor $ygg_home --sandbox=$effective_sandbox)
+                    }
+                }
+            } catch { |e|
+                release-host-lock $lock_file
+                error make { msg: $e.msg }
+            }
+            release-host-lock $lock_file
+        }
     }
 
     let errors = ($report | where { |r| $r.severity == "error" } | length)

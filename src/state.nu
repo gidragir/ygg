@@ -62,17 +62,27 @@ export def load-state [ygg_home: string]: nothing -> record {
     }
 }
 
-# Atomically save state to .state/state.json
+# Atomically save state to .state/state.json (no-op when unchanged; state.json.bak is managed once per journal transaction)
 export def save-state [ygg_home: string, state: record]: nothing -> nothing {
     let state_dir = ($ygg_home | path join ".state")
     if not ($state_dir | path exists) {
         mkdir $state_dir
     }
     let state_file = ($state_dir | path join "state.json")
-    if ($state_file | path exists) {
+    let serialized = ($state | to json --indent 2)
+    let has_existing = (($state_file | path type) == "file")
+    if $has_existing {
+        let current = (try { open --raw $state_file } catch { null })
+        if ($current != null) and (($current | str trim) == ($serialized | str trim)) {
+            return
+        }
+    }
+    # During a journal transaction, state.json.bak is snapshotted once in begin-journal-transaction (ADR-01).
+    let journal_active = (($state_dir | path join "journal.json" | path type) == "file")
+    if $has_existing and (not $journal_active) {
         cp -f $state_file ($state_dir | path join "state.json.bak")
     }
-    atomic-save $state_file ($state | to json --indent 2)
+    atomic-save $state_file $serialized
 }
 
 # Physical filesystem strategy (RFC-006): 3-way copies for files, junctions for directories, ACL
@@ -171,9 +181,44 @@ def is-path-under [path: string, base: string]: nothing -> bool {
     ($p_norm == $b_clean) or ($p_norm | str starts-with $"($b_clean)($sep)")
 }
 
+# Resolve the user's Documents folder (honoring Windows MyDocuments redirection), honoring YGG_DOCUMENTS_DIR cache.
+export def resolve-documents-dir []: nothing -> string {
+    let cached = ($env.YGG_DOCUMENTS_DIR? | default "")
+    if ($cached != "") {
+        return $cached
+    }
+    if ($nu.os-info.family == "windows") {
+        let pwsh_res = if (which pwsh | is-not-empty) {
+            try { ^pwsh -NoProfile -NonInteractive -Command "[Environment]::GetFolderPath('MyDocuments')" | complete } catch { { exit_code: 1, stdout: "" } }
+        } else if (which powershell.exe | is-not-empty) {
+            try {
+                do {
+                    hide-env -i PSModulePath
+                    ^powershell.exe -NoProfile -NonInteractive -Command "[Environment]::GetFolderPath('MyDocuments')" | complete
+                }
+            } catch { { exit_code: 1, stdout: "" } }
+        } else if (which powershell | is-not-empty) {
+            try {
+                do {
+                    hide-env -i PSModulePath
+                    ^powershell -NoProfile -NonInteractive -Command "[Environment]::GetFolderPath('MyDocuments')" | complete
+                }
+            } catch { { exit_code: 1, stdout: "" } }
+        } else {
+            { exit_code: 1, stdout: "" }
+        }
+        let resolved = ($pwsh_res.stdout | str trim)
+        if ($pwsh_res.exit_code == 0) and ($resolved != "") {
+            return $resolved
+        }
+    }
+    (("~" | path expand) | path join "Documents")
+}
+
 # Expand target paths with support for ~, $APPDATA, $LOCALAPPDATA, $DOCUMENTS
-# and full re-rooting inside sandbox when specified or YGG_SANDBOX is set
-export def expand-target-path [raw_path: string, --sandbox: string = ""]: nothing -> string {
+# and full re-rooting inside sandbox when specified or YGG_SANDBOX is set.
+# Marked `--env` so Windows $DOCUMENTS lookup is cached in $env.YGG_DOCUMENTS_DIR across sequential calls.
+export def --env expand-target-path [raw_path: string, --sandbox: string = ""]: nothing -> string {
     let sb = if ($sandbox != "") {
         $sandbox
     } else {
@@ -228,14 +273,9 @@ export def expand-target-path [raw_path: string, --sandbox: string = ""]: nothin
         let base = if ($sb != "") {
             ($sb | path join "Documents")
         } else if ($nu.os-info.family == "windows") {
-            let pwsh_res = (try { ^pwsh -NoProfile -Command "[Environment]::GetFolderPath('MyDocuments')" | complete } catch {
-                try { ^powershell -NoProfile -Command "[Environment]::GetFolderPath('MyDocuments')" | complete } catch { { exit_code: 1, stdout: "" } }
-            })
-            if ($pwsh_res.exit_code == 0) and (($pwsh_res.stdout | str trim) != "") {
-                ($pwsh_res.stdout | str trim)
-            } else {
-                (("~" | path expand) | path join "Documents")
-            }
+            let dir = (resolve-documents-dir)
+            $env.YGG_DOCUMENTS_DIR = $dir
+            $dir
         } else {
             (("~" | path expand) | path join "Documents")
         }
@@ -403,6 +443,11 @@ export def to-win32-path [p: string]: nothing -> string {
 
 # Restrict file permissions to current user only (0600 on Unix, inheritance reset & owner:F on Windows) (RFC-049)
 export def restrict-file-access [path: string]: nothing -> bool {
+    let mock_log = ($env.YGG_MOCK_ICACLS_LOG? | default "")
+    if ($mock_log != "") {
+        $"restrict:($path)\n" | save -a $mock_log
+        return true
+    }
     let is_windows = (fs-windows)
     if $is_windows {
         let cmd = if (which icacls.exe | is-not-empty) {
@@ -641,6 +686,11 @@ export const APPLY_STEPS = ["prune_packages", "packages", "links", "env", "setup
 export def begin-journal-transaction [ygg_home: string, plan: record, command: string = "apply"]: nothing -> string {
     ensure-ygg-dirs $ygg_home
     let state_dir = ($ygg_home | path join ".state")
+    # Snapshot pre-transaction state.json.bak once before any mutation (ADR-01).
+    let state_file = ($state_dir | path join "state.json")
+    if (($state_file | path type) == "file") {
+        cp -f $state_file ($state_dir | path join "state.json.bak")
+    }
     let journal_file = ($state_dir | path join "journal.json")
     let plan_str = ($plan | to json)
     let plan_hash = ($plan_str | hash sha256)
@@ -660,7 +710,8 @@ export def begin-journal-transaction [ygg_home: string, plan: record, command: s
     $journal_file
 }
 
-# Atomically update step status in transaction journal (RFC-043)
+# Atomically update step status in transaction journal (RFC-043).
+# Does not invoke restrict-file-access on step transitions to avoid 2x icacls spawns per step on Windows (ADR-04).
 export def record-journal-step [ygg_home: string, step_name: string, status: string]: nothing -> nothing {
     let state_dir = ($ygg_home | path join ".state")
     let journal_file = ($state_dir | path join "journal.json")
@@ -674,7 +725,13 @@ export def record-journal-step [ygg_home: string, step_name: string, status: str
     let steps = ($loaded.steps? | default {})
     let updated_steps = ($steps | upsert $step_name $status)
     let updated_payload = ($loaded | upsert steps $updated_steps)
-    atomic-save $journal_file ($updated_payload | to json --indent 2) --private
+    let serialized = ($updated_payload | to json --indent 2)
+    if (fs-windows) and ($journal_file | path exists) {
+        # Write in-place to preserve the restricted DACL created by begin-journal-transaction with 0 icacls spawns (ADR-04).
+        $serialized | save -f $journal_file
+    } else {
+        atomic-save $journal_file $serialized --private
+    }
 }
 
 # Fail transaction journal by recording failure status, failed step, and error message (RFC-043)

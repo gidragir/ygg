@@ -7,7 +7,7 @@ use ../src/state.nu *
 use ../src/manifest.nu *
 use ../src/link.nu *
 use ../src/doctor.nu *
-use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link]
+use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli]
 
 # Module source directory outside YGG_HOME, linked into modules/<name>
 def make-module [home: string, name: string, toml: string]: nothing -> string {
@@ -879,5 +879,58 @@ export def test_doctor_perm_checks_journal_json_on_unix [] {
         assert ($res | any { |f| ($f.check == "perm") and ($f.target == $jfile) }) "Expected journal.json perm finding on Unix"
         ^chmod 0600 $jfile
         assert equal (check-perms $home { modules: [] } "" | where target == $jfile | length) 0
+    }
+}
+
+# regression: #56
+export def test_doctor_check_perms_batches_windows_acl_into_one_call [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        ensure-ygg-dirs $home
+        let secrets = ($home | path join "secrets.toml")
+        let env_ps1 = ($home | path join ".state" "env" "env.ps1")
+        let priv = ($sb | path join ".config" "token.txt")
+        mkdir ($env_ps1 | path dirname) ($priv | path dirname)
+        "k = 'v'\n" | save -f $secrets
+        "$env:X = '1'\n" | save -f $env_ps1
+        "tok\n" | save -f $priv
+
+        let bin_dir = ($home | path join "mock-bin")
+        let log_file = ($home | path join "pwsh.log")
+        let reply_file = ($home | path join "acl-reply.json")
+        let s_win = (to-win32-path ($secrets | path expand))
+        let e_win = (to-win32-path ($env_ps1 | path expand))
+        let p_win = (to-win32-path ($priv | path expand))
+        ({}
+            | upsert $s_win { ok: true, out: "S-1-1-0|Read|Allow", err: "" }
+            | upsert $e_win { ok: true, out: "S-1-5-18|FullControl|Allow", err: "" }
+            | upsert $p_win { ok: true, out: "S-1-5-18|FullControl|Allow", err: "" }
+            | to json --raw
+            | save -f $reply_file)
+        let sh_body = "echo call >> \"$YGG_MOCK_PWSH_LOG\"\ncat \"$YGG_MOCK_ACL_REPLY\""
+        let cmd_body = "echo call>>\"%YGG_MOCK_PWSH_LOG%\"\r\ntype \"%YGG_MOCK_ACL_REPLY%\""
+        write-mock-cli $bin_dir "pwsh" $sh_body $cmd_body
+
+        let src_dir = ($env.FILE_PWD | path join ".." "src" | path expand)
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+        let sub_path = ($env | get $path_key | prepend $bin_dir | str join (char esep))
+        let script = (
+            "use doctor.nu [check-perms]; "
+            + "let plan = { modules: [{ manifest: { doctor: { private_files: ['~/.config/token.txt'] } } }] }; "
+            + "check-perms $env.YGG_HOME $plan $env.YGG_SANDBOX | to json --raw"
+        )
+        let env_map = ({
+            YGG_HOST_OS_OVERRIDE: "windows",
+            YGG_MOCK_PWSH_LOG: $log_file,
+            YGG_MOCK_ACL_REPLY: $reply_file
+        } | insert $path_key $sub_path)
+        let r = (with-env $env_map { ^($nu.current-exe) -I $src_dir -c $script | complete })
+        assert equal $r.exit_code 0 $"child failed: ($r.stderr)"
+        let findings = ($r.stdout | from json)
+        assert equal ($findings | length) 1 $"expected 1 perm finding, got: ($findings)"
+        assert equal ($findings.0.check) "perm"
+        assert equal ($findings.0.target) $secrets
+        let calls = (open --raw $log_file | lines | where { |l| ($l | str trim) != "" } | length)
+        assert equal $calls 1 $"expected exactly 1 batched pwsh call, got ($calls)"
     }
 }

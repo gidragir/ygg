@@ -102,20 +102,23 @@ export def link-literal-target [dest: string]: nothing -> string {
 }
 
 # True when `dest` is a link/junction that already resolves to `src` (RFC-009):
-# 1) literal target vs src without resolving symlinks; 2) both resolved paths (only if both exist).
+# 1) both resolved paths via built-in `path expand` (avoids spawning PowerShell for NTFS junctions);
+# 2) literal target vs src without resolving symlinks (handles dangling links).
 export def link-target-matches [dest: string, src: string]: nothing -> bool {
     if not (is-link-or-junction $dest) {
         return false
+    }
+    if (($dest | path exists) and ($src | path exists)) {
+        if ((normalize-case ($dest | path expand)) == (normalize-case ($src | path expand))) {
+            return true
+        }
     }
     let literal = (link-literal-target $dest)
     let lexical_src = (normalize-case ($src | path expand -n))
     if ($literal != "") and ((normalize-case ($literal | path expand -n)) == $lexical_src) {
         return true
     }
-    if not (($dest | path exists) and ($src | path exists)) {
-        return false
-    }
-    (normalize-case ($dest | path expand)) == (normalize-case ($src | path expand))
+    false
 }
 
 # Atomically replace an existing symlink on Unix: temp link in the same directory + rename(2).
@@ -239,10 +242,11 @@ export def resolve-link-targets [
         }
     }
 
-    # 4. [save]: rules 2-5 and the same diagnostics
-    let save_cands = ($plan.save? | default [] | each { |s|
+    # 4. [save]: rules 2-5 and the same diagnostics (for-loop preserves def --env $DOCUMENTS cache)
+    mut save_cands = []
+    for s in ($plan.save? | default []) {
         let dest = (expand-target-path $s.dest_raw --sandbox $effective_sandbox)
-        {
+        $save_cands = ($save_cands | append {
             module: $s.module,
             module_rank: ($s.module_rank? | default 0),
             origin_rank: ($s.origin_rank? | default 0),
@@ -251,8 +255,8 @@ export def resolve-link-targets [
             src: $s.src_path,
             dest: $dest,
             norm: (normalize-case $dest)
-        }
-    })
+        })
+    }
     mut save_targets = []
     let save_groups = ($save_cands | sort-by module_rank origin_rank key_order | group-by norm | values)
     for g in $save_groups {
@@ -327,15 +331,21 @@ def plan-copy-sync [
     module_name: string,
     src: string,
     dest: string,
-    force: bool
-]: nothing -> record<op: string, detail: string, copy_record: record> {
+    force: bool,
+    --src-hash: any = null,
+    --dest-hash: any = null
+]: nothing -> record<op: string, detail: string, src_hash: string, dest_hash: string, copy_record: record> {
     let last = (($state.copies | get -o $dest).last_synced_hash? | default "")
-    let src_hash = (file-hash $src)
-    let dest_hash = (file-hash $dest)
+    let src_hash = if ($src_hash != null) { $src_hash } else { file-hash $src }
+    let dest_hash = if ($dest_hash != null) { $dest_hash } else { file-hash $dest }
     let src_exists = ($src_hash != "")
     let dest_exists = ($dest_hash != "")
     let res = { |op: string, detail: string, h: string|
-        { op: $op, detail: $detail, copy_record: { module: $module_name, src: $src, dest: $dest, last_synced_hash: $h } }
+        {
+            op: $op, detail: $detail,
+            src_hash: $src_hash, dest_hash: $dest_hash,
+            copy_record: { module: $module_name, src: $src, dest: $dest, last_synced_hash: $h }
+        }
     }
 
     if $force and ($src_exists or $dest_exists) {
@@ -404,12 +414,15 @@ def warn-copy-conflict [dest: string]: nothing -> nothing {
 }
 
 # Generate a .cmd shim for .nu / .ps1 executable scripts in bin/ on Windows
-def write-cmd-shim [dest: string]: nothing -> string {
+def write-cmd-shim [dest: string, --if-missing]: nothing -> string {
     let ext = ($dest | path parse | get extension)
     let parent_name = ($dest | path dirname | path basename)
     if ($parent_name == "bin") and ($ext in ["nu", "ps1"]) {
         let stem = ($dest | path parse | get stem)
         let cmd_shim = (($dest | path dirname) | path join $"($stem).cmd")
+        if $if_missing and (($cmd_shim | path type) == "file") and (try { open --raw $cmd_shim | str contains "setlocal" } catch { false }) {
+            return $cmd_shim
+        }
         let shim_content = if ($ext == "nu") {
             $"@echo off\r\nsetlocal\r\nnu \"%~dp0($dest | path basename)\" %*\r\n"
         } else {
@@ -482,7 +495,7 @@ export def compute-link-ops [
     resolved: record,
     --force,
     --sandbox: string = ""
-]: nothing -> table<op: string, dest: string, src: string, module: string, key: string, detail: string> {
+]: nothing -> table<op: string, dest: string, src: string, module: string, key: string, detail: string, src_hash: string, dest_hash: string> {
     let state = (load-state $ygg_home)
     let is_windows = (fs-windows)
     let sep = if ($nu.os-info.family == "windows") { "\\" } else { "/" }
@@ -500,7 +513,7 @@ export def compute-link-ops [
             let entry = ($state.links | get $d)
             $ops = ($ops | append {
                 op: "PRUNE", dest: $d, src: ($entry.src? | default ""), module: ($entry.module? | default ""),
-                key: "", detail: (link-prune-detail $state $d $entry)
+                key: "", detail: (link-prune-detail $state $d $entry), src_hash: "", dest_hash: ""
             })
         }
     }
@@ -510,7 +523,7 @@ export def compute-link-ops [
             let entry = ($state.copies | get $d)
             $ops = ($ops | append {
                 op: "PRUNE", dest: $d, src: ($entry.src? | default ""), module: ($entry.module? | default ""),
-                key: "", detail: (copy-prune-detail $d ($entry.last_synced_hash? | default ""))
+                key: "", detail: (copy-prune-detail $d ($entry.last_synced_hash? | default "")), src_hash: "", dest_hash: ""
             })
         }
     }
@@ -532,15 +545,17 @@ export def compute-link-ops [
         } else if ($existing_type == "dir_copy") and ($ptype == "dir") and not (is-link-or-junction $dest) and not (link-target-matches $dest $t.src) {
             { op: "OK", detail: "dir_copy preserved" }
         } else if $is_windows and not $t.is_dir {
-            let tracked = ($dest in ($state.copies | columns))
-            let differs = ((file-hash $dest) != (file-hash $t.src))
             if (is-link-or-junction $dest) or ($ptype == "dir") {
                 { op: "BACKUP_REPLACE", detail: "copy" }
-            } else if ($ptype == "file") and $differs and ((not $tracked) or $force) {
-                { op: "BACKUP_REPLACE", detail: "copy" }
             } else {
+                let tracked = ($dest in ($state.copies | columns))
                 let p = (plan-copy-sync $state $t.module $t.src $dest $force)
-                { op: $p.op, detail: $p.detail }
+                let differs = ($p.dest_hash != $p.src_hash)
+                if ($ptype == "file") and $differs and ((not $tracked) or $force) {
+                    { op: "BACKUP_REPLACE", detail: "copy", src_hash: $p.src_hash, dest_hash: $p.dest_hash }
+                } else {
+                    { op: $p.op, detail: $p.detail, src_hash: $p.src_hash, dest_hash: $p.dest_hash }
+                }
             }
         } else if (link-target-matches $dest $t.src) and ($dest | path exists) {
             { op: "OK", detail: "" }
@@ -551,13 +566,16 @@ export def compute-link-ops [
         } else {
             { op: "LINK", detail: "" }
         }
-        $ops = ($ops | append { op: $r.op, dest: $dest, src: $t.src, module: $t.module, key: $t.key, detail: $r.detail })
+        $ops = ($ops | append {
+            op: $r.op, dest: $dest, src: $t.src, module: $t.module, key: $t.key, detail: $r.detail,
+            src_hash: ($r.src_hash? | default ""), dest_hash: ($r.dest_hash? | default "")
+        })
     }
 
     # 3. [save] targets
     for s in $save_rows {
         let p = (plan-copy-sync $state $s.module $s.src $s.dest $force)
-        $ops = ($ops | append { op: $p.op, dest: $s.dest, src: $s.src, module: $s.module, key: $s.key, detail: $p.detail })
+        $ops = ($ops | append { op: $p.op, dest: $s.dest, src: $s.src, module: $s.module, key: $s.key, detail: $p.detail, src_hash: $p.src_hash, dest_hash: $p.dest_hash })
     }
     $ops
 }
@@ -712,19 +730,33 @@ export def apply-links [
     plan: record,
     --dry-run,
     --force,
-    --sandbox: string = ""
+    --sandbox: string = "",
+    --resolved: record = {},
+    --ops: table = [],
+    --skip-preflight
 ]: nothing -> record<applied: list<string>, pruned: list<string>, copies: list<string>, failed: list<record<dest: string, src: string, module: string, stderr: string>>> {
     mut state = (load-state $ygg_home)
     let is_windows = (fs-windows)
     let effective_sandbox = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
 
-    let resolved = (resolve-link-targets $plan --sandbox $effective_sandbox)
-    let ops = (compute-link-ops $ygg_home $resolved --force=$force --sandbox $effective_sandbox)
+    let has_resolved = ($resolved | columns | is-not-empty)
+    let resolved = if $has_resolved {
+        $resolved
+    } else {
+        resolve-link-targets $plan --sandbox $effective_sandbox
+    }
+    let ops = if $has_resolved and (($ops | is-not-empty) or $skip_preflight) {
+        $ops
+    } else {
+        compute-link-ops $ygg_home $resolved --force=$force --sandbox $effective_sandbox
+    }
 
     # 0. Barrier before any host mutation (also in dry-run)
-    let problems = (preflight-check $ygg_home $plan $resolved $ops --force=$force --sandbox $effective_sandbox)
-    if ($problems | is-not-empty) {
-        error make { msg: (format-preflight-errors $problems) }
+    if not $skip_preflight {
+        let problems = (preflight-check $ygg_home $plan $resolved $ops --force=$force --sandbox $effective_sandbox)
+        if ($problems | is-not-empty) {
+            error make { msg: (format-preflight-errors $problems) }
+        }
     }
     report-collisions $resolved
 
@@ -800,8 +832,16 @@ export def apply-links [
                     }
                 }
                 mkdir ($dest | path dirname)
-                let cmd_shim = (write-cmd-shim $dest)
-                let p = (plan-copy-sync $state $mod_name $src_path $dest $force)
+                let cmd_shim = (write-cmd-shim $dest --if-missing=($op == "OK"))
+                let pre_src = if (($row.src_hash? | default "") != "") { $row.src_hash } else { null }
+                let pre_dest = if ($op == "BACKUP_REPLACE") {
+                    ""
+                } else if (($row.dest_hash? | default "") != "") {
+                    $row.dest_hash
+                } else {
+                    null
+                }
+                let p = (plan-copy-sync $state $mod_name $src_path $dest $force --src-hash $pre_src --dest-hash $pre_dest)
                 run-copy-sync $p
                 if ($p.op == "CONFLICT") {
                     warn-copy-conflict $dest
@@ -883,7 +923,9 @@ export def apply-links [
         $active_copies = ($active_copies | append $dest_file)
         let dir_target = $is_windows and (($dest_file | path type) == "dir") and not (is-link-or-junction $dest_file)
         let res = (try {
-            let p = (plan-copy-sync $state $row.module $row.src $dest_file $force)
+            let pre_src = if (($row.src_hash? | default "") != "") { $row.src_hash } else { null }
+            let pre_dest = if (($row.dest_hash? | default "") != "") { $row.dest_hash } else { null }
+            let p = (plan-copy-sync $state $row.module $row.src $dest_file $force --src-hash $pre_src --dest-hash $pre_dest)
             run-copy-sync $p
             if ($p.op == "CONFLICT") {
                 warn-copy-conflict $dest_file
