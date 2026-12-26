@@ -10,7 +10,7 @@
 use state.nu [load-state, save-state, expand-target-path, resolve-documents-dir, check-pending-journal, fs-windows, to-win32-path, restrict-file-access, has-wildcard]
 use manifest.nu [load-host-config, resolve-effective-plan]
 use link.nu [resolve-link-targets, compute-link-ops, is-link-or-junction, link-literal-target, normalize-case, remove-link-only]
-use env.nu [missing-secret-keys, classify-secret-value, load-secrets-env]
+use env.nu [secret-keys, missing-secret-keys, classify-secret-value, load-secrets-env]
 use pkg.nu [missing-package-managers]
 use git.nu [copy-sync-status, is-canonicalizable]
 use container.nu [detect-container-runtime, list-running-projects]
@@ -344,6 +344,47 @@ def read-windows-acls [win_paths: list<string>]: nothing -> record {
     $parsed
 }
 
+# Inspect permissions of one existing regular file (Unix mode or Windows ACL map entry).
+# status in "ok" | "insecure" | "unreadable"; ok is true only when restricted to owner.
+def evaluate-file-perm [real: string, win: string, is_windows: bool, acl_map: record]: nothing -> record<ok: bool, status: string, detail: string> {
+    let mock_insecure = (($env.YGG_MOCK_WINDOWS_INSECURE_ACL? | default "") == "1")
+    let mock_output = ($env.YGG_MOCK_WINDOWS_ICACLS_OUTPUT? | default "")
+    if $is_windows {
+        if $mock_insecure {
+            return { ok: false, status: "insecure", detail: "insecure Windows ACL: readable by Users/Everyone" }
+        } else if ($mock_output != "") {
+            return (if (is-windows-acl-insecure $mock_output) {
+                { ok: false, status: "insecure", detail: "insecure Windows ACL: readable by Users/Everyone" }
+            } else {
+                { ok: true, status: "ok", detail: "restricted Windows ACL" }
+            })
+        } else {
+            let acl = ($acl_map | get -o $win | default { ok: false, out: "", err: "missing from batch ACL output" })
+            if not $acl.ok {
+                let err_s = ($acl.err? | default "")
+                let detail = "cannot read Windows ACL (PowerShell failed or unavailable)" + (if $err_s != "" { $": ($err_s)" } else { "" })
+                return { ok: false, status: "unreadable", detail: $detail }
+            }
+            return (if (is-windows-acl-insecure ($acl.out? | default "")) {
+                { ok: false, status: "insecure", detail: "insecure Windows ACL: readable by Users/Everyone" }
+            } else {
+                { ok: true, status: "ok", detail: "restricted Windows ACL" }
+            })
+        }
+    }
+    # nu 0.116 `ls -lD` mode is the 9-char "rwxrwxrwx" string (no file type char)
+    let mode = (try { ls -lD $real | get -o 0.mode | default "" } catch { "" })
+    if ($mode == "") {
+        return { ok: false, status: "unreadable", detail: "unable to read file mode" }
+    }
+    let perms = ($mode | str substring (($mode | str length) - 9)..)
+    if (($perms | str substring 3..) != "------") {
+        { ok: false, status: "insecure", detail: $"mode ($perms), expected rw-------" }
+    } else {
+        { ok: true, status: "ok", detail: $"mode ($perms)" }
+    }
+}
+
 # perm: private files must not be accessible by group/others (Unix) or Users/Everyone (Windows RFC-035)
 export def check-perms [ygg_home: string, plan: record, sb: string]: nothing -> list<record> {
     let is_windows = (fs-windows)
@@ -395,37 +436,17 @@ export def check-perms [ygg_home: string, plan: record, sb: string]: nothing -> 
     mut rows = []
     for item in $existing {
         let f = $item.orig
-        let real = $item.real
+        let perm = (evaluate-file-perm $item.real $item.win $is_windows $acl_map)
         if $is_windows {
-            mut unreadable = false
-            mut unreadable_err = ""
-            let is_insecure = if $mock_insecure {
-                true
-            } else if ($mock_output != "") {
-                is-windows-acl-insecure $mock_output
-            } else {
-                let acl = ($acl_map | get -o $item.win | default { ok: false, out: "", err: "missing from batch ACL output" })
-                $unreadable = (not $acl.ok)
-                $unreadable_err = ($acl.err? | default "")
-                is-windows-acl-insecure ($acl.out? | default "")
-            }
-            if $unreadable {
-                let msg = "cannot read Windows ACL (PowerShell failed or unavailable)" + (if $unreadable_err != "" { $": ($unreadable_err)" } else { "" })
-                $rows = ($rows | append (finding "acl_unreadable" "warn" $f $msg "check PowerShell availability and execution policy, then re-run ygg doctor"))
-            }
-            if $is_insecure {
-                $rows = ($rows | append (finding "perm" "error" $f "insecure Windows ACL: readable by Users/Everyone" $"icacls '($f)' /inheritance:r /grant:r \"${env:USERNAME}:F\""))
+            if $perm.status == "unreadable" {
+                $rows = ($rows | append (finding "acl_unreadable" "warn" $f $perm.detail "check PowerShell availability and execution policy, then re-run ygg doctor"))
+            } else if $perm.status == "insecure" {
+                $rows = ($rows | append (finding "perm" "error" $f $perm.detail $"icacls '($f)' /inheritance:r /grant:r \"${env:USERNAME}:F\""))
             }
             continue
         }
-        # nu 0.116 `ls -lD` mode is the 9-char "rwxrwxrwx" string (no file type char)
-        let mode = (try { ls -lD $real | get -o 0.mode | default "" } catch { "" })
-        if ($mode == "") {
-            continue
-        }
-        let perms = ($mode | str substring (($mode | str length) - 9)..)
-        if (($perms | str substring 3..) != "------") {
-            $rows = ($rows | append (finding "perm" "error" $f $"mode ($perms), expected rw-------" $"chmod 600 '($f)'"))
+        if $perm.status == "insecure" {
+            $rows = ($rows | append (finding "perm" "error" $f $perm.detail $"chmod 600 '($f)'"))
         }
     }
     $rows
@@ -660,6 +681,119 @@ def check-secrets [ygg_home: string, plan: record]: nothing -> list<record> {
     }
 
     $rows
+}
+
+# Read-only status of secrets.toml and variables expected by enabled modules (names and provider kinds only; never returns secret values).
+export def secrets-status [ygg_home: string]: nothing -> record<path: string, exists: bool, is_file: bool, permissions_ok: bool, permissions_status: string, permissions: string, materialize: bool, defined_keys: list<record>, modules: list<record>, error: string> {
+    let secrets = ($ygg_home | path join "secrets.toml")
+    let is_windows = (fs-windows)
+    let raw_type = if (has-wildcard $secrets) { null } else { try { $secrets | path type } catch { null } }
+    let file_exists = (path-is-present $secrets)
+    let file_is_file = (is-file-entry $secrets)
+
+    let perm = if $file_is_file {
+        let real = (try { $secrets | path expand } catch { $secrets })
+        let win = if $is_windows { to-win32-path $real } else { "" }
+        let mock_insecure = (($env.YGG_MOCK_WINDOWS_INSECURE_ACL? | default "") == "1")
+        let mock_output = ($env.YGG_MOCK_WINDOWS_ICACLS_OUTPUT? | default "")
+        let acl_map = if $is_windows and (not $mock_insecure) and ($mock_output == "") {
+            read-windows-acls [$win]
+        } else {
+            {}
+        }
+        evaluate-file-perm $real $win $is_windows $acl_map
+    } else if $file_exists {
+        { ok: false, status: "not_a_file", detail: "not a regular file" }
+    } else if ($raw_type == "symlink") {
+        { ok: false, status: "broken_symlink", detail: "broken symlink" }
+    } else {
+        { ok: false, status: "missing", detail: "missing" }
+    }
+
+    let sec_parse_err = if $file_is_file {
+        try {
+            open --raw $secrets | from toml | ignore
+            ""
+        } catch {
+            "Failed to parse secrets.toml"
+        }
+    } else {
+        ""
+    }
+    let sec_env = if $file_is_file and ($sec_parse_err == "") { try { load-secrets-env $ygg_home } catch { {} } } else { {} }
+    mut defined_keys = []
+    mut provider_by_key = {}
+    for k in ($sec_env | columns) {
+        let v = ($sec_env | get $k)
+        let d = ($v | describe)
+        if ($v == null) {
+            $defined_keys = ($defined_keys | append { key: $k, status: "missing", provider: "" })
+        } else if ($d starts-with "record") or ($d starts-with "table") or ($d starts-with "list") {
+            $defined_keys = ($defined_keys | append { key: $k, status: "missing", provider: "unsupported" })
+        } else {
+            let s = ($v | into string)
+            if ($s == "") {
+                $defined_keys = ($defined_keys | append { key: $k, status: "missing", provider: "" })
+            } else {
+                let kind = (classify-secret-value $s).kind
+                $defined_keys = ($defined_keys | append { key: $k, status: "set", provider: $kind })
+                $provider_by_key = ($provider_by_key | upsert $k $kind)
+            }
+        }
+    }
+
+    let loaded = (try {
+        let host_cfg = (load-host-config $ygg_home)
+        let raw_mat = ($host_cfg | get -o ygg.secrets.materialize | default false)
+        {
+            materialize: (if (($raw_mat | describe) == "bool") { $raw_mat } else { false }),
+            plan: (resolve-effective-plan $ygg_home),
+            err: ""
+        }
+    } catch { |e|
+        {
+            materialize: false,
+            plan: { modules: [] },
+            err: $e.msg
+        }
+    })
+
+    let providers = $provider_by_key
+    mut modules = []
+    for m in ($loaded.plan.modules? | default []) {
+        let mod_dir = (resolve-dir-path ($m.dir? | default ""))
+        if ($mod_dir == "") {
+            continue
+        }
+        let tmpl = ($mod_dir | path join "secrets.example.toml")
+        if not (is-file-entry $tmpl) {
+            continue
+        }
+        let expected = (secret-keys $tmpl | columns)
+        let missing = (missing-secret-keys $tmpl $secrets)
+        let vars = ($expected | each { |k|
+            if ($k in $missing) {
+                { key: $k, status: "missing", provider: "" }
+            } else {
+                { key: $k, status: "set", provider: ($providers | get -o $k | default "literal") }
+            }
+        })
+        $modules = ($modules | append { module: $m.name, template: $tmpl, variables: $vars })
+    }
+
+    let combined_err = ([$sec_parse_err, $loaded.err] | where { |s| $s != "" } | str join "; ")
+    {
+        path: $secrets,
+        exists: $file_exists,
+        is_file: $file_is_file,
+        permissions_ok: $perm.ok,
+        permissions_status: $perm.status,
+        permissions: $perm.detail,
+        materialize: $loaded.materialize,
+        defined_keys: $defined_keys,
+        modules: $modules,
+        error: $combined_err
+    }
 }
 
 # canonical: module or link target is reachable but its path does not canonicalize (RFC-025)

@@ -45,6 +45,7 @@ def main [
     print "  ygg save [--no-lock]                     Save reverse-copied GUI/app edits back to modules"
     print "  ygg clean [--backups] [--hashes] [--dry-run] [--no-lock]  Clean old backups and orphaned state hashes"
     print "  ygg status [--all] [--json]              Display module sync and git status table"
+    print "  ygg secrets [--json]                     Show secrets.toml status and expected module variables"
     print "  ygg doctor [--json] [--fix] [-y] [--ack-shadow]  Host audit & self-healing (exit code 1 on errors)"
     print "  ygg lint [path] [--packages] [--os <os>] [--json]  Validate module manifest, links, scopes and setup"
     print "  ygg self-update [--channel <c>] [--check] [--no-lock]  Update the ygg engine to the latest release (or main)"
@@ -1078,6 +1079,63 @@ def "main status" [
                 }
             }
         }
+    }
+}
+
+# Display secrets.toml status and variables expected by enabled modules (read-only; never prints secret values)
+def "main secrets" [
+    --json # Print secrets status as JSON
+] {
+    let ygg_home = (get-ygg-home)
+    let st = (secrets-status $ygg_home)
+    if $json {
+        print ($st | to json --raw)
+        return
+    }
+    if ($st.error != "") {
+        print -e $"[ygg] Warning: ($st.error)"
+    }
+    let file_state = if $st.is_file {
+        if $st.permissions_ok {
+            $"present, ($st.permissions)"
+        } else if ($st.permissions_status == "unreadable") {
+            $"present, UNREADABLE: ($st.permissions)"
+        } else {
+            $"present, INSECURE: ($st.permissions)"
+        }
+    } else {
+        $st.permissions
+    }
+    print $"Secrets file: ($st.path) \(($file_state)\)"
+    if $st.materialize {
+        print "Materialize external secrets: enabled (plaintext files on disk)"
+    }
+    mut expected_all = []
+    if ($st.modules | is-empty) {
+        print "No enabled modules declare secrets.example.toml."
+    } else {
+        for m in $st.modules {
+            $expected_all = ($expected_all | append ($m.variables | get key))
+            print ""
+            print $"Module '($m.module)':"
+            if ($m.variables | is-empty) {
+                print "  (no keys declared)"
+            } else {
+                let rows = ($m.variables | each { |v|
+                    { key: $v.key, status: $v.status, provider: (if $v.provider == "" { "-" } else { $v.provider }) }
+                })
+                print ($rows | table)
+            }
+        }
+    }
+    let extra = ($st.defined_keys | where { |k| $k.key not-in $expected_all })
+    if ($extra | is-not-empty) {
+        print ""
+        print "Extra keys in secrets.toml (not in module templates):"
+        let rows = ($extra | each { |v|
+            { key: $v.key, status: $v.status, provider: (if $v.provider == "" { "-" } else { $v.provider }) }
+        })
+        print ($rows | table)
     }
 }
 

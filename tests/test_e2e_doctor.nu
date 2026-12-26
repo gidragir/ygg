@@ -163,3 +163,63 @@ export def test_cli_clean_subcommand [] {
     }
 }
 
+# regression: #12
+export def test_cli_secrets_text_and_json_no_leak_read_only [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+        let mod_dir = ($home | path join "modules" "svc")
+        mkdir $mod_dir
+        "name = \"svc\"\nos = [\"linux\", \"windows\", \"macos\"]\n" | save -f ($mod_dir | path join "ygg.toml")
+        "[env]\nAPI_KEY = \"\"\nOP_KEY = \"\"\nMISSING_KEY = \"\"\n" | save -f ($mod_dir | path join "secrets.example.toml")
+        "[[modules]]\nname = \"svc\"\n\n[ygg.secrets]\nmaterialize = true\n" | save -f ($home | path join "host.toml")
+        let sec = ($home | path join "secrets.toml")
+        "[env]\nAPI_KEY = \"DO_NOT_LEAK_TOKEN_123\"\nOP_KEY = \"op://vault/item/sec\"\nEXTRA_VAR = \"DO_NOT_LEAK_EXTRA_456\"\n" | save -f $sec
+        if $nu.os-info.family != "windows" {
+            ^chmod 600 $sec | complete | ignore
+        }
+
+        let env_ovr = if $nu.os-info.family == "windows" {
+            { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: $host_os_ovr, YGG_MOCK_WINDOWS_ICACLS_OUTPUT: "S-1-5-18|FullControl|Allow\nS-1-5-21-1-2-3-1001|FullControl|Allow" }
+        } else {
+            { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: $host_os_ovr }
+        }
+        with-env $env_ovr {
+            let txt_res = (^nu $ygg_bin secrets | complete)
+            assert equal $txt_res.exit_code 0 $txt_res.stderr
+            assert ($txt_res.stdout | str contains "Secrets file:")
+            assert ($txt_res.stdout | str contains "svc")
+            assert ($txt_res.stdout | str contains "API_KEY")
+            assert ($txt_res.stdout | str contains "OP_KEY")
+            assert ($txt_res.stdout | str contains "MISSING_KEY")
+            assert ($txt_res.stdout | str contains "EXTRA_VAR")
+            assert ($txt_res.stdout | str contains "Materialize external secrets: enabled")
+            assert (not ($txt_res.stdout | str contains "DO_NOT_LEAK_TOKEN_123"))
+            assert (not ($txt_res.stdout | str contains "op://vault/item/sec"))
+            assert (not ($txt_res.stdout | str contains "DO_NOT_LEAK_EXTRA_456"))
+
+            let json_res = (^nu $ygg_bin secrets --json | complete)
+            assert equal $json_res.exit_code 0 $json_res.stderr
+            let parsed = ($json_res.stdout | from json)
+            assert equal $parsed.is_file true
+            assert equal $parsed.permissions_ok true
+            assert equal $parsed.materialize true
+            assert equal ($parsed.modules | length) 1
+            assert (not ($json_res.stdout | str contains "DO_NOT_LEAK_TOKEN_123"))
+            assert (not ($json_res.stdout | str contains "op://vault/item/sec"))
+            assert (not ($json_res.stdout | str contains "DO_NOT_LEAK_EXTRA_456"))
+
+            assert (not ($home | path join ".state" | path exists))
+
+            # Broken host.toml in --json mode keeps stderr clean and puts error in JSON payload
+            "[[modules\nbroken" | save -f ($home | path join "host.toml")
+            let err_json_res = (^nu $ygg_bin secrets --json | complete)
+            assert equal $err_json_res.exit_code 0 $err_json_res.stderr
+            assert equal ($err_json_res.stderr | str trim) ""
+            let err_parsed = ($err_json_res.stdout | from json)
+            assert ($err_parsed.error != "")
+        }
+    }
+}
+
