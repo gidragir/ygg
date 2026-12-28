@@ -4,7 +4,7 @@
 use ../src *
 use ../src/lint.nu [run-lint]
 
-const YGG_VERSION = "0.3.0"
+const YGG_VERSION = "0.4.0"
 
 # Print ygg version (with short git commit when run from a git checkout)
 def "main version" [] {
