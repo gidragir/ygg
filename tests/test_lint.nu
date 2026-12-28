@@ -899,16 +899,14 @@ export def test_lint_module_check_workflow_matrix_handles_malformed_packages_and
 
 export def test_lint_version_and_min_ygg [] {
     with-temp-ygg { |home|
-        # Valid version & satisfied min_ygg
+        # Valid version & satisfied min_ygg: zero errors AND zero warnings
         let d_ok = ($home | path join "modules" "lint-ver-ok")
         mkdir $d_ok
         "name = \"lint-ver-ok\"\nversion = \"1.0.0\"\nmin_ygg = \"0.3.0\"\nos = [\"linux\", \"windows\"]\n" | save -f ($d_ok | path join "ygg.toml")
         let ok_res = (with-env { YGG_MOCK_ENGINE_VERSION: "0.4.0" } {
             lint-schemas $d_ok
         })
-        assert ($ok_res.findings | where severity == "error" | is-empty)
-        assert ($ok_res.findings | where target == "ygg.toml (version)" | is-empty)
-        assert ($ok_res.findings | where target == "ygg.toml (min_ygg)" | is-empty)
+        assert ($ok_res.findings | is-empty) $"expected zero findings, got: ($ok_res.findings)"
 
         # Invalid version & incompatible min_ygg
         let d_bad = ($home | path join "modules" "lint-ver-bad")
@@ -920,6 +918,13 @@ export def test_lint_version_and_min_ygg [] {
         assert ($bad_res.findings | any { |f| ($f.severity == "error") and ($f.target == "ygg.toml (version)") })
         assert ($bad_res.findings | any { |f| ($f.severity == "error") and ($f.target == "ygg.toml (min_ygg)") and ($f.detail | str contains "0.5.0") and ($f.detail | str contains "0.4.0") })
 
+        # Full run-lint does NOT emit duplicate L5 plan errors for min_ygg on the linted module
+        let full_bad = (with-env { YGG_MOCK_ENGINE_VERSION: "0.4.0" } {
+            run-lint $d_bad --src-dir $SRC_DIR
+        })
+        let min_errs = ($full_bad | where { |f| ($f.severity == "error") and ($f.target | str contains "min_ygg") })
+        assert equal ($min_errs | length) 1 $"expected exactly 1 min_ygg finding, got: ($min_errs)"
+
         # Invalid min_ygg syntax
         let d_inv = ($home | path join "modules" "lint-min-inv")
         mkdir $d_inv
@@ -928,5 +933,14 @@ export def test_lint_version_and_min_ygg [] {
             lint-schemas $d_inv
         })
         assert ($inv_res.findings | any { |f| ($f.severity == "error") and ($f.target == "ygg.toml (min_ygg)") and ($f.detail | str contains "Invalid min_ygg") })
+
+        # Non-string version/min_ygg emits single ygg.toml error (no duplicate fallback error)
+        let d_non_str = ($home | path join "modules" "lint-ver-int")
+        mkdir $d_non_str
+        "name = \"lint-ver-int\"\nversion = 123\nmin_ygg = 456\nos = [\"linux\"]\n" | save -f ($d_non_str | path join "ygg.toml")
+        let ns_res = (lint-schemas $d_non_str)
+        assert ($ns_res.findings | where target == "ygg.toml (version)" | is-empty)
+        assert ($ns_res.findings | where target == "ygg.toml (min_ygg)" | is-empty)
+        assert ($ns_res.findings | any { |f| ($f.severity == "error") and ($f.target == "ygg.toml") })
     }
 }

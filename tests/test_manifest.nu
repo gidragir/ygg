@@ -612,15 +612,21 @@ export def test_manifest_version_and_min_ygg [] {
         mkdir $mod_ok
         ([
             'name = "ver-ok"'
-            'version = "1.2.3"'
-            'min_ygg = "0.3.0"'
-            'os = ["linux", "windows"]'
+            'version = "  1.2.3  "'
+            'min_ygg = "  0.3.0  "'
+            'os = ["linux", "windows", "macos"]'
         ] | str join "\n") | save -f ($mod_ok | path join "ygg.toml")
         let m = (load-module-manifest $mod_ok)
         assert equal $m.version "1.2.3"
         assert equal $m.min_ygg "0.3.0"
         assert ("version" in $YGG_MANIFEST_KEYS)
         assert ("min_ygg" in $YGG_MANIFEST_KEYS)
+
+        # Producer -> consumer: resolve-effective-plan preserves manifest.version / manifest.min_ygg
+        "[[modules]]\nname = \"ver-ok\"\n" | save -f ($home | path join "host.toml")
+        let plan = (resolve-effective-plan $home)
+        assert equal $plan.modules.0.manifest.version "1.2.3"
+        assert equal $plan.modules.0.manifest.min_ygg "0.3.0"
 
         let mod_empty = ($home | path join "modules" "ver-empty")
         mkdir $mod_empty
@@ -634,5 +640,11 @@ export def test_manifest_version_and_min_ygg [] {
         "name = \"ver-bad\"\nversion = 123\nos = [\"linux\"]\n" | save -f ($mod_bad | path join "ygg.toml")
         let err = (try { load-module-manifest $mod_bad; "" } catch { |e| $e.msg })
         assert ($err | str contains "version") $err
+
+        let mod_bad_min = ($home | path join "modules" "ver-bad-min")
+        mkdir $mod_bad_min
+        "name = \"ver-bad-min\"\nmin_ygg = 123\nos = [\"linux\"]\n" | save -f ($mod_bad_min | path join "ygg.toml")
+        let err2 = (try { load-module-manifest $mod_bad_min; "" } catch { |e| $e.msg })
+        assert ($err2 | str contains "min_ygg") $err2
     }
 }

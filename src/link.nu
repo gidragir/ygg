@@ -1219,7 +1219,7 @@ export def parse-services-tree [services: record]: nothing -> list<record> {
 }
 
 # Pre-flight validation of the plan before any host mutation (RFC-020). Read-only.
-# Reasons: missing_source, invalid_mode_source, nesting_conflict, ownership_conflict, shadowed_files.
+# Reasons: missing_dependency, invalid_min_ygg, incompatible_ygg_version, missing_source, invalid_mode_source, nesting_conflict, ownership_conflict, shadowed_files.
 # --force only lifts shadowed_files (RFC-021, with a warning); --quiet suppresses that warning.
 export def preflight-check [
     ygg_home: string,
@@ -1248,14 +1248,26 @@ export def preflight-check [
                 })
             }
         }
-        let min_ygg = ($m | get -o min_ygg | default (if $manifest != null { $manifest | get -o min_ygg | default "" } else { "" }))
-        if ($min_ygg != "") {
+        let direct_min = ($m | get -o min_ygg)
+        let min_ygg = if ($direct_min != null) and ((($direct_min | describe) != "string") or (($direct_min | str trim) != "")) {
+            $direct_min
+        } else {
+            $m.manifest?.min_ygg? | default ""
+        }
+        if ($min_ygg | describe) != "string" {
+            $problems = ($problems | append {
+                module: $m.name,
+                key: "min_ygg",
+                reason: "invalid_min_ygg",
+                detail: $"Module '($m.name)' has invalid min_ygg: expected SemVer string"
+            })
+        } else if ($min_ygg | str trim) != "" {
             let chk = (check-min-ygg $min_ygg)
             if not $chk.ok {
-                let detail = if $chk.reason == "invalid_min_ygg" {
-                    $"Module '($m.name)' has invalid min_ygg '($chk.required)': expected SemVer \(e.g. '0.3.0'\)"
-                } else {
+                let detail = if $chk.reason == "incompatible_ygg_version" {
                     $"Module '($m.name)' requires ygg >= ($chk.required), but running ygg is ($chk.current). Run 'ygg self-update'."
+                } else {
+                    $"Module '($m.name)': ($chk.detail)"
                 }
                 $problems = ($problems | append {
                     module: $m.name,

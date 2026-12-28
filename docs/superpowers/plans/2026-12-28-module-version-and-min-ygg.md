@@ -4,7 +4,7 @@
 
 **Goal:** Add declarative `version` and `min_ygg` fields to `ygg.toml` with semver validation in `manifest.nu`, `lint.nu`, and `preflight-check` (`link.nu`), then prepare the `ygg` `v0.4.0` release so `.github/workflows/module-release.yml` is available by tag.
 
-**Architecture:** Place pure SemVer 2.0.0 helpers (`is-valid-semver`, `parse-semver`, `compare-semver`, `current-engine-version`, `check-min-ygg`) in `src/engine.nu` (zero circular imports). Recognize `version` and `min_ygg` in `src/manifest.nu` (`YGG_MANIFEST_KEYS`, `load-module-manifest`). Validate syntax and engine compatibility in `src/lint.nu` (`lint-schemas`) and block incompatible modules before host mutations in `src/link.nu` (`preflight-check`). Mock the running engine version deterministically via `YGG_MOCK_ENGINE_VERSION`.
+**Architecture:** Place pure SemVer 2.0.0 helpers (`parse-semver`, `compare-semver`, `current-engine-version`, `check-min-ygg`) in `src/engine.nu` (zero circular imports). Recognize `version` and `min_ygg` in `src/manifest.nu` (`YGG_MANIFEST_KEYS`, `load-module-manifest`). Validate syntax and engine compatibility in `src/lint.nu` (`lint-schemas`) and block incompatible modules before host mutations in `src/link.nu` (`preflight-check`). Mock the running engine version deterministically via `YGG_MOCK_ENGINE_VERSION`.
 
 **Tech Stack:** Nushell (`>= 0.116.1`), TOML, `git`, `git-cliff` (`scripts/release.nu`).
 
@@ -26,7 +26,7 @@
    - `parse-semver [v: string]: nothing -> record<valid: bool, raw: string, major: int, minor: int, patch: int, prerelease: string>`
    - `compare-semver [a: string, b: string]: nothing -> int` (`-1`, `0`, `1`)
    - `current-engine-version []: nothing -> string` (reads `YGG_MOCK_ENGINE_VERSION` if non-empty, else `read-ygg-version` from `bin/ygg.nu`)
-   - `check-min-ygg [min_ygg: string, current?: string]: nothing -> record<ok: bool, reason: string, current: string, required: string>`
+   - `check-min-ygg [min_ygg: string, current: string = ""]: nothing -> record<ok: bool, reason: string, current: string, required: string, detail: string, fix: string>`
 2. **Manifest support (`src/manifest.nu`)**
    - Add `"version"` and `"min_ygg"` to `YGG_MANIFEST_KEYS`
    - Normalize optional `version` and `min_ygg` in `load-module-manifest` (string, trimmed, default `""`)

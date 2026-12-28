@@ -23,7 +23,8 @@ export def with-temp-ygg [action: closure]: nothing -> nothing {
         with-env {
             YGG_HOME: $ygg_home,
             YGG_SANDBOX: $ygg_sandbox,
-            YGG_MOCK_PKG_LOG: ""
+            YGG_MOCK_PKG_LOG: "",
+            YGG_MOCK_ENGINE_VERSION: ""
         } {
             do $action $ygg_home
         }

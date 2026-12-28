@@ -1725,13 +1725,31 @@ export def test_preflight_min_ygg_gate [] {
             preflight-check $home $plan --quiet
         })
         assert equal ($p_old | length) 1
+        assert equal $p_old.0.module "compat-mod"
+        assert equal $p_old.0.key "min_ygg"
         assert equal $p_old.0.reason "incompatible_ygg_version"
         assert ($p_old.0.detail | str contains "0.4.0")
+        assert ($p_old.0.detail | str contains "0.3.0")
+        assert ($p_old.0.detail | str contains "ygg self-update")
 
         let p_ok = (with-env { YGG_MOCK_ENGINE_VERSION: "0.4.0" } {
             preflight-check $home $plan --quiet
         })
         assert ($p_ok | is-empty)
+
+        # Empty direct min_ygg still falls back to manifest.min_ygg
+        let p_shadow = (with-env { YGG_MOCK_ENGINE_VERSION: "0.3.0" } {
+            preflight-check $home { modules: [($plan.modules.0 | upsert min_ygg "")] } --quiet
+        })
+        assert equal ($p_shadow | length) 1
+        assert equal $p_shadow.0.reason "incompatible_ygg_version"
+
+        # Non-string direct min_ygg produces invalid_min_ygg instead of crashing
+        let p_int = (with-env { YGG_MOCK_ENGINE_VERSION: "0.4.0" } {
+            preflight-check $home { modules: [{ name: "compat-mod", min_ygg: 123 }] } --quiet
+        })
+        assert equal ($p_int | length) 1
+        assert equal $p_int.0.reason "invalid_min_ygg"
 
         "name = \"compat-mod\"\nmin_ygg = \"bad\"\nos = [\"linux\", \"windows\", \"macos\"]\n" | save -f ($mod_dir | path join "ygg.toml")
         let plan_bad = (resolve-effective-plan $home)

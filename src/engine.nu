@@ -3,28 +3,38 @@
 
 use progress.nu [progress-step]
 
-const STABLE_TAG = '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'
-const SEMVER_RE = '^v?(?<major>0|[1-9]\d*)\.(?<minor>0|[1-9]\d*)\.(?<patch>0|[1-9]\d*)(?:-(?<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$'
+const SEMVER_RE = '^v?(?<major>0|[1-9][0-9]*)\.(?<minor>0|[1-9][0-9]*)\.(?<patch>0|[1-9][0-9]*)(?:-(?<pre>(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$'
 const CHANNELS = ["stable", "main"]
 const ENGINE_YGG_BIN = (path self | path dirname | path join ".." "bin" "ygg.nu")
 
 # Parse a SemVer 2.0.0 string (optional leading `v` and build metadata `+...`).
+# Uses ASCII [0-9] and guards int conversion against i64 overflow.
 export def parse-semver [v: string]: nothing -> record<valid: bool, raw: string, major: int, minor: int, patch: int, prerelease: string> {
     let raw = ($v | str trim)
-    if ($raw == "") {
-        return { valid: false, raw: $raw, major: 0, minor: 0, patch: 0, prerelease: "" }
-    }
     let m = ($raw | parse --regex $SEMVER_RE)
     if ($m | is-empty) {
         return { valid: false, raw: $raw, major: 0, minor: 0, patch: 0, prerelease: "" }
     }
     let row = ($m | first)
+    let nums = (try {
+        {
+            ok: true,
+            major: ($row.major | into int),
+            minor: ($row.minor | into int),
+            patch: ($row.patch | into int)
+        }
+    } catch {
+        { ok: false, major: 0, minor: 0, patch: 0 }
+    })
+    if not $nums.ok {
+        return { valid: false, raw: $raw, major: 0, minor: 0, patch: 0, prerelease: "" }
+    }
     {
         valid: true,
         raw: $raw,
-        major: ($row.major | into int),
-        minor: ($row.minor | into int),
-        patch: ($row.patch | into int),
+        major: $nums.major,
+        minor: $nums.minor,
+        patch: $nums.patch,
         prerelease: ($row.pre? | default "")
     }
 }
@@ -39,14 +49,12 @@ export def compare-semver [a: string, b: string]: nothing -> int {
     if not $pb.valid {
         error make { msg: $"Invalid semver '($b)'" }
     }
-    if $pa.major != $pb.major {
-        return (if $pa.major < $pb.major { -1 } else { 1 })
-    }
-    if $pa.minor != $pb.minor {
-        return (if $pa.minor < $pb.minor { -1 } else { 1 })
-    }
-    if $pa.patch != $pb.patch {
-        return (if $pa.patch < $pb.patch { -1 } else { 1 })
+    for k in ["major", "minor", "patch"] {
+        let va = ($pa | get $k)
+        let vb = ($pb | get $k)
+        if $va != $vb {
+            return (if $va < $vb { -1 } else { 1 })
+        }
     }
     if $pa.prerelease == $pb.prerelease {
         return 0
@@ -64,9 +72,13 @@ export def compare-semver [a: string, b: string]: nothing -> int {
         let na = ($xa =~ '^[0-9]+$')
         let nb = ($xb =~ '^[0-9]+$')
         if $na and $nb {
-            let va = ($xa | into int)
-            let vb = ($xb | into int)
-            return (if $va < $vb { -1 } else { 1 })
+            let va = (try { $xa | into int } catch { null })
+            let vb = (try { $xb | into int } catch { null })
+            if ($va != null) and ($vb != null) {
+                if $va == $vb { continue }
+                return (if $va < $vb { -1 } else { 1 })
+            }
+            return (if $xa < $xb { -1 } else { 1 })
         } else if $na {
             return (-1)
         } else if $nb {
@@ -88,25 +100,40 @@ export def current-engine-version []: nothing -> string {
 }
 
 # Verify that running ygg version satisfies a module's optional `min_ygg` constraint.
+# Fails open when the running engine version string itself is unparseable (e.g. "unknown"/"dev").
 export def check-min-ygg [
     min_ygg: string,
     current: string = ""
-]: nothing -> record<ok: bool, reason: string, current: string, required: string> {
+]: nothing -> record<ok: bool, reason: string, current: string, required: string, detail: string, fix: string> {
     let req = ($min_ygg | str trim)
-    let cur = (if ($current | str trim) != "" { $current | str trim } else { current-engine-version })
     if ($req == "") {
-        return { ok: true, reason: "", current: $cur, required: "" }
+        return { ok: true, reason: "", current: ($current | str trim), required: "", detail: "", fix: "" }
     }
+    let cur = (if ($current | str trim) != "" { $current | str trim } else { current-engine-version })
     if not (parse-semver $req).valid {
-        return { ok: false, reason: "invalid_min_ygg", current: $cur, required: $req }
+        return {
+            ok: false,
+            reason: "invalid_min_ygg",
+            current: $cur,
+            required: $req,
+            detail: $"Invalid min_ygg '($req)': expected SemVer \(e.g. '0.3.0'\)",
+            fix: "Use a valid SemVer string for 'min_ygg' in ygg.toml"
+        }
     }
     if not (parse-semver $cur).valid {
-        return { ok: true, reason: "", current: $cur, required: $req }
+        return { ok: true, reason: "", current: $cur, required: $req, detail: "", fix: "" }
     }
     if (compare-semver $cur $req) < 0 {
-        return { ok: false, reason: "incompatible_ygg_version", current: $cur, required: $req }
+        return {
+            ok: false,
+            reason: "incompatible_ygg_version",
+            current: $cur,
+            required: $req,
+            detail: $"Module requires ygg >= ($req), but running ygg is ($cur)",
+            fix: "Run 'ygg self-update' or lower 'min_ygg' in ygg.toml"
+        }
     }
-    { ok: true, reason: "", current: $cur, required: $req }
+    { ok: true, reason: "", current: $cur, required: $req, detail: "", fix: "" }
 }
 
 # Version from `const YGG_VERSION = "..."` in bin/ygg.nu (the single source of truth)
@@ -122,11 +149,14 @@ export def read-ygg-version [file: string]: nothing -> string {
 export def latest-stable-tag [tags: list<string>]: nothing -> string {
     let stable = ($tags
         | each { |t| $t | str trim }
-        | where { |t| $t =~ $STABLE_TAG }
+        | where { |t| ($t | str starts-with "v") and (not ($t | str contains "+")) }
         | each { |t|
-            let p = ($t | str substring 1.. | split row "." | each { |n| $n | into int })
-            { tag: $t, major: $p.0, minor: $p.1, patch: $p.2 }
-        })
+            let p = (parse-semver $t)
+            if $p.valid and ($p.prerelease == "") {
+                { tag: $t, major: $p.major, minor: $p.minor, patch: $p.patch }
+            }
+        }
+        | compact)
     if ($stable | is-empty) {
         return ""
     }

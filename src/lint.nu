@@ -97,40 +97,28 @@ def parse-toml-file [path: string, label: string]: nothing -> record<ok: bool, d
     }
 }
 
-def validate-version-field [ver_raw: any]: nothing -> list<record> {
-    if ($ver_raw == null) or ($ver_raw == "") {
+def validate-semver-field [field: string, raw: any, check_engine: bool, skip_non_string: bool = false]: nothing -> list<record> {
+    if ($raw == null) {
         return []
     }
-    if (($ver_raw | describe) != "string") {
-        return [(lint-finding "schema" "error" "ygg.toml (version)" "Field 'version' must be a SemVer string" "Set version = \"0.1.0\" in ygg.toml")]
-    }
-    let v = ($ver_raw | str trim)
-    if ($v == "") {
-        return []
-    }
-    if not (parse-semver $v).valid {
-        return [(lint-finding "schema" "error" "ygg.toml (version)" $"Invalid version '($v)': expected SemVer \(e.g. '0.1.0' or '1.2.3-rc.1'\)" "Use a valid SemVer string for 'version' in ygg.toml")]
-    }
-    []
-}
-
-def validate-min-ygg-field [min_raw: any]: nothing -> list<record> {
-    if ($min_raw == null) or ($min_raw == "") {
-        return []
-    }
-    if (($min_raw | describe) != "string") {
-        return [(lint-finding "schema" "error" "ygg.toml (min_ygg)" "Field 'min_ygg' must be a SemVer string" "Set min_ygg = \"0.3.0\" in ygg.toml")]
-    }
-    let v = ($min_raw | str trim)
-    if ($v == "") {
-        return []
-    }
-    let chk = (check-min-ygg $v)
-    if not $chk.ok {
-        if $chk.reason == "invalid_min_ygg" {
-            return [(lint-finding "schema" "error" "ygg.toml (min_ygg)" $"Invalid min_ygg '($v)': expected SemVer \(e.g. '0.3.0'\)" "Use a valid SemVer string for 'min_ygg' in ygg.toml")]
+    if (($raw | describe) != "string") {
+        if $skip_non_string {
+            return []
         }
-        return [(lint-finding "schema" "error" "ygg.toml (min_ygg)" $"Module requires ygg >= ($chk.required), but running ygg is ($chk.current)" "Run 'ygg self-update' or lower 'min_ygg' in ygg.toml")]
+        let example = (if $field == "min_ygg" { "0.3.0" } else { "0.1.0" })
+        return [(lint-finding "schema" "error" $"ygg.toml \(($field)\)" $"Field '($field)' must be a SemVer string" $"Set ($field) = \"($example)\" in ygg.toml")]
+    }
+    let v = ($raw | str trim)
+    if ($v == "") {
+        return []
+    }
+    if $check_engine {
+        let chk = (check-min-ygg $v)
+        if not $chk.ok {
+            return [(lint-finding "schema" "error" $"ygg.toml \(($field)\)" $chk.detail $chk.fix)]
+        }
+    } else if not (parse-semver $v).valid {
+        return [(lint-finding "schema" "error" $"ygg.toml \(($field)\)" $"Invalid ($field) '($v)': expected SemVer \(e.g. '0.1.0' or '1.2.3-rc.1'\)" $"Use a valid SemVer string for '($field)' in ygg.toml")]
     }
     []
 }
@@ -287,16 +275,16 @@ export def lint-schemas [mod_dir: string]: nothing -> record<findings: list<reco
 
     if $manifest != null {
         $findings = ($findings | append (validate-os-field $manifest.os))
-        $findings = ($findings | append (validate-version-field ($manifest.version? | default "")))
-        $findings = ($findings | append (validate-min-ygg-field ($manifest.min_ygg? | default "")))
+        $findings = ($findings | append (validate-semver-field "version" ($manifest.version? | default "") false))
+        $findings = ($findings | append (validate-semver-field "min_ygg" ($manifest.min_ygg? | default "") true))
         $findings = ($findings | append (validate-pkg-managers ($manifest.packages? | default {}) "[packages]"))
         $findings = ($findings | append (validate-scope-pkg-managers ($manifest.scope? | default {})))
         $findings = ($findings | append (validate-containers ($manifest.containers? | default null) "[containers]"))
         $findings = ($findings | append (validate-scope-containers ($manifest.scope? | default {})))
     } else {
         $findings = ($findings | append (validate-os-field ($raw_ygg.os? | default null)))
-        $findings = ($findings | append (validate-version-field ($raw_ygg.version? | default null)))
-        $findings = ($findings | append (validate-min-ygg-field ($raw_ygg.min_ygg? | default null)))
+        $findings = ($findings | append (validate-semver-field "version" ($raw_ygg.version? | default null) false true))
+        $findings = ($findings | append (validate-semver-field "min_ygg" ($raw_ygg.min_ygg? | default null) true true))
         $findings = ($findings | append (validate-pkg-managers ($raw_ygg.packages? | default null) "[packages]"))
         $findings = ($findings | append (validate-scope-pkg-managers ($raw_ygg.scope? | default null)))
         $findings = ($findings | append (validate-containers ($raw_ygg.containers? | default null) "[containers]"))
@@ -873,6 +861,8 @@ def load-lint-fixtures [
 def map-preflight-fix [reason: string]: nothing -> string {
     match $reason {
         "missing_dependency" => "Add a ci/hosts/*.toml fixture declaring this dependency, or add the module to host.toml",
+        "invalid_min_ygg" => "Use a valid SemVer string for 'min_ygg' in ygg.toml",
+        "incompatible_ygg_version" => "Run 'ygg self-update' or lower 'min_ygg' in ygg.toml",
         "nesting_conflict" => "Do not link both a parent directory and a path inside it; split the directory link into per-file links or glob /*",
         "ownership_conflict" => "Point the glob destination to a regular directory instead of an unmanaged symlink/junction",
         "missing_source" => "Add the missing source file/directory to the module or fix the link key",
@@ -941,6 +931,10 @@ def run-single-plan-check [
     }
 
     for p in $res.problems {
+        # L1 (lint-schemas) already reports min_ygg findings once for the linted module.
+        if ($p.module == $mod_name) and ($p.reason in ["invalid_min_ygg", "incompatible_ygg_version"]) {
+            continue
+        }
         let is_unverified_dep = (not $has_fixture) and ($p.reason == "missing_dependency")
         let sev = if $is_unverified_dep { "warn" } else { "error" }
         let target = $"($p.module): ($p.key)"

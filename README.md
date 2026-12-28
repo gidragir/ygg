@@ -155,6 +155,8 @@ Modules can define configurations within a single `ygg.toml` or split them into 
 
 ```toml
 name = "omni-dotfiles"
+version = "1.0.0"            # optional SemVer 2.0.0 module version
+min_ygg = "0.4.0"            # optional minimum ygg engine version (SemVer 2.0.0)
 description = "Universal developer setup"
 os = ["linux", "windows", "macos"]
 
@@ -262,6 +264,7 @@ ygg lint [path] [--packages] [--os <list>] [--json]
 `ygg lint` runs read-only checks inside ephemeral temporary sandboxes (cleaned up automatically) and exits with code `1` only when at least one `error` finding is reported (`warn` and `info` exit `0`):
 
 * **L1 (Schemas):** parses `ygg.toml` and companion TOML files (`packages.toml`, `links.toml`, `env.toml`, `aliases.toml`, `services.toml`, `secrets.example.toml`); warns on unknown top-level keys in `ygg.toml` and validates `os` values and package manager names.
+* **L1 (Schemas):** parses `ygg.toml` and companion manifests (`packages.toml`, `links.toml`, `env.toml`, `aliases.toml`, `services.toml`, `secrets.example.toml`), flags unknown top-level keys, validates SemVer for optional `version` / `min_ygg` and engine compatibility (`current >= min_ygg`).
 * **L2 (Sources):** verifies every declared source in `[links]`, `[save]`, and `[containers]` across base and **all** `[scope.*]` sections (including `mode = "dir"` directory targets).
 * **L3 (Scopes):** parses every `[scope.*]` expression.
 * **L4 (`setup.nu`):** checks `setup.nu` syntax with the engine SDK include path (`nu-check`).
@@ -298,21 +301,21 @@ Run `ygg lint` automatically before pushing a module repository:
 
 ### 3. Module CI (`.github/workflows/ygg.yml`)
 
-Connect the reusable workflow from your module repository in 5 lines (pin `@vX.Y.Z` to the engine release tag, e.g. `@v0.3.0`):
+Connect the reusable workflow from your module repository in 5 lines (pin `@vX.Y.Z` to the engine release tag, e.g. `@v0.4.0`):
 
 ```yaml
 name: ygg
 on: [push, pull_request]
 jobs:
   check:
-    uses: gidragir/ygg/.github/workflows/module-check.yml@v0.3.0
+    uses: gidragir/ygg/.github/workflows/module-check.yml@v0.4.0
 ```
 
 The workflow reads `os` (and distro `[scope.*]` targets) from `ygg.toml`, builds a native runner/container matrix (`windows-latest`, `macos-latest`, `ubuntu-latest`, `archlinux:latest`, `fedora:latest`), and runs `ygg lint` per target. Optional `with:` inputs:
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `ygg-version` | `'v0.3.0'` | Engine Git ref (tag, branch, or SHA) to run |
+| `ygg-version` | `'v0.4.0'` | Engine Git ref (tag, branch, or SHA) to run |
 | `module-path` | `'.'` | Path to the module inside the caller repository |
 | `packages` | `true` | Probe declared packages (`--packages`) |
 | `os` | `''` | Comma-separated OS target override |
@@ -330,14 +333,14 @@ permissions:
   contents: write
 jobs:
   release:
-    uses: gidragir/ygg/.github/workflows/module-release.yml@v0.3.0
+    uses: gidragir/ygg/.github/workflows/module-release.yml@v0.4.0
 ```
 
 The workflow runs `module-check.yml` first, then executes real installs per target runner/container (using a non-root `yggbuilder` user with passwordless `sudo` inside Arch/Fedora containers for `paru` AUR builds), and grants `contents: write` only to the final `release` job. Optional `with:` inputs:
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `ygg-version` | `'v0.3.0'` | Engine Git ref (tag, branch, or SHA) to run |
+| `ygg-version` | `'v0.4.0'` | Engine Git ref (tag, branch, or SHA) to run |
 | `module-path` | `'.'` | Path to the module inside the caller repository |
 | `packages` | `true` | Check and install declared packages (`false` passes `--skip-packages`) |
 | `os` | `''` | Comma-separated OS target override |
@@ -393,7 +396,7 @@ wsb tests\sandbox.wsb
 mise run release --dry-run   # show the computed version and the plan
 mise run release             # bump YGG_VERSION, regenerate CHANGELOG.md, commit (and tag when on main)
 mise run release 1.0.0-rc.1  # explicit version
-git push --atomic origin main v0.3.0
+git push --atomic origin main v0.4.0
 ```
 
 If `main` only accepts pull requests, run `mise run release` on a branch, merge the PR, then run `mise run release-tag` on the updated `main` and push the tag.

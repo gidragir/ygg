@@ -94,6 +94,15 @@ export const KNOWN_OS_VALUES = ["linux", "windows", "macos", "darwin", "unix", "
 # Distribution auto-scopes emitted by detect-host-os
 export const DISTRO_AUTO_SCOPES = ["arch", "cachyos", "ubuntu", "debian", "pop", "mint", "fedora", "rhel", "centos", "opensuse", "sles", "opensuse-tumbleweed", "opensuse-leap"]
 
+# Read an optional string field from a manifest table, rejecting non-string values.
+def read-optional-str [raw: record, key: string, mod_dir: string]: nothing -> string {
+    let val = ($raw | get -o $key | default "")
+    if ($val | describe) != "string" {
+        error make { msg: $"Module manifest in '($mod_dir)': field '($key)' must be a string" }
+    }
+    $val | str trim
+}
+
 # Load module manifest ygg.toml and merge optional packages.toml, links.toml, env.toml, aliases.toml
 export def load-module-manifest [mod_dir: string]: nothing -> record {
     let ygg_path = ($mod_dir | path join "ygg.toml")
@@ -109,18 +118,8 @@ export def load-module-manifest [mod_dir: string]: nothing -> record {
         error make { msg: $"Module manifest in '($mod_dir)' missing required field 'name'" }
     }
 
-    # Validate optional version and min_ygg
-    let mod_version_raw = ($raw.version? | default "")
-    if ($mod_version_raw != null) and (($mod_version_raw | describe) != "string") {
-        error make { msg: $"Module manifest in '($mod_dir)': field 'version' must be a string" }
-    }
-    let mod_version = ($mod_version_raw | default "" | str trim)
-
-    let mod_min_ygg_raw = ($raw.min_ygg? | default "")
-    if ($mod_min_ygg_raw != null) and (($mod_min_ygg_raw | describe) != "string") {
-        error make { msg: $"Module manifest in '($mod_dir)': field 'min_ygg' must be a string" }
-    }
-    let mod_min_ygg = ($mod_min_ygg_raw | default "" | str trim)
+    let mod_version = (read-optional-str $raw "version" $mod_dir)
+    let mod_min_ygg = (read-optional-str $raw "min_ygg" $mod_dir)
 
     # Validate os
     let mod_os_raw = ($raw.os? | default null)

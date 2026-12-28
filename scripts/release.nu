@@ -7,13 +7,15 @@
 #
 # Local entry points: `mise run release [version] [--dry-run]` and `mise run release-tag`.
 
-export use ../src/engine.nu [read-ygg-version]
+export use ../src/engine.nu [read-ygg-version, parse-semver]
 
-const SEMVER = '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$'
+def is-release-semver [v: string]: nothing -> bool {
+    (not ($v | str contains "+")) and (parse-semver $v).valid and (not ($v | str starts-with "v"))
+}
 
 # "" when `tag` is a v<semver> tag for `version`, otherwise the reason it is not
 export def release-tag-error [tag: string, version: string]: nothing -> string {
-    if not (($tag | str starts-with "v") and (($tag | str substring 1..) =~ $SEMVER)) {
+    if not (($tag | str starts-with "v") and (is-release-semver ($tag | str substring 1..))) {
         return $"tag '($tag)' is not v<semver> \(e.g. v1.2.3 or v1.2.3-rc.1\)"
     }
     if ($tag != $"v($version)") {
@@ -30,7 +32,7 @@ export def is-prerelease [tag: string]: nothing -> bool {
 # "v0.3.0" / "0.3.0" -> "0.3.0"; error for anything that is not semver
 export def normalize-version [raw: string]: nothing -> string {
     let v = ($raw | str trim | str replace --regex '^v' '')
-    if not ($v =~ $SEMVER) {
+    if not (is-release-semver $v) {
         error make { msg: $"'($raw)' is not a semver version \(e.g. 0.3.0 or 1.0.0-rc.1\)" }
     }
     $v
