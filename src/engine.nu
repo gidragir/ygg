@@ -16,6 +16,9 @@ export def parse-semver [v: string]: nothing -> record<valid: bool, raw: string,
         return { valid: false, raw: $raw, major: 0, minor: 0, patch: 0, prerelease: "" }
     }
     let row = ($m | first)
+    if ([$row.major, $row.minor, $row.patch] | any { |s| ($s | str length) > 18 }) {
+        return { valid: false, raw: $raw, major: 0, minor: 0, patch: 0, prerelease: "" }
+    }
     let nums = (try {
         {
             ok: true,
