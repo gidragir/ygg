@@ -896,3 +896,37 @@ export def test_lint_module_check_workflow_matrix_handles_malformed_packages_and
         assert ($out_txt | str contains "has-mise=true")
     }
 }
+
+export def test_lint_version_and_min_ygg [] {
+    with-temp-ygg { |home|
+        # Valid version & satisfied min_ygg
+        let d_ok = ($home | path join "modules" "lint-ver-ok")
+        mkdir $d_ok
+        "name = \"lint-ver-ok\"\nversion = \"1.0.0\"\nmin_ygg = \"0.3.0\"\nos = [\"linux\", \"windows\"]\n" | save -f ($d_ok | path join "ygg.toml")
+        let ok_res = (with-env { YGG_MOCK_ENGINE_VERSION: "0.4.0" } {
+            lint-schemas $d_ok
+        })
+        assert ($ok_res.findings | where severity == "error" | is-empty)
+        assert ($ok_res.findings | where target == "ygg.toml (version)" | is-empty)
+        assert ($ok_res.findings | where target == "ygg.toml (min_ygg)" | is-empty)
+
+        # Invalid version & incompatible min_ygg
+        let d_bad = ($home | path join "modules" "lint-ver-bad")
+        mkdir $d_bad
+        "name = \"lint-ver-bad\"\nversion = \"not-semver\"\nmin_ygg = \"0.5.0\"\nos = [\"linux\", \"windows\"]\n" | save -f ($d_bad | path join "ygg.toml")
+        let bad_res = (with-env { YGG_MOCK_ENGINE_VERSION: "0.4.0" } {
+            lint-schemas $d_bad
+        })
+        assert ($bad_res.findings | any { |f| ($f.severity == "error") and ($f.target == "ygg.toml (version)") })
+        assert ($bad_res.findings | any { |f| ($f.severity == "error") and ($f.target == "ygg.toml (min_ygg)") and ($f.detail | str contains "0.5.0") and ($f.detail | str contains "0.4.0") })
+
+        # Invalid min_ygg syntax
+        let d_inv = ($home | path join "modules" "lint-min-inv")
+        mkdir $d_inv
+        "name = \"lint-min-inv\"\nmin_ygg = \"latest\"\nos = [\"linux\", \"windows\"]\n" | save -f ($d_inv | path join "ygg.toml")
+        let inv_res = (with-env { YGG_MOCK_ENGINE_VERSION: "0.4.0" } {
+            lint-schemas $d_inv
+        })
+        assert ($inv_res.findings | any { |f| ($f.severity == "error") and ($f.target == "ygg.toml (min_ygg)") and ($f.detail | str contains "Invalid min_ygg") })
+    }
+}

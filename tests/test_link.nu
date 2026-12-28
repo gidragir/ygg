@@ -1710,3 +1710,35 @@ export def test_retarget_link_moved_between_modules [] {
         }
     }
 }
+
+export def test_preflight_min_ygg_gate [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let mod_dir = ($home | path join "modules" "compat-mod")
+        mkdir $mod_dir
+        "name = \"compat-mod\"\nversion = \"1.0.0\"\nmin_ygg = \"0.4.0\"\nos = [\"linux\", \"windows\", \"macos\"]\n" | save -f ($mod_dir | path join "ygg.toml")
+        "[[modules]]\nname = \"compat-mod\"\n" | save -f ($home | path join "host.toml")
+
+        let plan = (resolve-effective-plan $home)
+
+        let p_old = (with-env { YGG_MOCK_ENGINE_VERSION: "0.3.0" } {
+            preflight-check $home $plan --quiet
+        })
+        assert equal ($p_old | length) 1
+        assert equal $p_old.0.reason "incompatible_ygg_version"
+        assert ($p_old.0.detail | str contains "0.4.0")
+
+        let p_ok = (with-env { YGG_MOCK_ENGINE_VERSION: "0.4.0" } {
+            preflight-check $home $plan --quiet
+        })
+        assert ($p_ok | is-empty)
+
+        "name = \"compat-mod\"\nmin_ygg = \"bad\"\nos = [\"linux\", \"windows\", \"macos\"]\n" | save -f ($mod_dir | path join "ygg.toml")
+        let plan_bad = (resolve-effective-plan $home)
+        let p_bad = (with-env { YGG_MOCK_ENGINE_VERSION: "0.4.0" } {
+            preflight-check $home $plan_bad --quiet
+        })
+        assert equal ($p_bad | length) 1
+        assert equal $p_bad.0.reason "invalid_min_ygg"
+    }
+}

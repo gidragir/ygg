@@ -4,6 +4,7 @@
 use state.nu [load-state, save-state, expand-target-path, backup-existing, fs-windows, to-win32-path, has-wildcard]
 use env.nu [validate-secret-providers, load-secrets-env]
 use container.nu [check-container-stacks]
+use engine.nu [check-min-ygg]
 use progress.nu [progress-clear-line]
 
 # Make a file executable (owner) if it is not already; chmod stderr is suppressed.
@@ -1231,7 +1232,7 @@ export def preflight-check [
 ]: nothing -> list<record<module: string, key: string, reason: string, detail: string>> {
     mut problems = []
 
-    # 0. Module dependencies (RFC-031): all declared depends_on modules must be in active plan
+    # 0. Module dependencies (RFC-031) & min_ygg engine compatibility
     let active_mods = ($plan | get -o modules | default [])
     let active_names = ($active_mods | each { |m| $m.name })
     for m in $active_mods {
@@ -1244,6 +1245,23 @@ export def preflight-check [
                     key: "depends_on",
                     reason: "missing_dependency",
                     detail: $"Module '($m.name)' depends on '($dep)', but '($dep)' is not in active modules"
+                })
+            }
+        }
+        let min_ygg = ($m | get -o min_ygg | default (if $manifest != null { $manifest | get -o min_ygg | default "" } else { "" }))
+        if ($min_ygg != "") {
+            let chk = (check-min-ygg $min_ygg)
+            if not $chk.ok {
+                let detail = if $chk.reason == "invalid_min_ygg" {
+                    $"Module '($m.name)' has invalid min_ygg '($chk.required)': expected SemVer \(e.g. '0.3.0'\)"
+                } else {
+                    $"Module '($m.name)' requires ygg >= ($chk.required), but running ygg is ($chk.current). Run 'ygg self-update'."
+                }
+                $problems = ($problems | append {
+                    module: $m.name,
+                    key: "min_ygg",
+                    reason: $chk.reason,
+                    detail: $detail
                 })
             }
         }

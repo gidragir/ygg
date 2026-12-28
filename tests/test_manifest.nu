@@ -605,3 +605,34 @@ export def test_list_module_scopes_without_activation [] {
         assert (not ("windows" in $DISTRO_AUTO_SCOPES))
     }
 }
+
+export def test_manifest_version_and_min_ygg [] {
+    with-temp-ygg { |home|
+        let mod_ok = ($home | path join "modules" "ver-ok")
+        mkdir $mod_ok
+        ([
+            'name = "ver-ok"'
+            'version = "1.2.3"'
+            'min_ygg = "0.3.0"'
+            'os = ["linux", "windows"]'
+        ] | str join "\n") | save -f ($mod_ok | path join "ygg.toml")
+        let m = (load-module-manifest $mod_ok)
+        assert equal $m.version "1.2.3"
+        assert equal $m.min_ygg "0.3.0"
+        assert ("version" in $YGG_MANIFEST_KEYS)
+        assert ("min_ygg" in $YGG_MANIFEST_KEYS)
+
+        let mod_empty = ($home | path join "modules" "ver-empty")
+        mkdir $mod_empty
+        "name = \"ver-empty\"\nos = [\"linux\"]\n" | save -f ($mod_empty | path join "ygg.toml")
+        let m2 = (load-module-manifest $mod_empty)
+        assert equal $m2.version ""
+        assert equal $m2.min_ygg ""
+
+        let mod_bad = ($home | path join "modules" "ver-bad")
+        mkdir $mod_bad
+        "name = \"ver-bad\"\nversion = 123\nos = [\"linux\"]\n" | save -f ($mod_bad | path join "ygg.toml")
+        let err = (try { load-module-manifest $mod_bad; "" } catch { |e| $e.msg })
+        assert ($err | str contains "version") $err
+    }
+}

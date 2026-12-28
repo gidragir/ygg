@@ -127,3 +127,32 @@ export def test_self_update_rejects_unknown_channel_and_non_git_dir [] {
         assert ($err2 | str contains "not a git checkout") $err2
     }
 }
+
+export def test_semver_parse_compare_and_min_ygg [] {
+    assert equal (parse-semver "0.4.0").valid true
+    assert equal (parse-semver "v1.2.3-rc.1+build.7").major 1
+    assert equal (parse-semver "v1.2.3-rc.1+build.7").prerelease "rc.1"
+    assert equal (parse-semver "01.0.0").valid false
+    assert equal (parse-semver "latest").valid false
+
+    assert equal (compare-semver "0.3.0" "0.4.0") (-1)
+    assert equal (compare-semver "v0.4.0" "0.4.0") 0
+    assert equal (compare-semver "0.4.0-rc.1" "0.4.0") (-1)
+    assert equal (compare-semver "0.4.0-rc.2" "0.4.0-rc.10") (-1)
+    assert equal (compare-semver "1.0.0" "0.99.99") 1
+
+    assert (check-min-ygg "" "0.3.0").ok
+    assert (check-min-ygg "0.3.0" "0.4.0").ok
+    assert (check-min-ygg "0.4.0" "0.4.0").ok
+    let fail = (check-min-ygg "0.5.0" "0.4.0")
+    assert (not $fail.ok)
+    assert equal $fail.reason "incompatible_ygg_version"
+    let bad = (check-min-ygg "nope" "0.4.0")
+    assert (not $bad.ok)
+    assert equal $bad.reason "invalid_min_ygg"
+
+    with-env { YGG_MOCK_ENGINE_VERSION: "0.2.5" } {
+        assert equal (current-engine-version) "0.2.5"
+        assert (not (check-min-ygg "0.3.0").ok)
+    }
+}

@@ -4,7 +4,110 @@
 use progress.nu [progress-step]
 
 const STABLE_TAG = '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'
+const SEMVER_RE = '^v?(?<major>0|[1-9]\d*)\.(?<minor>0|[1-9]\d*)\.(?<patch>0|[1-9]\d*)(?:-(?<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$'
 const CHANNELS = ["stable", "main"]
+const ENGINE_YGG_BIN = (path self | path dirname | path join ".." "bin" "ygg.nu")
+
+# Parse a SemVer 2.0.0 string (optional leading `v` and build metadata `+...`).
+export def parse-semver [v: string]: nothing -> record<valid: bool, raw: string, major: int, minor: int, patch: int, prerelease: string> {
+    let raw = ($v | str trim)
+    if ($raw == "") {
+        return { valid: false, raw: $raw, major: 0, minor: 0, patch: 0, prerelease: "" }
+    }
+    let m = ($raw | parse --regex $SEMVER_RE)
+    if ($m | is-empty) {
+        return { valid: false, raw: $raw, major: 0, minor: 0, patch: 0, prerelease: "" }
+    }
+    let row = ($m | first)
+    {
+        valid: true,
+        raw: $raw,
+        major: ($row.major | into int),
+        minor: ($row.minor | into int),
+        patch: ($row.patch | into int),
+        prerelease: ($row.pre? | default "")
+    }
+}
+
+# Compare two SemVer 2.0.0 strings: returns -1 if a < b, 0 if a == b, 1 if a > b.
+export def compare-semver [a: string, b: string]: nothing -> int {
+    let pa = (parse-semver $a)
+    let pb = (parse-semver $b)
+    if not $pa.valid {
+        error make { msg: $"Invalid semver '($a)'" }
+    }
+    if not $pb.valid {
+        error make { msg: $"Invalid semver '($b)'" }
+    }
+    if $pa.major != $pb.major {
+        return (if $pa.major < $pb.major { -1 } else { 1 })
+    }
+    if $pa.minor != $pb.minor {
+        return (if $pa.minor < $pb.minor { -1 } else { 1 })
+    }
+    if $pa.patch != $pb.patch {
+        return (if $pa.patch < $pb.patch { -1 } else { 1 })
+    }
+    if $pa.prerelease == $pb.prerelease {
+        return 0
+    }
+    if $pa.prerelease == "" { return 1 }
+    if $pb.prerelease == "" { return (-1) }
+
+    let ia = ($pa.prerelease | split row ".")
+    let ib = ($pb.prerelease | split row ".")
+    let n = ([$ia, $ib] | each { |x| $x | length } | math min)
+    for i in 0..<$n {
+        let xa = ($ia | get $i)
+        let xb = ($ib | get $i)
+        if $xa == $xb { continue }
+        let na = ($xa =~ '^[0-9]+$')
+        let nb = ($xb =~ '^[0-9]+$')
+        if $na and $nb {
+            let va = ($xa | into int)
+            let vb = ($xb | into int)
+            return (if $va < $vb { -1 } else { 1 })
+        } else if $na {
+            return (-1)
+        } else if $nb {
+            return 1
+        } else {
+            return (if $xa < $xb { -1 } else { 1 })
+        }
+    }
+    if ($ia | length) < ($ib | length) { -1 } else { 1 }
+}
+
+# Current running ygg engine version (mockable via YGG_MOCK_ENGINE_VERSION).
+export def current-engine-version []: nothing -> string {
+    let mock = ($env.YGG_MOCK_ENGINE_VERSION? | default "" | str trim)
+    if ($mock != "") {
+        return $mock
+    }
+    read-ygg-version $ENGINE_YGG_BIN
+}
+
+# Verify that running ygg version satisfies a module's optional `min_ygg` constraint.
+export def check-min-ygg [
+    min_ygg: string,
+    current: string = ""
+]: nothing -> record<ok: bool, reason: string, current: string, required: string> {
+    let req = ($min_ygg | str trim)
+    let cur = (if ($current | str trim) != "" { $current | str trim } else { current-engine-version })
+    if ($req == "") {
+        return { ok: true, reason: "", current: $cur, required: "" }
+    }
+    if not (parse-semver $req).valid {
+        return { ok: false, reason: "invalid_min_ygg", current: $cur, required: $req }
+    }
+    if not (parse-semver $cur).valid {
+        return { ok: true, reason: "", current: $cur, required: $req }
+    }
+    if (compare-semver $cur $req) < 0 {
+        return { ok: false, reason: "incompatible_ygg_version", current: $cur, required: $req }
+    }
+    { ok: true, reason: "", current: $cur, required: $req }
+}
 
 # Version from `const YGG_VERSION = "..."` in bin/ygg.nu (the single source of truth)
 export def read-ygg-version [file: string]: nothing -> string {

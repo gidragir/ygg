@@ -86,7 +86,7 @@ export def merge-services-deep [base: any, overlay: any]: any -> any {
 }
 
 # Top-level keys recognized in ygg.toml
-export const YGG_MANIFEST_KEYS = ["name", "os", "depends_on", "description", "config", "packages", "links", "save", "services", "env", "aliases", "path", "scope", "doctor", "containers", "setup"]
+export const YGG_MANIFEST_KEYS = ["name", "version", "min_ygg", "os", "depends_on", "description", "config", "packages", "links", "save", "services", "env", "aliases", "path", "scope", "doctor", "containers", "setup"]
 
 # Supported OS and distribution tokens for ygg.toml `os` field
 export const KNOWN_OS_VALUES = ["linux", "windows", "macos", "darwin", "unix", "arch", "cachyos", "ubuntu", "debian", "pop", "mint", "fedora", "rhel", "centos", "opensuse", "sles", "opensuse-tumbleweed", "opensuse-leap"]
@@ -108,6 +108,19 @@ export def load-module-manifest [mod_dir: string]: nothing -> record {
     if ($mod_name == "") {
         error make { msg: $"Module manifest in '($mod_dir)' missing required field 'name'" }
     }
+
+    # Validate optional version and min_ygg
+    let mod_version_raw = ($raw.version? | default "")
+    if ($mod_version_raw != null) and (($mod_version_raw | describe) != "string") {
+        error make { msg: $"Module manifest in '($mod_dir)': field 'version' must be a string" }
+    }
+    let mod_version = ($mod_version_raw | default "" | str trim)
+
+    let mod_min_ygg_raw = ($raw.min_ygg? | default "")
+    if ($mod_min_ygg_raw != null) and (($mod_min_ygg_raw | describe) != "string") {
+        error make { msg: $"Module manifest in '($mod_dir)': field 'min_ygg' must be a string" }
+    }
+    let mod_min_ygg = ($mod_min_ygg_raw | default "" | str trim)
 
     # Validate os
     let mod_os_raw = ($raw.os? | default null)
@@ -132,6 +145,8 @@ export def load-module-manifest [mod_dir: string]: nothing -> record {
 
     mut manifest = {
         name: $mod_name,
+        version: $mod_version,
+        min_ygg: $mod_min_ygg,
         os: $norm_os,
         depends_on: $raw_depends,
         description: ($raw.description? | default ""),
