@@ -356,7 +356,7 @@ export def test_completions_generators_reuse_complete_helper [] {
         # Syntax-check generated shell scripts when corresponding shell is installed
         let bash_out = ($home | path join "ygg.bash")
         ^nu $ygg_bin completions bash | save -f $bash_out
-        if (which bash | is-not-empty) {
+        if (which bash | is-not-empty) and ((^bash -c "exit 0" | complete).exit_code == 0) {
             let res = (^bash -n $bash_out | complete)
             assert equal $res.exit_code 0 $res.stderr
         }

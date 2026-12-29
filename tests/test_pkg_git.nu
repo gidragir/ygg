@@ -779,7 +779,12 @@ os = ["linux", "windows", "macos", "cachyos"]
 
         # Locations outside modules/: under the user home -> "~", elsewhere unchanged
         let user_home = ("~" | path expand)
-        let outside = ($home | path dirname | path join "elsewhere")
+        let candidate_outside = ($home | path dirname | path join "elsewhere")
+        let outside = if (try { ($candidate_outside | path relative-to $user_home) != "" } catch { false }) {
+            ($user_home | path dirname | path dirname | path join "ygg-elsewhere")
+        } else {
+            $candidate_outside
+        }
         let rows = (status-table-rows [
             { path: ($home | path join "modules" "linked"), target: ($user_home | path join "work" "linked") }
             { path: ($user_home | path join "dots"), target: ($user_home | path join "dots") }

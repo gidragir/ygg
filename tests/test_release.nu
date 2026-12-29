@@ -349,12 +349,12 @@ export def test_package_descriptor_renderers [] {
     let pb = (render-aur-pkgbuild "0.4.0" $tar_sha)
     assert ($pb | str contains "pkgname=ygg-cli")
     assert ($pb | str contains "pkgver=0.4.0")
-    assert ($pb | str contains "depends=('nushell>=0.116')")
+    assert ($pb | str contains "depends=('nushell>=0.118.0')")
     assert ($pb | str contains $"sha256sums=\('($tar_sha)'\)")
 
     let si = (render-aur-srcinfo "0.4.0" $tar_sha)
     assert ($si | str contains "pkgbase = ygg-cli")
-    assert ($si | str contains "depends = nushell>=0.116")
+    assert ($si | str contains "depends = nushell>=0.118.0")
     assert ($si | str contains $"sha256sums = ($tar_sha)")
 
     # Write descriptors and validate error handling

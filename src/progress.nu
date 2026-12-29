@@ -117,7 +117,7 @@ export def format-progress-done [
     label: string
     elapsed_sec: float
 ]: nothing -> string {
-    let secs = ($elapsed_sec | math round --precision 1 | into string)
+    let secs = ($elapsed_sec | math round --precision 1 | into string | str replace "," ".")
     let formatted_secs = if ($secs | str contains ".") { $secs } else { $"($secs).0" }
     $"[($status)] ($label) \(($formatted_secs)s\)"
 }
