@@ -3,7 +3,8 @@
 
 use ../state.nu [get-ygg-home, assert-sandbox-home, ensure-ygg-dirs, acquire-host-lock, release-host-lock, new-backup-id]
 use ../manifest.nu [load-host-config, resolve-effective-plan]
-use ../link.nu [resolve-link-targets, compute-link-ops, preflight-check, format-preflight-errors, probe-locked-targets]
+use ../link.nu [format-preflight-errors, probe-locked-targets]
+use ../change_plan.nu [build-change-plan, preflight-change-plan]
 use ../git.nu [add-module, discard-staged-module, register-staged-module, remove-module, capture-lock-snapshot-data, update-modules, save-lock-snapshot, pin-module, unpin-module, list-module-versions, rollback-modules]
 use ../apply.nu [assert-pkg-flags, apply-plan, print-backup-summary]
 use ../container.nu [ask-containers]
@@ -124,13 +125,14 @@ export def cmd-add [
         # `.state/tmp/clone-XXXX` to `modules/<name>` and may check out a pinned ref/rev.
         try {
             let plan = (resolve-effective-plan $ygg_home --extra-modules $extra)
-            let resolved = (resolve-link-targets $plan --sandbox=$effective_sandbox)
-            let ops = (compute-link-ops $ygg_home $resolved --force=$force --sandbox=$effective_sandbox)
-            let problems = (preflight-check $ygg_home $plan $resolved $ops --force=$force --quiet --sandbox=$effective_sandbox)
+            let change = (build-change-plan $ygg_home $plan --force=$force --sandbox=$effective_sandbox)
+            # host.toml variables of a new module can only be set once it is registered
+            let problems = (preflight-change-plan $ygg_home $plan $change --force=$force --quiet --sandbox=$effective_sandbox
+                | where reason != "missing_required_var")
             if ($problems | is-not-empty) {
                 error make { msg: (format-preflight-errors $problems) }
             }
-            let locked = (probe-locked-targets $ops)
+            let locked = (probe-locked-targets $change.ops)
             if ($locked | is-not-empty) {
                 error make { msg: (format-preflight-errors $locked) }
             }

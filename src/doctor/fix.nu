@@ -5,7 +5,7 @@
 # under the host lock, and they touch only objects owned by ygg (state records, links into YGG_HOME or
 # module directories, private files).
 
-use ../state.nu [load-state, save-state, fs-windows, restrict-file-access]
+use ../state.nu [load-state, inspect-state-file, save-state, fs-windows, restrict-file-access]
 use ../link.nu [is-link-or-junction, remove-link-only]
 
 # Acknowledge the shadow findings of `report` (state.acks.shadow = their {target, backup}; entries of
@@ -25,12 +25,17 @@ export def ack-shadow [ygg_home: string, report: list]: nothing -> list<record> 
 #   - state_orphan: link on disk (if it is a symlink) removed via remove-link-only, then the record is dropped from
 #     state.links / state.copies; a copy stays on disk (`record removed, file left in place`)
 # Unsafe checks (sync, shadow, etc.): skipped.
+# A deployed template or private file is never removed or forgotten here: that is `ygg apply`.
+# A corrupt or newer state.json: nothing at all is changed.
 # Returns list of records describing fixed findings with status: "fixed" or "failed".
 export def doctor-fix [
     ygg_home: string,
     findings: list<record>,
     --sandbox: string = ""
 ]: nothing -> list<record> {
+    if (inspect-state-file $ygg_home).status in ["corrupt", "newer"] {
+        return ($findings | each { |f| $f | insert status "skipped" | insert action "state.json is corrupt or newer, nothing is changed" })
+    }
     let is_windows = (fs-windows)
     mut state = (load-state $ygg_home)
     mut state_changed = false
@@ -68,6 +73,10 @@ export def doctor-fix [
                 }
             }
             "state_orphan" => {
+                if ($target in ($state.templates | columns)) or ($target in ($state.secret_files | columns)) {
+                    $fixed_list = ($fixed_list | append ($f | insert status "skipped" | insert action "deployed template or private file, run ygg apply"))
+                    continue
+                }
                 let in_links = ($target in ($state.links | columns))
                 let in_copies = ($target in ($state.copies | columns))
                 if $in_links or $in_copies {

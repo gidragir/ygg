@@ -7,7 +7,10 @@ use ../src/state.nu *
 use ../src/manifest.nu *
 use ../src/link.nu *
 use ../src/doctor.nu *
-use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli]
+use ../src/change_plan.nu [build-change-plan, preflight-change-plan, write-artifacts]
+use ../src/private.nu [apply-private-files]
+use ../src/git.nu [copy-sync-status, modules-status]
+use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli, prepend-path-env, run-ygg]
 
 # Module source directory outside YGG_HOME, linked into modules/<name>
 def make-module [home: string, name: string, toml: string]: nothing -> string {
@@ -1482,5 +1485,240 @@ psgallery = ["PSReadLine"]' | save -f ($mod_dir | path join "ygg.toml")
             assert ($rows.0.detail | str contains "pwsh") $"expected 'pwsh' in detail: ($rows.0.detail)"
             assert ($rows.0.fix | str contains "pwsh") $"expected 'pwsh' in fix: ($rows.0.fix)"
         }
+    }
+}
+
+# ---- Wave 2: state schema, secret providers, templates and private files ----
+
+def state-file [home: string]: nothing -> string {
+    $home | path join ".state" "state.json"
+}
+
+# Deploy templates, links and private files the way apply will
+def deploy-all [home: string]: nothing -> nothing {
+    ensure-ygg-dirs $home
+    let plan = (resolve-effective-plan $home)
+    let change = (build-change-plan $home $plan)
+    assert equal (preflight-change-plan $home $plan $change --quiet) []
+    assert equal (write-artifacts $home $change.artifacts).failed []
+    assert equal (apply-links $home $plan --resolved $change.resolved --ops $change.ops --skip-preflight).failed []
+    assert equal (apply-private-files $home $change.resolved.private_targets $change.private_ops $plan.secrets_config).failed []
+}
+
+def age-env [home: string]: nothing -> record {
+    let root = ($home | path dirname)
+    let bin = ($root | path join "bin")
+    write-mock-cli $bin "age" 'echo SECRET-PLAIN' 'echo SECRET-PLAIN'
+    "AGE-SECRET-KEY" | save -f ($root | path join "identity.txt")
+    prepend-path-env $bin | merge { YGG_AGE_IDENTITY: ($root | path join "identity.txt") }
+}
+
+const PRIVATE_TOML = 'name = "m"
+os = ["linux", "windows", "macos"]
+[templates]
+"p.tmpl" = { target = "~/priv/p", private = true }
+[secret_files]
+"s.age" = "~/priv/s"
+'
+
+# Deployed private template and secret file; returns their destinations
+def setup-private-module [home: string]: nothing -> list<string> {
+    let src = (make-module $home "m" $PRIVATE_TOML)
+    "token\n" | save -f ($src | path join "p.tmpl")
+    "ciphertext" | save -f ($src | path join "s.age")
+    write-host $home ["m"]
+    deploy-all $home
+    let dests = [(expand-target-path "~/priv/p"), (expand-target-path "~/priv/s")]
+    assert ($dests | all { |d| ($d | path type) == "file" })
+    $dests
+}
+
+# Link-mode and copy-mode public templates, deployed
+def setup-template-module [home: string]: nothing -> record {
+    let src = (make-module $home "m" 'name = "m"
+os = ["linux", "windows", "macos"]
+[vars]
+accent = "blue"
+[templates]
+"l.tmpl" = "~/l.conf"
+"c.tmpl" = { target = "~/c.conf", mode = "copy" }
+')
+    "{{ accent }}\n" | save -f ($src | path join "l.tmpl")
+    "{{ accent }}\n" | save -f ($src | path join "c.tmpl")
+    write-host $home ["m"]
+    deploy-all $home
+    { src: $src, l: (expand-target-path "~/l.conf"), c: (expand-target-path "~/c.conf") }
+}
+
+# regression: #86
+export def test_doctor_state_findings [] {
+    for c in [
+        { raw: '{broken', check: "state_corrupt", severity: "error" }
+        { raw: '{"schema_version":9}', check: "state_schema_newer", severity: "error" }
+        { raw: '{"links":{}}', check: "state_schema_outdated", severity: "warn" }
+    ] {
+        with-temp-ygg { |home|
+            ensure-ygg-dirs $home
+            let file = (state-file $home)
+            $c.raw | save -f $file
+            let r = (run-ygg "doctor" "--json")
+            assert equal $r.exit_code 2 $r.stderr
+            assert equal $r.stderr ""
+            let f = ($r.stdout | from json)
+            assert equal ($f | where check == $c.check | get severity) [$c.severity]
+            assert equal (open --raw $file) $c.raw "doctor must not write state.json"
+            if $c.check == "state_corrupt" {
+                assert (($f | where check == $c.check | first).fix | str contains "state.json.bak")
+            }
+        }
+    }
+}
+
+# regression: #86
+export def test_doctor_fix_refuses_broken_state [] {
+    for raw in ['{broken', '{"schema_version":9}'] {
+        with-temp-ygg { |home|
+            ensure-ygg-dirs $home
+            $raw | save -f (state-file $home)
+            let secrets = ($home | path join "secrets.toml")
+            "" | save -f $secrets
+            if $nu.os-info.family != "windows" { ^chmod 644 $secrets }
+            with-env { YGG_MOCK_WINDOWS_INSECURE_ACL: (if $nu.os-info.family == "windows" { "1" } else { "" }) } {
+                let r = (run-ygg "doctor" "--fix" "--yes" "--json")
+                let out = ($r.stdout | from json)
+                assert ($out.findings | any { |f| $f.check == "perm" }) $r.stdout
+                assert equal ($out.fixed | get status | uniq) ["skipped"]
+            }
+            assert equal (open --raw (state-file $home)) $raw
+            if $nu.os-info.family != "windows" {
+                assert equal (ls -l $secrets | get 0.mode) "rw-r--r--"
+            }
+        }
+    }
+}
+
+# regression: #85
+export def test_doctor_secret_file_tools_and_keys [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let src = (make-module $home "m" 'name = "m"
+os = ["linux", "windows", "macos"]
+[secret_files]
+"s.age" = "~/priv/s"
+')
+        "ciphertext" | save -f ($src | path join "s.age")
+        write-host $home ["m"]
+        let empty = ($home | path dirname | path join "empty-bin")
+        mkdir $empty
+        let no_path = (prepend-path-env $empty | columns | reduce -f {} { |k, acc| $acc | upsert $k [$empty] })
+        with-env ($no_path | merge { YGG_AGE_IDENTITY: ($home | path join "absent.txt") }) {
+            let f = (rows-of (run-doctor $home --sandbox $env.YGG_SANDBOX) "secret_file")
+            assert equal ($f | get severity) ["error", "error"]
+        }
+        'name = "m"
+os = ["linux", "windows", "macos"]
+' | save -f ($src | path join "ygg.toml")
+        with-env $no_path {
+            assert equal (rows-of (run-doctor $home --sandbox $env.YGG_SANDBOX) "secret_file") []
+        }
+    }
+}
+
+# regression: #85
+export def test_doctor_private_targets_permissions [] {
+    with-temp-ygg { |home|
+        with-env (age-env $home) {
+            let dests = (setup-private-module $home)
+            if $nu.os-info.family != "windows" {
+                for d in $dests { ^chmod 644 $d }
+            }
+            with-env { YGG_MOCK_WINDOWS_INSECURE_ACL: (if $nu.os-info.family == "windows" { "1" } else { "" }) } {
+                let f = (run-doctor $home --sandbox $env.YGG_SANDBOX)
+                assert equal ($f | where check == "perm" | get target | where { |t| $t in $dests } | sort) ($dests | sort)
+                assert equal (rows-of $f "template") []
+            }
+        }
+    }
+}
+
+# regression: #84
+export def test_doctor_template_host_edit_advice [] {
+    with-temp-ygg { |home|
+        let d = (setup-template-module $home)
+        for dest in [$d.c, $d.l] {
+            "mine\n" | save -f $dest
+            let report = (run-doctor $home --sandbox $env.YGG_SANDBOX)
+            let row = ($report | where { |r| ($r.check == "sync") and ($r.target == $dest) } | first)
+            assert ($row.fix | str contains "ygg apply --force")
+            assert (not ($row.fix | str contains "ygg save"))
+        }
+        assert equal (copy-sync-status (load-state $home) | where dest == $d.c | get status) ["template_modified"]
+        let row = (modules-status $home | first)
+        assert equal $row.links_ok false
+        assert equal $row.pending_save 0
+    }
+}
+
+# regression: #84
+export def test_doctor_orphans_cover_new_sections [] {
+    with-temp-ygg { |home|
+        with-env (age-env $home) {
+            let dests = (setup-private-module $home)
+            "modules = []\n" | save -f ($home | path join "host.toml")
+            let f = (run-doctor $home --sandbox $env.YGG_SANDBOX)
+            assert equal ($f | where check == "state_orphan" | get target | sort) ($dests | sort)
+            let before = (open --raw (state-file $home))
+            let res = (doctor-fix $home $f --sandbox $env.YGG_SANDBOX)
+            assert equal ($res | where check == "state_orphan" | get status | uniq) ["skipped"]
+            assert ($dests | all { |p| ($p | path type) == "file" })
+            assert equal (open --raw (state-file $home)) $before
+        }
+    }
+}
+
+# regression: #84
+export def test_doctor_fix_keeps_deployed_templates [] {
+    with-temp-ygg { |home|
+        let d = (setup-template-module $home)
+        "modules = []\n" | save -f ($home | path join "host.toml")
+        let before = (open --raw (state-file $home))
+        let res = (doctor-fix $home (run-doctor $home --sandbox $env.YGG_SANDBOX) --sandbox $env.YGG_SANDBOX)
+        assert equal ($res | where check == "state_orphan" | get status | uniq) ["skipped"]
+        assert equal (open --raw $d.l) "blue\n"
+        assert equal (open --raw $d.c) "blue\n"
+        assert equal (open --raw (state-file $home)) $before
+    }
+}
+
+# regression: #84
+export def test_doctor_template_problems_and_read_only [] {
+    with-temp-ygg { |home|
+        let d = (setup-template-module $home)
+        let clean = (run-doctor $home --sandbox $env.YGG_SANDBOX)
+        assert equal ($clean | where check in ["template", "sync", "link", "link_pending", "orphan_link"]) []
+        "{{ nope }}\n" | save -f ($d.src | path join "c.tmpl")
+        let before = (snapshot-tree ($home | path dirname))
+        let r = (run-ygg "doctor" "--json")
+        assert equal $r.stderr ""
+        let rows = ($r.stdout | from json | where check == "template")
+        assert equal ($rows | get severity) ["error"]
+        assert (($rows | first).detail | str contains "nope")
+        assert equal (snapshot-tree ($home | path dirname)) $before
+    }
+}
+
+# regression: #84
+export def test_doctor_add_preflight_checks_templates [] {
+    with-temp-ygg { |home|
+        setup-template-module $home | ignore
+        let root = ($home | path dirname)
+        let bad = ($root | path join "bad")
+        mkdir $bad
+        "name = \"bad\"\nos = [\"linux\", \"windows\", \"macos\"]\n[templates]\n\"b.tmpl\" = \"~/b.conf\"\n" | save -f ($bad | path join "ygg.toml")
+        "{{ nope }}\n" | save -f ($bad | path join "b.tmpl")
+        let r = (run-ygg "add" $bad "--skip-packages")
+        assert ($r.exit_code != 0)
+        assert ($r.stderr | str contains "nope") $r.stderr
+        assert equal (open ($home | path join "host.toml") | get modules.name) ["m"]
     }
 }
