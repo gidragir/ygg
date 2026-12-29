@@ -33,40 +33,81 @@ if ! command -v nu >/dev/null 2>&1; then
     exit 1
 fi
 
-# 4. Clone or update ygg engine in ~/.ygg/.engine
-#    YGG_CHANNEL=stable (default): latest v<semver> release tag; YGG_CHANNEL=main: tip of main
+# 4. Install or update ygg engine in ~/.ygg/.engine
+#    YGG_CHANNEL=stable (default): latest v<semver> release archive verified with SHA256
+#    YGG_CHANNEL=main: tip of main branch (git clone / fast-forward)
 YGG_DIR="${YGG_HOME:-$HOME/.ygg}"
 ENGINE_DIR="${YGG_DIR}/.engine"
+YGG_REPO="gidragir/ygg"
 YGG_CHANNEL="${YGG_CHANNEL:-stable}"
 case "$YGG_CHANNEL" in
     stable|main) ;;
     *) echo "Error: YGG_CHANNEL must be 'stable' or 'main' (got '$YGG_CHANNEL')." >&2; exit 1 ;;
 esac
 
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        echo "Error: sha256sum or shasum is required to verify release checksums." >&2
+        exit 1
+    fi
+}
+
 mkdir -p "$YGG_DIR"
-if [ ! -d "${ENGINE_DIR}/.git" ]; then
-    echo "==> Cloning ygg engine to ${ENGINE_DIR}..."
-    rm -rf "${ENGINE_DIR}"
-    git clone --quiet https://github.com/gidragir/ygg.git "${ENGINE_DIR}"
-elif [ -n "$(git -C "${ENGINE_DIR}" status --porcelain --untracked-files=no)" ]; then
+if [ -d "${ENGINE_DIR}/.git" ] && [ -n "$(git -C "${ENGINE_DIR}" status --porcelain --untracked-files=no)" ]; then
     echo "==> ${ENGINE_DIR} has uncommitted changes, leaving the engine as is." >&2
     YGG_CHANNEL=keep
-else
-    echo "==> Updating existing ygg engine in ${ENGINE_DIR}..."
-    git -C "${ENGINE_DIR}" fetch --quiet --tags --force origin
 fi
 
 if [ "$YGG_CHANNEL" = "stable" ]; then
-    YGG_TAG="$(git -C "${ENGINE_DIR}" tag --list 'v*' --sort=v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | tail -n 1 || true)"
-    if [ -n "$YGG_TAG" ]; then
-        echo "==> Using ygg release ${YGG_TAG}"
-        git -C "${ENGINE_DIR}" -c advice.detachedHead=false checkout --quiet --detach "$YGG_TAG"
+    if [ -n "${YGG_VERSION:-}" ]; then
+        YGG_TAG="v${YGG_VERSION#v}"
     else
-        echo "==> No ygg release tags found, falling back to main." >&2
-        YGG_CHANNEL=main
+        YGG_TAG="$(curl -fsSL "https://api.github.com/repos/${YGG_REPO}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
     fi
-fi
-if [ "$YGG_CHANNEL" = "main" ]; then
+    if [ -z "$YGG_TAG" ]; then
+        echo "Error: failed to resolve latest stable ygg release tag." >&2
+        exit 1
+    fi
+
+    ASSET="ygg-${YGG_TAG}.tar.gz"
+    BASE_URL="https://github.com/${YGG_REPO}/releases/download/${YGG_TAG}"
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+
+    echo "==> Downloading ygg ${YGG_TAG} and checksums.txt..."
+    curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+    curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
+
+    EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) { print tolower($1); exit }' "${TMP_DIR}/checksums.txt")"
+    if [ -z "$EXPECTED_SHA" ]; then
+        echo "Error: checksum entry for '${ASSET}' not found in checksums.txt." >&2
+        exit 1
+    fi
+    ACTUAL_SHA="$(sha256_file "${TMP_DIR}/${ASSET}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+        echo "Error: SHA256 verification failed for ${ASSET} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})." >&2
+        exit 1
+    fi
+    echo "==> SHA256 verified (${ACTUAL_SHA})"
+
+    EXTRACT_DIR="${TMP_DIR}/extract"
+    mkdir -p "$EXTRACT_DIR"
+    tar -xzf "${TMP_DIR}/${ASSET}" -C "$EXTRACT_DIR" --strip-components=1
+    rm -rf "${ENGINE_DIR}"
+    mv "$EXTRACT_DIR" "${ENGINE_DIR}"
+elif [ "$YGG_CHANNEL" = "main" ]; then
+    if [ ! -d "${ENGINE_DIR}/.git" ]; then
+        echo "==> Cloning ygg engine to ${ENGINE_DIR}..."
+        rm -rf "${ENGINE_DIR}"
+        git clone --quiet "https://github.com/${YGG_REPO}.git" "${ENGINE_DIR}"
+    else
+        echo "==> Updating existing ygg engine in ${ENGINE_DIR}..."
+        git -C "${ENGINE_DIR}" fetch --quiet --tags --force origin
+    fi
     echo "==> Using ygg main branch"
     git -C "${ENGINE_DIR}" checkout --quiet main
     git -C "${ENGINE_DIR}" merge --quiet --ff-only origin/main

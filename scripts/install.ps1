@@ -1,4 +1,4 @@
-# scripts/install.ps1 — Windows Non-Admin Bootstrapper for Yggdrasil (ygg)
+﻿# scripts/install.ps1 — Windows Non-Admin Bootstrapper for Yggdrasil (ygg)
 $ErrorActionPreference = "Stop"
 
 Write-Host "==> Installing Yggdrasil (ygg) on Windows (Non-Admin)..." -ForegroundColor Cyan
@@ -47,10 +47,12 @@ if (-not $NuCmd) {
     }
 }
 
-# 3. Clone or update ygg engine into ~/.ygg/.engine
-#    $env:YGG_CHANNEL = "stable" (default): latest v<semver> release tag; "main": tip of main
+# 3. Install or update ygg engine into ~/.ygg/.engine
+#    $env:YGG_CHANNEL = "stable" (default): latest v<semver> release archive verified with SHA256
+#    $env:YGG_CHANNEL = "main": tip of main branch (git clone / fast-forward)
 $YggHome = if ($env:YGG_HOME) { $env:YGG_HOME } else { Join-Path $UserHome ".ygg" }
 $EngineDir = Join-Path $YggHome ".engine"
+$YggRepo = "gidragir/ygg"
 $Channel = if ($env:YGG_CHANNEL) { $env:YGG_CHANNEL } else { "stable" }
 if ($Channel -notin @("stable", "main")) {
     throw "YGG_CHANNEL must be 'stable' or 'main' (got '$Channel')."
@@ -65,32 +67,75 @@ if (-not (Test-Path $YggHome)) {
     New-Item -ItemType Directory -Force -Path $YggHome | Out-Null
 }
 
-if (-not (Test-Path (Join-Path $EngineDir ".git"))) {
-    Write-Host "==> Cloning ygg engine to $EngineDir..." -ForegroundColor Green
-    if (Test-Path $EngineDir) {
-        Remove-Item -Recurse -Force $EngineDir
-    }
-    Invoke-Git clone --quiet https://github.com/gidragir/ygg.git $EngineDir
-} elseif (git -C $EngineDir status --porcelain --untracked-files=no) {
+if ((Test-Path (Join-Path $EngineDir ".git")) -and (git -C $EngineDir status --porcelain --untracked-files=no)) {
     Write-Host "==> $EngineDir has uncommitted changes, leaving the engine as is." -ForegroundColor Yellow
     $Channel = "keep"
-} else {
-    Write-Host "==> Updating existing ygg engine in $EngineDir..." -ForegroundColor Green
-    Invoke-Git -C $EngineDir fetch --quiet --tags --force origin
 }
 
 if ($Channel -eq "stable") {
-    $Tag = git -C $EngineDir tag --list "v*" --sort=v:refname |
-        Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -Last 1
-    if ($Tag) {
-        Write-Host "==> Using ygg release $Tag" -ForegroundColor Green
-        Invoke-Git -C $EngineDir -c advice.detachedHead=false checkout --quiet --detach $Tag
+    $Tag = if ($env:YGG_VERSION) {
+        "v$($env:YGG_VERSION.TrimStart('v'))"
     } else {
-        Write-Host "==> No ygg release tags found, falling back to main." -ForegroundColor Yellow
-        $Channel = "main"
+        $Latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$YggRepo/releases/latest" -Headers @{ "User-Agent" = "ygg-installer" }
+        $Latest.tag_name
     }
-}
-if ($Channel -eq "main") {
+    if (-not $Tag) {
+        throw "Failed to resolve latest stable ygg release tag."
+    }
+
+    $Asset = "ygg-$Tag.zip"
+    $BaseUrl = "https://github.com/$YggRepo/releases/download/$Tag"
+    $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ygg-install-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
+    try {
+        $ArchivePath = Join-Path $TmpDir $Asset
+        $ChecksumsPath = Join-Path $TmpDir "checksums.txt"
+        Write-Host "==> Downloading ygg $Tag and checksums.txt..." -ForegroundColor Green
+        Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $ArchivePath -UseBasicParsing
+        Invoke-WebRequest -Uri "$BaseUrl/checksums.txt" -OutFile $ChecksumsPath -UseBasicParsing
+
+        $ExpectedSha = $null
+        foreach ($Line in (Get-Content -Path $ChecksumsPath)) {
+            if ($Line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                if ($Matches[2].Trim() -eq $Asset) {
+                    $ExpectedSha = $Matches[1].ToLowerInvariant()
+                    break
+                }
+            }
+        }
+        if (-not $ExpectedSha) {
+            throw "Checksum entry for '$Asset' not found in checksums.txt."
+        }
+        $ActualSha = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ActualSha -ne $ExpectedSha) {
+            throw "SHA256 verification failed for $Asset (expected $ExpectedSha, got $ActualSha)."
+        }
+        Write-Host "==> SHA256 verified ($ActualSha)" -ForegroundColor Green
+
+        $ExtractRoot = Join-Path $TmpDir "extract"
+        Expand-Archive -Path $ArchivePath -DestinationPath $ExtractRoot -Force
+        $InnerDirs = Get-ChildItem -Path $ExtractRoot -Directory
+        $SourceDir = if ($InnerDirs.Count -eq 1) { $InnerDirs[0].FullName } else { $ExtractRoot }
+        if (Test-Path $EngineDir) {
+            Remove-Item -Recurse -Force $EngineDir
+        }
+        Move-Item -Path $SourceDir -Destination $EngineDir
+    } finally {
+        if (Test-Path $TmpDir) {
+            Remove-Item -Recurse -Force $TmpDir
+        }
+    }
+} elseif ($Channel -eq "main") {
+    if (-not (Test-Path (Join-Path $EngineDir ".git"))) {
+        Write-Host "==> Cloning ygg engine to $EngineDir..." -ForegroundColor Green
+        if (Test-Path $EngineDir) {
+            Remove-Item -Recurse -Force $EngineDir
+        }
+        Invoke-Git clone --quiet "https://github.com/$YggRepo.git" $EngineDir
+    } else {
+        Write-Host "==> Updating existing ygg engine in $EngineDir..." -ForegroundColor Green
+        Invoke-Git -C $EngineDir fetch --quiet --tags --force origin
+    }
     Write-Host "==> Using ygg main branch" -ForegroundColor Green
     Invoke-Git -C $EngineDir checkout --quiet main
     Invoke-Git -C $EngineDir merge --quiet --ff-only origin/main
