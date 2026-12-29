@@ -1753,3 +1753,52 @@ export def test_setup_watch_dry_run_keeps_state [] {
         }
     }
 }
+
+export def test_hash_watch_set_base_dir_with_glob_characters [] {
+    with-temp-ygg { |home|
+        let base = ($home | path join "br [1] (x) {a,b}")
+        mkdir ($base | path join "conf" "sub [2]")
+        "1" | save -f ($base | path join "conf" "a.json")
+        "1" | save -f ($base | path join "conf" "sub [2]" "b.json")
+        let empty = (hash-watch-set [] $base)
+        for watch in [["conf/*.json"], ["conf"], ["con*"]] {
+            let before = (hash-watch-set $watch $base)
+            assert ($before != $empty) $"no files matched by ($watch)"
+            (random uuid) | save -f ($base | path join "conf" "a.json")
+            assert ((hash-watch-set $watch $base) != $before) $"change not seen by ($watch)"
+        }
+        # A directory with such characters inside the module is read too
+        let nested = (hash-watch-set ["conf"] $base)
+        "2" | save -f ($base | path join "conf" "sub [2]" "b.json")
+        assert ((hash-watch-set ["conf"] $base) != $nested)
+    }
+}
+
+export def test_setup_watch_module_path_with_glob_characters [] {
+    with-temp-ygg { |home|
+        let odd_home = ($home | path join "br [1] (x)")
+        mkdir $odd_home
+        with-env { YGG_HOME: $odd_home, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $odd_home "[setup]\nwatch = [\"conf/*.json\"]\n")
+            run-module-setup $odd_home $mp
+            run-module-setup $odd_home $mp
+            assert equal (count-runs) 1
+            "{\"a\": 1}" | save -f ($mp.dir | path join "conf" "a.json")
+            run-module-setup $odd_home $mp
+            assert equal (count-runs) 2
+        }
+    }
+}
+
+export def test_setup_watch_keeps_onchange_hash_written_by_script [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\nwatch = [\"conf/*.json\"]\n")
+            "use sdk.nu *\nonchange \"build\" [\"conf/*.json\"] { }\n" | save -f ($mp.dir | path join "setup.nu")
+            run-module-setup $home $mp
+            let hashes = (load-state $home).hashes
+            assert (($hashes | get -o "setup:app:build") != null)
+            assert (($hashes | get -o "setup:app:__watch") != null)
+        }
+    }
+}
