@@ -541,3 +541,54 @@ export def test_private_deploy_path_with_spaces_and_cyrillic [] {
         }
     }
 }
+
+# A target moved to another module or renamed is OK / CONFLICT: only the owner in the record changes
+# regression: #85
+export def test_private_moved_target_changes_owner_only [] {
+    with-temp-ygg { |home|
+        let mocks = (mock-env $home)
+        let old_dir = (make-module $home "app" {
+            "ygg.toml": (manifest "app" "[secret_files]\n\"f.age\" = \"~/a\"\n\"g.age\" = \"~/b\"\n"),
+            "f.age": "cipher",
+            "g.age": "cipher2"
+        })
+        let new_dir = (make-module $home "next" {
+            "ygg.toml": (manifest "next" ""),
+            "moved/f.age": "cipher",
+            "g.age": "cipher2"
+        })
+        write-age-host $home ["app", "next"]
+        let dest_a = (expand-target-path "~/a")
+        let dest_b = (expand-target-path "~/b")
+        with-env $mocks {
+            assert equal (deploy $home (private-targets $home)).failed []
+            manifest "app" "" | save -f ($old_dir | path join "ygg.toml")
+            manifest "next" "[secret_files]\n\"moved/f.age\" = \"~/a\"\n\"g.age\" = \"~/b\"\n" | save -f ($new_dir | path join "ygg.toml")
+            # the second target carries a user's edit
+            "mine" | save -f $dest_b
+
+            let targets = (private-targets $home)
+            let records_before = (load-state $home).secret_files
+            let mtime_before = (ls -l $dest_a | first | get modified)
+            let log_before = (open --raw $env.YGG_T_LOG)
+
+            let r = (deploy $home $targets)
+            assert equal ($r.ops | sort-by dest | get op) ["OK", "CONFLICT"]
+            assert equal $r.failed []
+            assert equal $r.pruned []
+            let records = (load-state $home).secret_files
+            assert equal ($records | get $dest_a) ($records_before | get $dest_a | merge { module: "next", key: "moved/f.age" })
+            assert equal ($records | get $dest_b) ($records_before | get $dest_b | merge { module: "next" })
+            assert equal (ls -l $dest_a | first | get modified) $mtime_before
+            assert equal (open --raw $dest_b) "mine"
+            assert equal (open --raw $env.YGG_T_LOG) $log_before "no provider may be called"
+            assert equal (backup-files $home) []
+
+            # nothing differs any more: state.json is not rewritten
+            let state_file = ($home | path join ".state" "state.json")
+            let before = { raw: (open --raw $state_file), mtime: (ls -l $state_file | first | get modified) }
+            deploy $home $targets | ignore
+            assert equal { raw: (open --raw $state_file), mtime: (ls -l $state_file | first | get modified) } $before
+        }
+    }
+}

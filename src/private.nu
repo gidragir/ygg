@@ -258,7 +258,8 @@ def drop-record [state: record, section: string, dest: string, --keep: string = 
 }
 
 # Execute the ops of plan-private-ops: PRUNE first, then writes. A failed target does not stop
-# the others and keeps its old state record. The state is re-read and saved once at the end.
+# the others and keeps its old state record. OK and CONFLICT touch no file, but their record
+# follows the target to its current module and key. The state is re-read and saved once at the end.
 export def apply-private-files [
     ygg_home: string,
     targets: list<any>,
@@ -266,12 +267,19 @@ export def apply-private-files [
     config: record
 ]: nothing -> record<ops: list<any>, pruned: list<string>, failed: list<record<dest: string, src: string, module: string, stderr: string>>> {
     let work = ($ops | where { |o| $o.op not-in ["OK", "CONFLICT"] })
-    if ($work | is-empty) {
+    let records = (private-records (load-state $ygg_home))
+    # records whose owner differs from the target; input_hash does not depend on module or key
+    let moved = ($ops | where { |o| $o.op in ["OK", "CONFLICT"] } | each { |o|
+        let norm = (fold-path $o.dest)
+        $records
+        | where { |r| ($r.norm == $norm) and (($r.rec.module? != $o.module) or ($r.rec.key? != $o.key)) }
+        | each { |r| { section: $r.section, dest: $r.dest, module: $o.module, key: $o.key } }
+    } | flatten)
+    if ($work | is-empty) and ($moved | is-empty) {
         return { ops: $ops, pruned: [], failed: [] }
     }
-    let roots = (guarded-roots $ygg_home)
-    let records = (private-records (load-state $ygg_home))
-    let secrets = (load-secrets-env $ygg_home)
+    let roots = if ($work | is-empty) { [] } else { guarded-roots $ygg_home }
+    let secrets = if ($work | is-empty) { {} } else { load-secrets-env $ygg_home }
 
     mut pruned = []
     mut failed = []
@@ -349,8 +357,13 @@ export def apply-private-files [
         }
     }
 
-    if ($removed | is-not-empty) or ($written | is-not-empty) {
+    if ($removed | is-not-empty) or ($written | is-not-empty) or ($moved | is-not-empty) {
         mut state = (load-state $ygg_home)
+        for m in $moved {
+            let table = ($state | get $m.section)
+            let rec = ($table | get $m.dest | merge { module: $m.module, key: $m.key })
+            $state = ($state | upsert $m.section ($table | upsert $m.dest $rec))
+        }
         for r in $removed {
             $state = (drop-record $state $r.section $r.dest)
         }
