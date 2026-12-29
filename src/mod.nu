@@ -7,6 +7,7 @@ export use manifest.nu *
 export use link.nu *
 export use sdk.nu *
 export use env.nu *
+export use template.nu *
 export use pkg.nu *
 export use git.nu *
 export use doctor.nu *
