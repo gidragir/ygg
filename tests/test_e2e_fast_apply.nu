@@ -227,3 +227,31 @@ export def test_setup_without_watch_keeps_other_steps_idle [] {
         }
     }
 }
+
+# a declared set that is already installed still has to be recorded, or prune never sees it
+export def test_fast_apply_records_already_installed_packages_once [] {
+    with-temp-ygg { |home|
+        with-env (test-env $home) {
+            let mod_dir = (setup-home $home)
+            apply-ok | ignore
+            $"(open --raw ($mod_dir | path join "ygg.toml"))\n[packages]\ncargo = [\"bat\"]\n" | save -f ($mod_dir | path join "ygg.toml")
+            git-commit $mod_dir
+            apply-ok | ignore
+
+            with-env { YGG_MOCK_PKG_INSTALLED: "bat" } {
+                let second = (run-ygg "apply")
+                assert equal $second.exit_code 0 $second.stderr
+                let state = (load-state $home)
+                assert (($state.hashes | get -o "pkg:cargo") != null) "the package set hash is not recorded"
+                assert equal ($state.packages | get -o cargo) ["bat"]
+            }
+
+            # without the mock list a new query would report bat as missing and install it
+            let third = (run-ygg "apply")
+            assert equal $third.exit_code 0 $third.stderr
+            assert ($third.stdout | str contains "no changes") $third.stdout
+            let log = if ($env.YGG_MOCK_PKG_LOG | path exists) { open --raw $env.YGG_MOCK_PKG_LOG | lines } else { [] }
+            assert equal ($log | where { |l| $l | str starts-with "cargo" }) []
+        }
+    }
+}

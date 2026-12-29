@@ -145,7 +145,9 @@ export def compute-step-work [
     } else if $opts.refresh_packages {
         true
     } else {
-        install-packages $ygg_home $plan --dry-run --pkg=$opts.pkg --sandbox=$sb | get executed | is-not-empty
+        # an already installed set runs nothing but still has to be recorded (--prune-packages reads it)
+        let probe = (install-packages $ygg_home $plan --dry-run --pkg=$opts.pkg --sandbox=$sb)
+        ($probe.executed | is-not-empty) or ($probe.failed | is-not-empty) or $probe.unrecorded
     }
     let packages = (not $opts.skip_packages) and ($others or $installs)
     let finalize = $others or $packages or not (lock-current $ygg_home $plan)

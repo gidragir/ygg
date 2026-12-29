@@ -6,7 +6,7 @@ use ../link.nu [parse-services-tree]
 use ../pkg.nu [run-with-timeout, sudo-available, prepare-sudo-for-progress]
 use ../progress.nu [progress-clear-line]
 use fs.nu [hash-watch-set]
-use hooks.nu [module-dir-map]
+use hooks.nu [module-dir-map, private-output-hashes]
 
 def to-str-list [value: any]: nothing -> list<string> {
     if $value == null {
@@ -63,12 +63,14 @@ def matching-service-ops [ops_list: any, triggers: any, raw_by_link: record = {}
     }
 }
 
-# Aggregate hash of existing source paths for matched service trigger ops (excludes PRUNE, CONFLICT, dir_copy preserved).
-def hash-service-ops [ygg_home: string, matched_ops: list<record>, mod_dirs: record]: nothing -> string {
-    let src_ops = ($matched_ops
+# Aggregate hash of existing source paths and private outputs for matched service trigger ops
+# (excludes PRUNE, CONFLICT, dir_copy preserved).
+def hash-service-ops [ygg_home: string, matched_ops: list<record>, mod_dirs: record, state: record]: nothing -> string {
+    let live_ops = ($matched_ops
         | where { |o|
             (($o.op? | default "") not-in ["PRUNE", "CONFLICT"]) and (($o.detail? | default "") != "dir_copy preserved") and (($o.src? | default "") != "")
-        }
+        })
+    let src_ops = ($live_ops
         | each { |o| { mod_key: ($o.module? | default ""), src: $o.src } })
     if ($src_ops | is-empty) {
         return ""
@@ -94,7 +96,8 @@ def hash-service-ops [ygg_home: string, matched_ops: list<record>, mod_dirs: rec
     if ($entries | is-empty) {
         return ""
     }
-    $entries | sort | str join "\n" | hash sha256
+    let outputs = (private-output-hashes $state ($live_ops | get -o dest | default []) | each { |h| $"output:($h)" })
+    $entries | append $outputs | sort | str join "\n" | hash sha256
 }
 
 # RFC-037: Declarative management of system daemons and services
@@ -124,7 +127,8 @@ export def run-service-actions [
     let mock_fail = ($env.YGG_MOCK_SERVICE_FAIL? | default "" | split row "," | each { |c| $c | str trim } | where { |c| $c != "" })
     let sb = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
 
-    let hashes = ((load-state $ygg_home).hashes? | default {})
+    let state = (load-state $ygg_home)
+    let hashes = ($state.hashes? | default {})
     let mod_dirs = (module-dir-map ($plan.modules? | default []))
     mut raw_by_link = {}
     for l in ($plan.links? | default [] | append ($plan.templates? | default []) | append ($plan.secret_files? | default [])) {
@@ -160,7 +164,7 @@ export def run-service-actions [
                 if ($matched_all | is-empty) { continue }
                 let hkey = $"svc:($mgr):($svc):($pair.action)"
                 let prev_hash = ($hashes | get -o $hkey | default "")
-                let cur_hash = (hash-service-ops $ygg_home $matched_all $mod_dirs)
+                let cur_hash = (hash-service-ops $ygg_home $matched_all $mod_dirs $state)
                 let op_hit = ($matched_all | any { |o| ($o.op? | default "") in $changed_ops_names })
                 let hash_changed = ($cur_hash != "") and ($cur_hash != $prev_hash)
                 if $op_hit or $hash_changed {

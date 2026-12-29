@@ -180,11 +180,11 @@ export def install-packages [
     --pkg-timeout: int = -1,
     --refresh-packages,
     --sandbox: string = ""
-]: nothing -> record<executed: list<string>, skipped: list<string>, failed: list<record<mgr: string, pkg: string, reason: string, exit_code: int, stderr: string, tail: string>>, warnings: list<record<source: string, module: string, item: string, message: string>>> {
+]: nothing -> record<executed: list<string>, skipped: list<string>, failed: list<record<mgr: string, pkg: string, reason: string, exit_code: int, stderr: string, tail: string>>, warnings: list<record<source: string, module: string, item: string, message: string>>, unrecorded: bool> {
     let ygg_home = if ($maybe_plan == null) { get-ygg-home } else { $home_or_plan }
     let plan = if ($maybe_plan == null) { $home_or_plan } else { $maybe_plan }
     let selected = ($pkg | split row "," | each { |s| $s | str trim } | where { |it| $it != "" })
-    let empty_res = { executed: [], skipped: [], failed: [], warnings: [] }
+    let empty_res = { executed: [], skipped: [], failed: [], warnings: [], unrecorded: false }
 
     if ($selected | is-not-empty) and $skip_packages {
         error make { msg: "--pkg cannot be combined with --skip-packages" }
@@ -365,15 +365,16 @@ export def install-packages [
     }
 
     # Hash and state.packages are stored only for successful managers on a real (or mock-logged) run;
-    # a dry-run (`ygg diff`) never writes the state
-    if (not $dry_run) and (($new_hashes | columns | is-not-empty) or ($new_packages | columns | is-not-empty)) {
-        let st = (load-state $ygg_home)
-        let merged_hashes = ($st.hashes? | default {} | merge $new_hashes)
-        let merged_packages = ($st.packages? | default {} | merge $new_packages)
+    # a dry-run (`ygg diff`) never writes the state and only reports that something is left to record
+    let st = (load-state $ygg_home)
+    let merged_hashes = ($st.hashes? | default {} | merge $new_hashes)
+    let merged_packages = ($st.packages? | default {} | merge $new_packages)
+    let unrecorded = ($merged_hashes != ($st.hashes? | default {})) or ($merged_packages != ($st.packages? | default {}))
+    if (not $dry_run) and $unrecorded {
         save-state $ygg_home ($st | upsert hashes $merged_hashes | upsert packages $merged_packages)
     }
 
-    { executed: $executed, skipped: $skipped, failed: $failed, warnings: $warnings }
+    { executed: $executed, skipped: $skipped, failed: $failed, warnings: $warnings, unrecorded: $unrecorded }
 }
 
 # RFC-030 / RFC-044: prune packages that are in state.packages but absent in current plan

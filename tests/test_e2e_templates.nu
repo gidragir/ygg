@@ -287,3 +287,68 @@ export def test_add_with_unset_required_var_registers_and_explains [] {
         }
     }
 }
+
+# the sources of a private target do not change with its secret: the on_change mark has to follow the content
+const WATCHED_PRIVATE = "[templates]\n\"p.tmpl\" = { target = \"~/p.conf\", private = true, on_change = \"hook-p\" }\n[secret_files]\n\"c.age\" = { target = \"~/c.txt\", on_change = \"hook-c\" }\n[services.systemd.user.restart_on_change]\n\"p.service\" = [\"p.tmpl\"]\n\"c.service\" = [\"c.age\"]\n"
+
+def rotate-private [home: string]: nothing -> nothing {
+    "API = \"v2\"\n" | save -f ($home | path join "secrets.toml")
+    "PLAIN-2" | save -f $env.YGG_T_PLAIN
+}
+
+def assert-private-actions [] {
+    let log = (log-lines $env.YGG_MOCK_PKG_LOG)
+    for want in ["hook: hook-p" "hook: hook-c" "restart p.service" "restart c.service"] {
+        assert ($log | any { |l| $l | str contains $want }) $"($want) is missing in ($log | to nuon)"
+    }
+}
+
+export def test_private_on_change_survives_failed_hook_and_restart [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        with-env (test-env $home) {
+            setup-home $home $WATCHED_PRIVATE { "p.tmpl": "{{ secret.API }}", "c.age": "cipher" } "v1" | ignore
+            apply-ok | ignore
+            assert-private-actions
+
+            rotate-private $home
+            let failed = (with-env { YGG_MOCK_HOOK_FAIL: "hook-p,hook-c", YGG_MOCK_SERVICE_FAIL: "p.service,c.service" } {
+                run-ygg "apply" "--skip-packages" "--refresh-secrets"
+            })
+            assert ($failed.exit_code != 0) $failed.stderr
+            assert equal (open --raw ($sb | path join "p.conf")) "v2"
+
+            rm -f $env.YGG_MOCK_PKG_LOG
+            apply-ok | ignore
+            assert-private-actions
+
+            rm -f $env.YGG_MOCK_PKG_LOG
+            let settled = (apply-ok)
+            assert ($settled.stdout | str contains "no changes") $settled.stdout
+            assert equal (log-lines $env.YGG_MOCK_PKG_LOG) []
+        }
+    }
+}
+
+export def test_private_on_change_survives_setup_failure [] {
+    with-temp-ygg { |home|
+        with-env (test-env $home) {
+            setup-home $home $WATCHED_PRIVATE {
+                "p.tmpl": "{{ secret.API }}",
+                "c.age": "cipher",
+                "setup.nu": "if ($env.YGG_HOME | path join \"fail-setup\" | path exists) { error make { msg: \"boom\" } }\n"
+            } "v1" | ignore
+            apply-ok | ignore
+
+            rotate-private $home
+            "" | save ($home | path join "fail-setup")
+            let failed = (run-ygg "apply" "--skip-packages" "--refresh-secrets")
+            assert ($failed.exit_code != 0) $failed.stderr
+
+            rm ($home | path join "fail-setup")
+            rm -f $env.YGG_MOCK_PKG_LOG
+            apply-ok | ignore
+            assert-private-actions
+        }
+    }
+}

@@ -4,6 +4,7 @@
 use ../state.nu [load-state, save-state]
 use ../pkg.nu [run-with-timeout]
 use ../progress.nu [progress-clear-line]
+use ../link/plan.nu [private-key]
 use fs.nu [hash-watch-set]
 
 export def module-dir-map [modules: list<record>]: nothing -> record {
@@ -18,8 +19,24 @@ export def module-dir-map [modules: list<record>]: nothing -> record {
     $mod_dirs
 }
 
+# Recorded content hashes of the private files among `dests`. The source of a private target is its
+# template or ciphertext, so only these change when a secret or a variable does.
+export def private-output-hashes [state: record, dests: list<string>]: nothing -> list<string> {
+    let records = ($state.templates? | default {} | items { |dest, rec| { dest: $dest, rec: $rec } })
+        | where { |r| $r.rec.private? | default false }
+        | append ($state.secret_files? | default {} | items { |dest, rec| { dest: $dest, rec: $rec } })
+    if ($records | is-empty) {
+        return []
+    }
+    let wanted = ($dests | each { |d| private-key $d })
+    $records
+    | where { |r| (private-key $r.dest) in $wanted }
+    | each { |r| $r.rec.output_hash? | default "" }
+    | sort
+}
+
 # RFC-015: run `on_change` hooks of resolved targets (links, templates, private files) after deployment.
-# A hook fires when the hash of its key's sources changed, when its key got a LINK / RELINK /
+# A hook fires when the hash of its key's sources (and private outputs) changed, when its key got a LINK / RELINK /
 # RETARGET / BACKUP_REPLACE / COPY / RENDER op, or with --force. An identical command runs once per call.
 # One key may carry several commands (the same source in [links] and in [templates]): they share the mark
 # state.hashes."on_change:<module>:<key>", recorded only when every command of the key succeeded.
@@ -42,7 +59,8 @@ export def run-link-hooks [
     let sb = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
     let mock_log = ($env.YGG_MOCK_PKG_LOG? | default "")
     let mock_fail = ($env.YGG_MOCK_HOOK_FAIL? | default "" | split row "," | each { |c| $c | str trim } | where { |c| $c != "" })
-    let hashes = ((load-state $ygg_home).hashes? | default {})
+    let state = (load-state $ygg_home)
+    let hashes = ($state.hashes? | default {})
     let mod_dirs = (module-dir-map $modules)
     let changed_ops = ["LINK", "RELINK", "RETARGET", "BACKUP_REPLACE", "COPY", "RENDER"]
 
@@ -55,7 +73,9 @@ export def run-link-hooks [
         let key = $first_row.key
         let raw_base = ($mod_dirs | get -o $module | default ($ygg_home | path join "modules" $module))
         let base_dir = (try { $raw_base | path expand } catch { $raw_base })
-        let current = (hash-watch-set ($rows | get src | uniq) $base_dir)
+        let sources = (hash-watch-set ($rows | get src | uniq) $base_dir)
+        let outputs = (private-output-hashes $state ($rows | get -o dest | default []))
+        let current = if ($outputs | is-empty) { $sources } else { [$sources] | append $outputs | str join "\n" | hash sha256 }
         let hkey = ("on_change:" + $module + ":" + $key)
         let prev = ($hashes | get -o $hkey | default "")
         let op_hit = ($ops | default [] | any { |o| ($o.module == $module) and ($o.key == $key) and ($o.op in $changed_ops) })

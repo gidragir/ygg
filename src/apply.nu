@@ -424,7 +424,7 @@ export def apply-plan [
         }
 
         # 2. Install packages
-        mut pkg_res = { executed: [], skipped: [], failed: [], warnings: [] }
+        mut pkg_res = { executed: [], skipped: [], failed: [], warnings: [], unrecorded: false }
         if $work.packages {
             record-journal-step $ygg_home "packages" "IN_PROGRESS"
             $pkg_res = (install-packages $ygg_home $plan --skip-packages=$skip_packages --pkg=$pkg --pkg-timeout=$pkg_timeout --refresh-packages=$effective_refresh_packages --sandbox=$effective_sandbox)
