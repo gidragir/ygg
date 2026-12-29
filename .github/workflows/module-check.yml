@@ -208,7 +208,7 @@ jobs:
         if: ${{ matrix.runner == 'ubuntu-latest' && inputs.packages }}
         run: sudo apt-get update
 
-      - name: Run ygg lint
+      - name: Run ygg lint (manifest, plan, leaks, packages)
         shell: nu {0}
         env:
           YGG_MODULE_PATH: ${{ inputs.module-path }}
@@ -225,11 +225,31 @@ jobs:
             "module" | path join $rel
           }
           let ygg_bin = ("ygg-engine" | path join "bin" "ygg.nu")
-          mut args = [$ygg_bin, "lint", $mod_dir, "--os", $env.YGG_TARGET_OS]
+          mut args = [$ygg_bin, "lint", $mod_dir, "--os", $env.YGG_TARGET_OS, "--json"]
           if $env.YGG_CHECK_PACKAGES == "true" {
             $args = ($args | append "--packages")
           }
-          ^nu ...$args
+          let res = (^nu ...$args | complete)
+          let parsed = (try { $res.stdout | from json } catch { null })
+          if $parsed != null {
+            if ($parsed | is-not-empty) {
+              print ($parsed | table --expand)
+              for f in $parsed {
+                let level = if $f.severity == "error" { "error" } else if $f.severity == "warn" { "warning" } else { "notice" }
+                let msg = ($"($f.target): ($f.detail)" | str replace --all "%" "%25" | str replace --all "\r" "%0D" | str replace --all "\n" "%0A")
+                print $"::($level) title=ygg lint \(($f.check)\)::($msg)"
+              }
+            }
+            let errs = ($parsed | where { |r| $r.severity == "error" } | length)
+            let warns = ($parsed | where { |r| $r.severity == "warn" } | length)
+            print $"Lint: ($errs) error\(s\), ($warns) warning\(s\)."
+          } else {
+            if ($res.stdout | str trim) != "" { print $res.stdout }
+            if ($res.stderr | str trim) != "" { print -e $res.stderr }
+          }
+          if $res.exit_code != 0 {
+            exit $res.exit_code
+          }
 
   lint-container:
     name: Lint (${{ matrix.os }})
@@ -297,7 +317,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Run ygg lint
+      - name: Run ygg lint (manifest, plan, leaks, packages)
         shell: nu {0}
         env:
           YGG_MODULE_PATH: ${{ inputs.module-path }}
@@ -314,8 +334,28 @@ jobs:
             "module" | path join $rel
           }
           let ygg_bin = ("ygg-engine" | path join "bin" "ygg.nu")
-          mut args = [$ygg_bin, "lint", $mod_dir, "--os", $env.YGG_TARGET_OS]
+          mut args = [$ygg_bin, "lint", $mod_dir, "--os", $env.YGG_TARGET_OS, "--json"]
           if $env.YGG_CHECK_PACKAGES == "true" {
             $args = ($args | append "--packages")
           }
-          ^nu ...$args
+          let res = (^nu ...$args | complete)
+          let parsed = (try { $res.stdout | from json } catch { null })
+          if $parsed != null {
+            if ($parsed | is-not-empty) {
+              print ($parsed | table --expand)
+              for f in $parsed {
+                let level = if $f.severity == "error" { "error" } else if $f.severity == "warn" { "warning" } else { "notice" }
+                let msg = ($"($f.target): ($f.detail)" | str replace --all "%" "%25" | str replace --all "\r" "%0D" | str replace --all "\n" "%0A")
+                print $"::($level) title=ygg lint \(($f.check)\)::($msg)"
+              }
+            }
+            let errs = ($parsed | where { |r| $r.severity == "error" } | length)
+            let warns = ($parsed | where { |r| $r.severity == "warn" } | length)
+            print $"Lint: ($errs) error\(s\), ($warns) warning\(s\)."
+          } else {
+            if ($res.stdout | str trim) != "" { print $res.stdout }
+            if ($res.stderr | str trim) != "" { print -e $res.stderr }
+          }
+          if $res.exit_code != 0 {
+            exit $res.exit_code
+          }
