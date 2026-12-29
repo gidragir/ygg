@@ -1605,3 +1605,31 @@ export def test_ensure_file_lines_header_with_trailing_comment [] {
         assert equal (open --raw $f) "[core] # note\nx=1\ny=2\n"
     }
 }
+
+export def test_fetch_github_release_backs_up_differing_plain_file [] {
+    with-temp-ygg { |home|
+        let mock = (write-release-mock $home)
+        let dest = ($home | path join "dest")
+        mkdir $dest
+        "mine" | save -f ($dest | path join "app.txt")
+        let backups = ($home | path join ".state" "backups")
+        let pattern = $"($backups | str replace --all '\' '/')/**/app.txt"
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "true", YGG_FORCE: "false" } {
+            fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest | ignore
+        }
+        assert equal ($backups | path type) null
+        assert equal (open --raw ($dest | path join "app.txt")) "mine"
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest).changed true
+        }
+        assert equal (open --raw ($dest | path join "app.txt")) "hello"
+        let saved = (glob $pattern)
+        assert equal ($saved | length) 1
+        assert equal (open --raw ($saved | first)) "mine"
+        # An identical file is left alone: no new backup, not reported as changed
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "true" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest).changed false
+        }
+        assert equal (glob $pattern | length) 1
+    }
+}

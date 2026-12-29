@@ -42,8 +42,9 @@ def read-release [repo: string, tag: string]: nothing -> record {
     $resp.body | from json
 }
 
-# Download a release asset (http, https or file://) to a file.
-def download-asset [url: string, file: string]: nothing -> nothing {
+# Download a release asset (http, https or file://) to a file; returns whether the file changed.
+# A differing file already there is backed up first, an identical one is left untouched.
+def download-asset [url: string, file: string]: nothing -> bool {
     let tmp = $"($file).tmp.(random chars --length 8)"
     try {
         if ($url | str starts-with "file://") {
@@ -56,7 +57,16 @@ def download-asset [url: string, file: string]: nothing -> nothing {
             }
             $resp.body | save --raw -f $tmp
         }
-        mv -f $tmp $file
+        let same = (($file | path expand | path type | default "") == "file") and ((open --raw $file | hash sha256) == (open --raw $tmp | hash sha256))
+        if $same {
+            rm -f $tmp
+        } else {
+            if ($file | path type) != null {
+                backup-with-notice (get-ygg-home) $file | ignore
+            }
+            mv $tmp $file
+        }
+        not $same
     } catch { |err|
         if (($tmp | path type) != null) { try { rm -f $tmp } catch { } }
         error make { msg: $err.msg }
@@ -145,14 +155,15 @@ export def fetch-github-release [
         return { tag: $resolved, asset: $name, changed: false }
     }
 
-    if ($name =~ $ARCHIVE_NAME_REGEX) {
+    let changed = if ($name =~ $ARCHIVE_NAME_REGEX) {
         extract-with-backup $asset.browser_download_url $target $resolved
+        true
     } else {
         mkdir $target
         download-asset $asset.browser_download_url ($target | path join $name)
     }
     { tag: $resolved, asset: $name } | to json | save -f $marker
-    { tag: $resolved, asset: $name, changed: true }
+    { tag: $resolved, asset: $name, changed: $changed }
 }
 
 # Add missing lines to the section that starts with the header line; returns whether the file changed.
