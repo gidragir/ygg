@@ -8,6 +8,7 @@ export use link.nu *
 export use sdk.nu *
 export use env.nu *
 export use template.nu *
+export use private.nu *
 export use pkg.nu *
 export use git.nu *
 export use doctor.nu *
