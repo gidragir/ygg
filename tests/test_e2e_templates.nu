@@ -1,0 +1,289 @@
+# tests/test_e2e_templates.nu — templates and secret files through the real CLI (#84, #85)
+use std/assert
+use helpers.nu *
+
+const MARKER = "SECRET-MARKER"
+
+# age mock fails for a source named fail*.age; op mock prints value.txt and counts its calls
+def test-env [home: string]: nothing -> record {
+    let root = ($home | path dirname)
+    let bin = ($root | path join "bin")
+    (write-mock-cli $bin "age"
+        "printf 'age\\n' >> \"$YGG_T_LOG\"\ncase \"${4##*/}\" in fail*) echo LEAK; echo 'bad key' >&2; exit 1;; esac\ncat \"$YGG_T_PLAIN\""
+        ">>\"%YGG_T_LOG%\" echo age\r\necho %~nx4| findstr /b fail >nul && (>&2 echo bad key) && exit /b 1\r\ntype \"%YGG_T_PLAIN%\"")
+    (write-mock-cli $bin "op"
+        "printf 'op\\n' >> \"$YGG_T_LOG\"\ncat \"$YGG_T_VALUE\""
+        ">>\"%YGG_T_LOG%\" echo op\r\ntype \"%YGG_T_VALUE%\"")
+    "PLAIN\n" | save -f ($root | path join "plain.txt")
+    "old\n" | save -f ($root | path join "value.txt")
+    "AGE-SECRET-KEY" | save -f ($root | path join "identity.txt")
+    prepend-path-env $bin | merge {
+        YGG_T_LOG: ($root | path join "provider.log"),
+        YGG_T_PLAIN: ($root | path join "plain.txt"),
+        YGG_T_VALUE: ($root | path join "value.txt"),
+        YGG_MOCK_PKG_LOG: ($root | path join "pkg.log"),
+        YGG_NONINTERACTIVE: "1"
+    }
+}
+
+def manifest [body: string]: nothing -> string {
+    $"name = \"app\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n($body)"
+}
+
+def setup-home [home: string, body: string, files: record = {}, secret: string = "literal-value"]: nothing -> string {
+    let mod_dir = (make-module $home "app" ({ "ygg.toml": (manifest $body) } | merge $files))
+    write-host $home {
+        modules: [{ name: "app" }],
+        ygg: { secrets: { age_identity: ($home | path dirname | path join "identity.txt") } }
+    }
+    $"API = \"($secret)\"\n" | save -f ($home | path join "secrets.toml")
+    $mod_dir
+}
+
+def set-manifest [mod_dir: string, body: string]: nothing -> nothing {
+    manifest $body | save -f ($mod_dir | path join "ygg.toml")
+}
+
+def apply-ok [...args: string]: nothing -> record {
+    let r = (run-ygg "apply" "--skip-packages" ...$args)
+    assert equal $r.exit_code 0 $"apply failed: ($r.stdout)\n($r.stderr)"
+    $r
+}
+
+def log-lines [p: string]: nothing -> list<string> {
+    if ($p | path exists) { open --raw $p | lines } else { [] }
+}
+
+def files-with [dir: string, marker: string]: nothing -> list<string> {
+    safe-glob ($dir | path join "**" "*")
+    | where { |f| ($f | path type) == "file" and ((open --raw $f | into binary | bytes index-of ($marker | into binary)) >= 0) }
+}
+
+# regression: #84
+export def test_dir_link_to_private_template_never_leaks_into_module [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        with-env (test-env $home) {
+            let mod_dir = (setup-home $home "[links]\n\"app\" = \"~/.config/app\"\n" {
+                "app/main.conf": "main", "token.tmpl": "{{ secret.API }}"
+            } $MARKER)
+            apply-ok | ignore
+
+            set-manifest $mod_dir "[links]\n\"app/*\" = \"~/.config/app/*\"\n[templates]\n\"token.tmpl\" = { target = \"~/.config/app/token\", private = true }\n"
+            let r = (run-ygg "apply" "--skip-packages")
+            let dest = ($sb | path join ".config" "app" "token")
+
+            assert equal $r.exit_code 0 $r.stderr
+            assert equal (open --raw $dest) $MARKER
+            assert equal ($mod_dir | path join "app" "token" | path type) null
+            assert equal (files-with $mod_dir $MARKER) []
+        }
+    }
+}
+
+export def test_private_to_public_switch_keeps_new_target [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        with-env (test-env $home) {
+            let before = "[templates]\n\"a.tmpl\" = { target = \"~/a\", private = true }\n\"c.tmpl\" = \"~/c\"\n[secret_files]\n\"b.age\" = \"~/b\"\n"
+            let after = "[templates]\n\"a.tmpl\" = \"~/a\"\n\"c.tmpl\" = \"~/c\"\n[links]\n\"b.txt\" = \"~/b\"\n"
+            let mod_dir = (setup-home $home $before {
+                "a.tmpl": "public", "b.age": "cipher", "b.txt": "plain file", "c.tmpl": "public"
+            } $MARKER)
+            apply-ok | ignore
+
+            set-manifest $mod_dir $after
+            "{{ secret.API }}" | save -f ($mod_dir | path join "c.tmpl")
+            apply-ok | ignore
+
+            assert equal (open --raw ($sb | path join "a")) "public"
+            assert equal (open --raw ($sb | path join "b")) "plain file"
+            assert equal (open --raw ($sb | path join "c")) $MARKER
+            assert equal ($home | path join ".state" "rendered" "app" "c.tmpl" | path type) null
+            assert equal (open --raw ($mod_dir | path join "b.txt")) "plain file"
+
+            let again = (apply-ok)
+            assert ($again.stdout | str contains "no changes") $again.stdout
+        }
+    }
+}
+
+# regression: #85
+export def test_zero_leak_everywhere [] {
+    with-temp-ygg { |home|
+        let root = ($home | path dirname)
+        let tmp = ($root | path join "tmp")
+        mkdir $tmp
+        with-env (test-env $home | merge { TMPDIR: $tmp, TEMP: $tmp, TMP: $tmp }) {
+            let body = "[templates]\n\"p.tmpl\" = { target = \"~/p.conf\", private = true, on_change = \"hook-p\" }\n[secret_files]\n\"s.age\" = \"~/s.txt\"\n"
+            let mod_dir = (setup-home $home $body { "p.tmpl": "v={{ secret.API }}\n", "s.age": "cipher-1" } "op://vault/item/field")
+            $"($MARKER)\n" | save -f $env.YGG_T_VALUE
+            $"($MARKER)\n" | save -f $env.YGG_T_PLAIN
+
+            mut runs = []
+            $runs = ($runs | append (apply-ok))
+
+            "cipher-2" | save -f ($mod_dir | path join "s.age")
+            mv ($mod_dir | path join "s.age") ($mod_dir | path join "fail.age")
+            set-manifest $mod_dir ($body | str replace '"s.age"' '"fail.age"' | str replace '"~/s.txt"' '"~/s2.txt"')
+            let failed = (run-ygg "apply" "--skip-packages")
+            assert ($failed.exit_code != 0) $failed.stdout
+            $runs = ($runs | append $failed)
+
+            $runs = ($runs | append (run-ygg "apply" "--skip-packages" "--dry-run"))
+            $runs = ($runs | append (run-ygg "diff"))
+            $runs = ($runs | append (run-ygg "apply" "--skip-packages" "--timing"))
+            $runs = ($runs | append (run-ygg "doctor" "--json"))
+            $runs = ($runs | append (run-ygg "lint" $mod_dir "--json"))
+
+            for r in $runs {
+                assert (not ($"($r.stdout)($r.stderr)" | str contains $MARKER)) $"($r.stdout)\n($r.stderr)"
+            }
+            let secrets = ($home | path join "secrets.toml")
+            let backups = ($home | path join ".state" "backups")
+            let leaked = (files-with $home $MARKER | where { |f| $f != $secrets and not ($f | str starts-with $backups) })
+            assert equal $leaked []
+            assert equal (files-with $tmp $MARKER) []
+            assert equal (open --raw ($env.YGG_SANDBOX | path join "p.conf")) $"v=($MARKER)\n"
+        }
+    }
+}
+
+export def test_dry_run_is_offline_and_reports_status [] {
+    with-temp-ygg { |home|
+        with-env (test-env $home) {
+            let body = "[templates]\n\"p.tmpl\" = { target = \"~/p.conf\", private = true }\n\"l.tmpl\" = \"~/l.conf\"\n[secret_files]\n\"s.age\" = \"~/s.txt\"\n"
+            let mod_dir = (setup-home $home $body { "p.tmpl": "{{ secret.API }}", "l.tmpl": "plain", "s.age": "cipher-1" } "op://vault/item/field")
+
+            let r = (run-ygg "apply" "--skip-packages" "--dry-run")
+            assert equal $r.exit_code 0 $r.stderr
+            assert equal ($env.YGG_T_LOG | path exists) false
+            assert equal ($home | path join ".state" "rendered" | path type) null
+            assert ($r.stdout | str contains "target_missing") $r.stdout
+
+            apply-ok | ignore
+            "cipher-2" | save -f ($mod_dir | path join "s.age")
+            rm -f $env.YGG_T_LOG
+            let r2 = (run-ygg "apply" "--skip-packages" "--dry-run")
+            assert ($r2.stdout | str contains "source_changed") $r2.stdout
+            assert equal ($env.YGG_T_LOG | path exists) false
+        }
+    }
+}
+
+export def test_failed_target_filters_on_change_and_exits_nonzero [] {
+    with-temp-ygg { |home|
+        with-env (test-env $home) {
+            let body = "[secret_files]\n\"fail.age\" = { target = \"~/a.txt\", on_change = \"hook-a\" }\n\"b.age\" = { target = \"~/b.txt\", on_change = \"hook-b\" }\n"
+            setup-home $home $body { "fail.age": "cipher-a", "b.age": "cipher-b" } | ignore
+
+            let r = (run-ygg "apply" "--skip-packages")
+            let pkg_log = $env.YGG_MOCK_PKG_LOG
+
+            assert ($r.exit_code != 0)
+            assert ((open --raw $pkg_log) | str contains "hook: hook-b")
+            assert (not ((open --raw $pkg_log) | str contains "hook: hook-a"))
+            assert equal (open ($home | path join ".state" "journal.json")).failed_step "secret_files"
+            assert ($r.stderr | str contains "bad key") $r.stderr
+            assert (not ($r.stderr | str contains "LEAK"))
+        }
+    }
+}
+
+export def test_refresh_secrets [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        with-env (test-env $home) {
+            let body = "[templates]\n\"p.tmpl\" = { target = \"~/p.conf\", private = true, on_change = \"hook-r\" }\n[setup]\nwatch = []\n"
+            setup-home $home $body {
+                "p.tmpl": "{{ secret.API }}",
+                "setup.nu": "\"x\\n\" | save --append ($env.YGG_HOME | path join \"..\" \"setup.log\" | path expand -n)\n"
+            } "op://vault/item/field" | ignore
+            let dest = ($sb | path join "p.conf")
+            let calls = { log-lines $env.YGG_T_LOG | where $it == "op" | length }
+
+            mut op_calls_after = []
+            mut dest_after = []
+            apply-ok | ignore
+            $op_calls_after = ($op_calls_after | append (do $calls))
+            $dest_after = ($dest_after | append (open --raw $dest))
+            apply-ok "--refresh-secrets" | ignore
+            $op_calls_after = ($op_calls_after | append (do $calls))
+            $dest_after = ($dest_after | append (open --raw $dest))
+            "new\n" | save -f $env.YGG_T_VALUE
+            apply-ok | ignore
+            $op_calls_after = ($op_calls_after | append (do $calls))
+            $dest_after = ($dest_after | append (open --raw $dest))
+            apply-ok "--refresh-secrets" | ignore
+            $op_calls_after = ($op_calls_after | append (do $calls))
+            $dest_after = ($dest_after | append (open --raw $dest))
+
+            assert equal $op_calls_after [1, 2, 2, 3]
+            assert equal $dest_after ["old", "old", "old", "new"]
+            assert equal (log-lines $env.YGG_MOCK_PKG_LOG | where $it == "hook: hook-r" | length) 2
+            assert equal (log-lines ($home | path dirname | path join "setup.log") | length) 1
+            assert ((run-ygg "apply" "--skip-packages" "--refresh-secrets" "--dry-run").stdout | str contains "REFRESH")
+            assert equal (do $calls) 3
+            assert ((run-ygg "completions" "zsh").stdout | str contains "refresh-secrets")
+        }
+    }
+}
+
+# one source in [links] and in [templates] shares the mark on_change:<module>:<key>
+export def test_shared_on_change_key_of_link_and_template_settles [] {
+    with-temp-ygg { |home|
+        with-env (test-env $home) {
+            let body = "[links]\n\"x.conf\" = { target = \"~/x.link\", on_change = \"hook-link\" }\n[templates]\n\"x.conf\" = { target = \"~/x.rendered\", on_change = \"hook-tpl\" }\n"
+            setup-home $home $body { "x.conf": "{{ os }}\n" } | ignore
+            apply-ok | ignore
+            let again = (apply-ok)
+
+            assert ($again.stdout | str contains "no changes") $again.stdout
+            let hooks = (log-lines $env.YGG_MOCK_PKG_LOG | where { |l| $l | str starts-with "hook: " } | sort)
+            assert equal $hooks ["hook: hook-link", "hook: hook-tpl"]
+        }
+    }
+}
+
+export def test_timing_has_new_phases_and_module_setup [] {
+    with-temp-ygg { |home|
+        with-env (test-env $home) {
+            setup-home $home "[links]\n\"a\" = \"~/a\"\n" { "a": "a", "setup.nu": "print -n \"\"\n" } | ignore
+            let r = (apply-ok "--timing")
+            let t = ($r.stderr | lines | where { |l| $l | str starts-with "[timing]" })
+
+            assert ($t.0 | str contains "templates=")
+            assert ($t.0 | str contains "secret_files=")
+            assert ($t | any { |l| $l =~ '^\[timing\] setup: app=\d+ms' }) $r.stderr
+        }
+    }
+}
+
+# variables of a new module can only be set after registration: `add` must not fail half way
+export def test_add_with_unset_required_var_registers_and_explains [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        with-env (test-env $home) {
+            let source = ($home | path dirname | path join "src" "app")
+            mkdir $source
+            manifest "required_vars = [\"email\"]\n[templates]\n\"m.tmpl\" = \"~/m.conf\"\n" | save -f ($source | path join "ygg.toml")
+            "{{ email }}" | save -f ($source | path join "m.tmpl")
+
+            let dry = (run-ygg "add" $source "--dry-run" "--skip-packages")
+            assert equal $dry.exit_code 0 $"($dry.stdout)\n($dry.stderr)"
+            assert ($dry.stderr | str contains "email") $dry.stderr
+
+            let r = (run-ygg "add" $source "--skip-packages")
+            assert equal $r.exit_code 0 $"($r.stdout)\n($r.stderr)"
+            assert ($r.stderr | str contains "[[modules]].vars") $r.stderr
+            assert equal ((open ($home | path join "host.toml")).modules | get name) ["app"]
+            assert equal ($sb | path join "m.conf" | path type) null
+            assert equal ($home | path join ".state" "journal.json" | path type) null
+            assert ((run-ygg "apply" "--skip-packages").exit_code != 0) "a plain apply still requires the variable"
+
+            write-host $home { modules: [{ name: "app", vars: { email: "a@example.com" } }] }
+            apply-ok | ignore
+            assert equal (open --raw ($sb | path join "m.conf")) "a@example.com"
+        }
+    }
+}

@@ -29,6 +29,8 @@ export def test_format_apply_failures_collects_all_phases [] {
     assert ($errs.2 | str contains "a.conf")
     assert ($errs.3 | str contains "systemd-user: restart bar")
     assert ($errs.4 | str contains "web: up p")
+    let private = (format-apply-failures [] [] [] [] [] [{ dest: "p.conf" }])
+    assert equal $private ["1 file(s) failed: p.conf"]
 }
 
 export def test_apply_plan_in_process_dry_run_and_apply [] {

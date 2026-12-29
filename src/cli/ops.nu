@@ -25,7 +25,8 @@ export def cmd-apply [
     --force-system-prune,
     --containers,
     --no-containers,
-    --timing
+    --timing,
+    --refresh-secrets
 ]: nothing -> nothing {
     if $containers and $no_containers {
         error make { msg: "--containers and --no-containers are mutually exclusive" }
@@ -60,7 +61,7 @@ export def cmd-apply [
                 set-modules-containers $ygg_home $targets $containers
             }
         }
-        apply-plan --dry-run=$dry_run --force=$force --all=$all --skip-packages=$skip_packages --pkg=$pkg --pkg-timeout=$pkg_timeout --refresh-packages=$refresh_packages --sandbox=$sandbox --locked=$locked --prune-packages=$prune_packages --force-system-prune=$force_system_prune --containers-enable=$ctr_enable --containers-disable=$ctr_disable --timing=$timing
+        apply-plan --dry-run=$dry_run --force=$force --all=$all --skip-packages=$skip_packages --pkg=$pkg --pkg-timeout=$pkg_timeout --refresh-packages=$refresh_packages --sandbox=$sandbox --locked=$locked --prune-packages=$prune_packages --force-system-prune=$force_system_prune --containers-enable=$ctr_enable --containers-disable=$ctr_disable --timing=$timing --refresh-secrets=$refresh_secrets
         release-host-lock $lock_file
     } catch { |e|
         release-host-lock $lock_file

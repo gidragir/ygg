@@ -41,7 +41,7 @@ def main [
     print "      [--no-lock]"
     print "  ygg remove <name> [--no-lock]            Remove a module and unlink its files"
     print "  ygg apply [--dry-run] [--force] [--all]  Apply configurations, links, packages and setup"
-    print "      [--pkg <m1,m2>] [--pkg-timeout <sec>] [--refresh-packages] [--skip-packages] [--prune-packages] [--force-system-prune] [--no-lock] [--locked] [--timing]"
+    print "      [--pkg <m1,m2>] [--pkg-timeout <sec>] [--refresh-packages] [--skip-packages] [--prune-packages] [--force-system-prune] [--no-lock] [--locked] [--timing] [--refresh-secrets]"
     print "  ygg diff [--all] [--pkg <m1,m2>]         Show planned changes without modifying anything"
     print "  ygg update [--no-lock]                   Update git modules via rebase and apply"
     print "  ygg pin <module> <target> [--dry-run] [--no-lock]  Pin a module to a tag, branch, or commit and apply"
@@ -133,9 +133,10 @@ def "main apply" [
     --containers, # Start compose stacks (of the given modules, or of all modules)
     --no-containers, # Stop compose stacks (of the given modules, or of all modules)
     --timing, # Print per-phase timing breakdown to stderr (also enabled by YGG_TIMING=1)
+    --refresh-secrets, # Re-read external secrets and re-decrypt files
     ...modules: string # Modules for --containers / --no-containers
 ] {
-    cmd-apply $modules --dry-run=$dry_run --force=$force --all=$all --skip-packages=$skip_packages --pkg $pkg --pkg-timeout $pkg_timeout --refresh-packages=$refresh_packages --sandbox $sandbox --no-lock=$no_lock --locked=$locked --prune-packages=$prune_packages --force-system-prune=$force_system_prune --containers=$containers --no-containers=$no_containers --timing=$timing
+    cmd-apply $modules --dry-run=$dry_run --force=$force --all=$all --skip-packages=$skip_packages --pkg $pkg --pkg-timeout $pkg_timeout --refresh-packages=$refresh_packages --sandbox $sandbox --no-lock=$no_lock --locked=$locked --prune-packages=$prune_packages --force-system-prune=$force_system_prune --containers=$containers --no-containers=$no_containers --timing=$timing --refresh-secrets=$refresh_secrets
 }
 
 # Upgrade container stacks: pull -> build -> down -> up

@@ -112,7 +112,7 @@ export def run-service-actions [
         return []
     }
 
-    let changed_ops_names = ["LINK", "RELINK", "RETARGET", "BACKUP_REPLACE", "COPY"]
+    let changed_ops_names = ["LINK", "RELINK", "RETARGET", "BACKUP_REPLACE", "COPY", "RENDER"]
     let all_ops = ($ops | default [])
 
     let configs = (parse-services-tree $services)
@@ -127,7 +127,7 @@ export def run-service-actions [
     let hashes = ((load-state $ygg_home).hashes? | default {})
     let mod_dirs = (module-dir-map ($plan.modules? | default []))
     mut raw_by_link = {}
-    for l in ($plan.links? | default []) {
+    for l in ($plan.links? | default [] | append ($plan.templates? | default []) | append ($plan.secret_files? | default [])) {
         let k = $"($l.module? | default "")\u{1f}($l.key? | default "")"
         $raw_by_link = ($raw_by_link | upsert $k (($raw_by_link | get -o $k | default []) | append ($l.dest_raw? | default "")))
     }

@@ -18,10 +18,11 @@ export def module-dir-map [modules: list<record>]: nothing -> record {
     $mod_dirs
 }
 
-# RFC-015: run `on_change` hooks of resolved link targets as the last step of `apply`.
-# A hook fires when the hash of its sources changed, when its key got a LINK / RELINK /
-# RETARGET / BACKUP_REPLACE / COPY op, or with --force. An identical command runs once per call; the hashes of all
-# its keys (state.hashes."on_change:<module>:<key>") are recorded only on success.
+# RFC-015: run `on_change` hooks of resolved targets (links, templates, private files) after deployment.
+# A hook fires when the hash of its key's sources changed, when its key got a LINK / RELINK /
+# RETARGET / BACKUP_REPLACE / COPY / RENDER op, or with --force. An identical command runs once per call.
+# One key may carry several commands (the same source in [links] and in [templates]): they share the mark
+# state.hashes."on_change:<module>:<key>", recorded only when every command of the key succeeded.
 # --dry-run: nothing runs or is recorded (status "dry_run"). YGG_MOCK_PKG_LOG: "hook: <cmd>" is
 # logged instead of running (YGG_MOCK_HOOK_FAIL: comma-separated commands that fail in the mock).
 # Sandbox without the mock log: nothing runs (status "skipped_sandbox").
@@ -43,16 +44,15 @@ export def run-link-hooks [
     let mock_fail = ($env.YGG_MOCK_HOOK_FAIL? | default "" | split row "," | each { |c| $c | str trim } | where { |c| $c != "" })
     let hashes = ((load-state $ygg_home).hashes? | default {})
     let mod_dirs = (module-dir-map $modules)
-    let changed_ops = ["LINK", "RELINK", "RETARGET", "BACKUP_REPLACE", "COPY"]
+    let changed_ops = ["LINK", "RELINK", "RETARGET", "BACKUP_REPLACE", "COPY", "RENDER"]
 
-    # 1-3. One group per (module, key, command); keep the groups that have to fire
+    # 1-3. One group per (module, key); keep the commands of the keys that have to fire
     mut fired = []
-    for g in ($hook_rows | group-by --to-table module key on_change) {
+    for g in ($hook_rows | group-by --to-table module key) {
         let rows = $g.items
         let first_row = ($rows | first)
         let module = $first_row.module
         let key = $first_row.key
-        let cmd = $first_row.on_change
         let raw_base = ($mod_dirs | get -o $module | default ($ygg_home | path join "modules" $module))
         let base_dir = (try { $raw_base | path expand } catch { $raw_base })
         let current = (hash-watch-set ($rows | get src | uniq) $base_dir)
@@ -60,13 +60,15 @@ export def run-link-hooks [
         let prev = ($hashes | get -o $hkey | default "")
         let op_hit = ($ops | default [] | any { |o| ($o.module == $module) and ($o.key == $key) and ($o.op in $changed_ops) })
         if $force or ($current != $prev) or $op_hit {
-            $fired = ($fired | append { module: $module, key: $key, cmd: $cmd, hkey: $hkey, hash: $current })
+            for cmd in ($rows | get on_change | uniq) {
+                $fired = ($fired | append { module: $module, key: $key, cmd: $cmd, hkey: $hkey, hash: $current })
+            }
         }
     }
 
-    # 4-5. Deduplicate by command, run once, record the hashes of all keys on success
+    # 4-5. Deduplicate by command, run once, record the hashes of the keys whose commands all succeeded
     mut results = []
-    mut new_hashes = {}
+    mut unfinished = []
     for c in ($fired | group-by --to-table cmd) {
         let items = $c.items
         let cmd = $c.cmd
@@ -98,14 +100,16 @@ export def run-link-hooks [
                 print -e $"[ygg] Warning: on_change for '($k)' failed: ($outcome.stderr)"
             }
         }
-        if ($outcome.status == "ok") {
-            for it in $items {
-                $new_hashes = ($new_hashes | upsert $it.hkey $it.hash)
-            }
+        if ($outcome.status != "ok") {
+            $unfinished = ($unfinished | append ($items | get hkey))
         }
         $results = ($results | append { module: $modules, keys: $keys, cmd: $cmd, status: $outcome.status, stderr: $outcome.stderr })
     }
 
+    let failed_marks = $unfinished
+    let new_hashes = ($fired
+        | where { |f| $f.hkey not-in $failed_marks }
+        | reduce -f {} { |f, acc| $acc | upsert $f.hkey $f.hash })
     if ($new_hashes | columns | is-not-empty) {
         let st = (load-state $ygg_home)
         save-state $ygg_home ($st | upsert hashes (($st.hashes? | default {}) | merge $new_hashes))
