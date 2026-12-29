@@ -635,8 +635,44 @@ export def test_journal_restricts_once_and_skips_record_step_icacls [] {
 export def test_resolve_documents_dir_uses_env_cache [] {
     with-temp-ygg { |home|
         let docs = ($home | path join "CustomDocs")
-        with-env { YGG_DOCUMENTS_DIR: $docs } {
+        let bin = ($home | path join "mock-bin")
+        let log = ($home | path join "pwsh-called.log")
+        write-mock-cli $bin "pwsh" $"echo called >> '($log)'; exit 1" $"echo called>>\"($log)\"\r\nexit /b 1"
+        write-mock-cli $bin "powershell" $"echo called >> '($log)'; exit 1" $"echo called>>\"($log)\"\r\nexit /b 1"
+        let path_key = ($env | columns | where { |c| ($c | str lowercase) == "path" } | first)
+        let sub_path = (($env | get $path_key) | prepend $bin | str join (char esep))
+        with-env ({ YGG_DOCUMENTS_DIR: $docs } | insert $path_key $sub_path) {
             assert equal (resolve-documents-dir) $docs
+        }
+        assert (not ($log | path exists)) "resolve-documents-dir must not spawn pwsh/powershell when YGG_DOCUMENTS_DIR is set"
+    }
+}
+
+export def test_state_dual_import_facade_and_directory [] {
+    with-temp-ygg { |home|
+        let tests_dir = if ($env.FILE_PWD? != null) { $env.FILE_PWD } else if (($env.PWD | path join "tests") | path exists) { $env.PWD | path join "tests" } else { $env.PWD }
+        let src_dir = ($tests_dir | path join "../src" | path expand)
+        let expected_cmds = [
+            "get-ygg-home" "assert-sandbox-home" "ensure-ygg-dirs" "fs-windows" "detect-host-os"
+            "resolve-documents-dir" "expand-target-path" "has-wildcard" "resolve-dir-path" "to-win32-path"
+            "load-state" "save-state" "restrict-file-access" "stage-atomic-file" "atomic-save"
+            "gc-state-hashes" "collect-active-hash-keys"
+            "check-process-alive" "acquire-host-lock" "release-host-lock"
+            "begin-journal-transaction" "record-journal-step" "fail-journal-transaction"
+            "commit-journal-transaction" "check-pending-journal"
+            "new-backup-id" "backup-existing" "read-backup-run" "list-recent-backups" "rotate-backups"
+        ]
+        for import_spec in ["state.nu" "state"] {
+            let script = $"use ($import_spec) *; let cmds = \(scope commands | where type == 'custom' | get name\); { home: \(get-ygg-home\), steps: $APPLY_STEPS, os: \(detect-host-os\).os, cmds: $cmds } | to json"
+            let res = (^nu -I $src_dir -c $script | complete)
+            assert equal $res.exit_code 0 $"Dual import '($import_spec)' failed: ($res.stderr)"
+            let out = ($res.stdout | from json)
+            assert equal $out.home ($home | path expand)
+            assert equal $out.steps $APPLY_STEPS
+            assert ($out.os in ["linux", "windows", "macos", "unix"])
+            for cmd in $expected_cmds {
+                assert ($cmd in $out.cmds) $"Missing export '($cmd)' via 'use ($import_spec) *'"
+            }
         }
     }
 }
