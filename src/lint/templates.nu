@@ -5,6 +5,7 @@
 
 use ../state.nu [has-wildcard]
 use ../template.nu [parse-template, TEMPLATE_BUILTINS]
+use ../sdk/fs.nu [hash-watch-set]
 use ../env/secrets.nu [secret-keys]
 use targets.nu [is-record, native-rel, to-str-list, safe-file-exists, lint-finding]
 
@@ -80,15 +81,10 @@ def lint-watch [mod_dir: string, manifest: record]: nothing -> list<record> {
         | each { |t| to-str-list $t.setup?.watch? }
         | flatten
         | uniq)
-    cd $mod_dir
+    # the same set the runtime hashes for [setup] watch
+    let no_files = ("" | hash sha256)
     $patterns | each { |pattern|
-        let found = if (has-wildcard $pattern) {
-            try { glob $pattern --no-dir | is-not-empty } catch { false }
-        } else if (safe-file-exists $pattern) {
-            true
-        } else {
-            ($pattern | path type) == "dir" and (ls -a $pattern | is-not-empty)
-        }
+        let found = ((hash-watch-set [$pattern] $mod_dir) != $no_files)
         if not $found {
             lint-finding "template" "warn" "ygg.toml [setup].watch" $"watch pattern '($pattern)' matches no files in the module" "Fix the pattern or remove it from [setup].watch"
         }

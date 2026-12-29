@@ -1255,6 +1255,22 @@ export def test_lint_watch_without_matches_warns [] {
 }
 
 # regression: #84
+export def test_lint_watch_matches_like_the_runtime_hash [] {
+    with-temp-ygg { |home|
+        # a glob whose only matches are directories: their files are hashed
+        let d = (mk-mod $home "watch-dirs")
+        "[setup]\nwatch = [\"config/*\"]\n" | save --append ($d | path join "ygg.toml")
+        put-files $d { "config/sub/a.json": "{}\n" }
+        assert equal (run-lint $d) []
+
+        let b = (mk-mod $home "watch-braces")
+        "[setup]\nwatch = [\"{a,b}.json\"]\n" | save --append ($b | path join "ygg.toml")
+        put-files $b { "a.json": "{}\n" }
+        assert equal (run-lint $b) []
+    }
+}
+
+# regression: #84
 export def test_lint_reports_each_template_problem_once [] {
     with-temp-ygg { |home|
         let d = (mk-mod $home "tpl-once")
