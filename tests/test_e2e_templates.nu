@@ -1,5 +1,6 @@
 # tests/test_e2e_templates.nu — templates and secret files through the real CLI (#84, #85)
 use std/assert
+use ../src/state.nu [restrict-file-access]
 use helpers.nu *
 
 const MARKER = "SECRET-MARKER"
@@ -349,6 +350,76 @@ export def test_private_on_change_survives_setup_failure [] {
             rm -f $env.YGG_MOCK_PKG_LOG
             apply-ok | ignore
             assert-private-actions
+        }
+    }
+}
+
+# gate D: every Wave 2 manifest section through apply, the invariant gate and remove
+export def test_wave2_full_cycle_invariants [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        with-env (test-env $home) {
+            let body = 'required_vars = ["email"]
+[vars]
+accent = "blue"
+shell.path = "/bin/sh"
+[scope.pc.vars]
+accent = "green"
+[links]
+"plain.conf" = "~/.config/app/plain.conf"
+[templates]
+"link.tmpl" = { target = "~/.config/app/link.conf", on_change = "hook-link" }
+"copy.tmpl" = { target = "~/.config/app/copy.conf", mode = "copy" }
+"private.tmpl" = { target = "~/.config/app/private.conf", private = true, on_change = "hook-private" }
+[secret_files."key.age"]
+target = "~/.config/app/key"
+[setup]
+watch = ["watched.json"]
+'
+            setup-home $home $body {
+                "plain.conf": "plain",
+                "link.tmpl": "{{ accent }} {{ shell.path }} {{ email }} \\{{ raw }}",
+                "copy.tmpl": "{{ os }}",
+                "private.tmpl": "token={{ secret.API }}",
+                "key.age": "cipher",
+                "watched.json": "{}",
+                "setup.nu": "print -n \"\"\n"
+            } $MARKER | ignore
+            write-host $home {
+                modules: [{ name: "app", scopes: ["pc"], vars: { email: "a@example.com" } }],
+                ygg: { secrets: { age_identity: ($home | path dirname | path join "identity.txt") } }
+            }
+            let app = ($sb | path join ".config" "app")
+            let private = ($app | path join "private.conf")
+            let key = ($app | path join "key")
+            assert (restrict-file-access ($home | path join "secrets.toml"))
+
+            apply-ok | ignore
+
+            assert equal (open --raw ($app | path join "link.conf")) "green /bin/sh a@example.com {{ raw }}"
+            assert equal (open --raw $private) $"token=($MARKER)"
+            assert equal (open --raw $key) "PLAIN\n"
+            assert-restricted $private
+            assert-restricted $key
+            assert-post-apply-invariants $home $sb
+            assert ((apply-ok).stdout | str contains "no changes")
+
+            let r = (run-ygg "remove" "app")
+            assert equal $r.exit_code 0 $"($r.stdout)\n($r.stderr)"
+
+            for target in [$private, $key, ($app | path join "link.conf"), ($app | path join "copy.conf"), ($app | path join "plain.conf")] {
+                assert equal ($target | path type) null $target
+            }
+            let backups = (safe-glob ($home | path join ".state" "backups" "**" "*") | where { |f| ($f | path type) == "file" })
+            for content in [$"token=($MARKER)", "PLAIN\n"] {
+                let saved = ($backups | where { |f| (open --raw $f | into binary) == ($content | into binary) })
+                assert equal ($saved | length) 1 $"no single backup of ($content): ($backups | to nuon)"
+                assert-restricted $saved.0
+            }
+            assert equal ($home | path join ".state" "rendered" "app" | path type) null
+            let state = (open ($home | path join ".state" "state.json"))
+            assert equal ($state.templates? | default {}) {}
+            assert equal ($state.secret_files? | default {}) {}
         }
     }
 }

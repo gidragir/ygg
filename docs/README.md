@@ -19,4 +19,6 @@
 | Дистрибуция пакетов (AUR, Homebrew, Scoop, mise) (#89) | — | [дистрибуция пакетов](superpowers/plans/2026-12-29-package-distribution.md) |
 | Релиз v1.0.0: архитектура, Nu 0.118, #84–#86, CI и агентский workspace | [2026-12-29-ygg-1.0-architecture-design](specs/2026-12-29-ygg-1.0-architecture-design.md), [Волна 2: ядро](specs/2026-12-29-ygg-1.0-wave2-core-design.md) | [Волна 1: фундамент](superpowers/plans/2026-12-29-ygg-1.0-wave1-foundation.md), [Волна 2: ядро](superpowers/plans/2026-12-29-ygg-1.0-wave2-core.md) ([handoff волны 2](superpowers/prompts/2026-12-29-ygg-1.0-wave2-handoff.md), [исполнение волны 2](superpowers/prompts/2026-12-29-ygg-1.0-wave2-execution.md), [продолжение волны 2](superpowers/prompts/2026-12-29-ygg-1.0-wave2-continue.md), [handoff волны 3](superpowers/prompts/2026-12-29-ygg-1.0-wave3-handoff.md)) |
 
+Пользовательское описание шаблонов, зашифрованных файлов и быстрого `apply` (Волна 2) — [README.md](../README.md#-templates-variables-and-encrypted-files).
+
 Журнал изменений — [CHANGELOG.md](../CHANGELOG.md), собирается `mise run changelog` из коммитов.

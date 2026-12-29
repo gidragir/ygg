@@ -9,6 +9,19 @@
 * `with-temp-ygg` выставляет `YGG_SANDBOX` и `YGG_MOCK_PKG_LOG = ""`. При пустом `YGG_MOCK_PKG_LOG` функции `install-packages` и шаг контейнеров выходят сразу (защита песочницы). Любой юнит- или E2E-тест, который должен дойти до логики `install-packages` (включая `YGG_MOCK_ACTIVE_RUNTIME` или `YGG_MOCK_PKG_FAIL` в `ygg apply`), обязан явно задать `YGG_MOCK_PKG_LOG` внутри своего временного каталога.
 * Импорт в тестах (`use ... [...]`) работает только для `export def`. Приватные `def` нельзя вызвать из `tests/*.nu` напрямую — либо экспортируй хелпер, либо тестируй через публичную функцию.
 
+## Моки и хелперы шаблонов, секретов и SDK
+
+| Переменная | Что мокирует |
+|---|---|
+| `YGG_MOCK_HOOK_FAIL` | `on_change`-команды через запятую, которые падают (нужен `YGG_MOCK_PKG_LOG`: хуки пишутся строками `hook: <cmd>`) |
+| `YGG_MOCK_SERVICE_FAIL` | юниты через запятую, действия с которыми падают |
+| `YGG_MOCK_GITHUB_RELEASE` | путь к JSON с ответом GitHub API; ассеты задаются через `file://` |
+| `YGG_MOCK_DOCUMENTS_REG` | значение `Personal` из реестра для `$DOCUMENTS`, работает на любой ОС |
+
+* Провайдеры `age`, `sops`, `op` мокируются только через `write-mock-cli` + `prepend-path-env`; мок пишет строку в свой лог, чтобы тест считал вызовы (пример — `test-env` в `tests/test_e2e_templates.nu`). Ключ `age` задаётся в `host.toml` (`[ygg.secrets].age_identity`) или `YGG_AGE_IDENTITY`. `with-temp-ygg` очищает `SOPS_AGE_KEY_FILE`.
+* `tests/helpers.nu`: `make-module $home $name { "ygg.toml": ... }`, `write-host $home {...}`, `run-ygg ...` (настоящий CLI в дочернем процессе), `assert-restricted`, `snapshot-tree` / `snapshot-all` (проверка «ничего не записано»).
+* `assert-post-apply-invariants` запускает `doctor`: созданный тестом `secrets.toml` сначала ограничь через `restrict-file-access` из `src/state.nu`, иначе будет `error` по правам.
+
 ## Фильтрация тестов (`--filter`)
 
 `nu tests/run.nu --filter <подстрока>` фильтрует строго по **имени экспортируемой функции теста**, а не по имени файла. Например, `--filter test_release` не запустит `test_package_descriptor_renderers` из `tests/test_release.nu` — для него нужно явно указать `--filter test_package_descriptor_renderers`.
