@@ -1372,3 +1372,45 @@ export def test_fetch_archive_staging_extract_cleaned_next_to_dest [] {
         assert equal ($leftovers_err | length) 0 $"leftover staging dirs after failure: ($leftovers_err)"
     }
 }
+
+export def test_run_module_setup_dual_sdk_imports [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let mod_dir = ($home | path join "modules" "dual-import")
+        mkdir $mod_dir
+        "v1\n" | save -f ($mod_dir | path join "watched.txt")
+        let marker_file_import = ($home | path join "marker_sdk_nu.txt")
+        let marker_dir_import = ($home | path join "marker_sdk_dir.txt")
+
+        let mod_plan = {
+            name: "dual-import",
+            dir: $mod_dir,
+            config: {},
+            scopes: ["linux"],
+            has_setup: true,
+            setup: { dry_run_safe: true }
+        }
+
+        # 1. `use sdk.nu [onchange safe-link]` resolves via src/sdk.nu facade
+        let script_file_import = ("use sdk.nu [onchange safe-link]\n"
+            + "let ran = (onchange 'k1' ['watched.txt'] { 'ok-file' | save -f '"
+            + ($marker_file_import | str replace --all '\' '/')
+            + "' })\n"
+            + "if (not $ran) { error make { msg: 'onchange did not run for sdk.nu' } }\n")
+        $script_file_import | save -f ($mod_dir | path join "setup.nu")
+        run-module-setup $home $mod_plan
+        assert ($marker_file_import | path exists)
+        assert equal (open --raw $marker_file_import) "ok-file"
+
+        # 2. `use sdk [onchange safe-link]` resolves via src/sdk/mod.nu directory module
+        let script_dir_import = ("use sdk [onchange safe-link]\n"
+            + "let ran = (onchange 'k2' ['watched.txt'] { 'ok-dir' | save -f '"
+            + ($marker_dir_import | str replace --all '\' '/')
+            + "' })\n"
+            + "if (not $ran) { error make { msg: 'onchange did not run for sdk' } }\n")
+        $script_dir_import | save -f ($mod_dir | path join "setup.nu")
+        run-module-setup $home $mod_plan
+        assert ($marker_dir_import | path exists)
+        assert equal (open --raw $marker_dir_import) "ok-dir"
+    }
+}
