@@ -7,7 +7,7 @@
 use state.nu [load-state, atomic-save, fs-windows, has-wildcard]
 use template.nu [analyze-templates, render-public]
 use link/resolve.nu [resolve-link-targets, winning-templates]
-use link/plan.nu [compute-link-ops, preflight-check]
+use link/plan.nu [compute-link-ops, preflight-check, private-key]
 use link/backup.nu [backup-with-notice]
 use private.nu [plan-private-ops]
 
@@ -59,12 +59,14 @@ export def plan-artifacts [
         }
         {
             artifact: $i.artifact, module: $i.module, key: $i.key, action: $action,
-            content: $out.content, output_hash: $out.output_hash, input_hash: $i.input_hash
+            content: $out.content, output_hash: $out.output_hash, input_hash: $i.input_hash,
+            current_hash: $current
         }
     }
 }
 
 # Write the public artifacts of plan-artifacts. A failed artifact does not stop the others.
+# An artifact that changed after planning is never overwritten: it may hold a fresh host edit.
 export def write-artifacts [
     ygg_home: string,
     artifacts: list<any>
@@ -77,6 +79,10 @@ export def write-artifacts [
             # mv would drop the new file INSIDE a directory and report success
             if $ptype == "dir" {
                 error make { msg: $"'($a.artifact)' is a directory; remove it and re-run ygg apply" }
+            }
+            let now = if $ptype == "file" { open --raw $a.artifact | into binary | hash sha256 } else { "" }
+            if $now != $a.current_hash {
+                error make { msg: $"'($a.artifact)' changed after planning; re-run ygg apply" }
             }
             if ($a.action == "backup_write") and ($ptype == "file") {
                 backup-with-notice $ygg_home $a.artifact | ignore
@@ -176,6 +182,17 @@ export def links-state-current [state: record, resolved: record, ops: list<any>]
     true
 }
 
+# Template rows carry the hash of the planned render: apply-links records it, never what it finds on disk
+def with-output-hash [rows: list<any>, artifacts: list<any>]: nothing -> list<any> {
+    $rows | each { |r|
+        if ($r.origin? | default "") != "template" {
+            $r
+        } else {
+            $r | upsert output_hash ($artifacts | where artifact == $r.src | first | get output_hash)
+        }
+    }
+}
+
 # Source problems of the winning [secret_files] rows (templates are checked by analyze-templates)
 def secret-file-problems [targets: list<any>]: nothing -> list<record> {
     $targets | where kind == "secret_file" | each { |t|
@@ -212,6 +229,9 @@ export def build-change-plan [
     let problems = ($analysis.problems | append (secret-file-problems $resolved.private_targets))
 
     let artifacts = (plan-artifacts $state $resolved $analysis.items --force=$force)
+    let resolved = ($resolved
+        | upsert targets (with-output-hash $resolved.targets $artifacts)
+        | upsert save_targets (with-output-hash $resolved.save_targets $artifacts))
     let all_ops = (compute-link-ops $ygg_home $resolved --force=$force --sandbox $sb --state $state --artifacts $artifacts)
     # a template with a problem has no target row: that is not a removal from the manifest
     let ops = if ($problems | is-empty) {
@@ -221,7 +241,10 @@ export def build-change-plan [
         $all_ops | where { |o| ($o.op != "PRUNE") or ($o.dest not-in $templated) }
     }
     let claimed = ($ops | where op != "PRUNE" | get -o dest | default [])
-    let private_ops = (plan-private-ops $state $resolved.private_targets $claimed --force=$force --refresh-secrets=$refresh_secrets --incomplete=($problems | is-not-empty))
+    # a private file taken over by [save] is backed up and forgotten by apply-links itself
+    let released = ($ops | where detail == "private_target" | get -o dest | default [] | each { |d| private-key $d })
+    let private_ops = (plan-private-ops $state $resolved.private_targets $claimed --force=$force --refresh-secrets=$refresh_secrets --incomplete=($problems | is-not-empty)
+        | where { |o| (private-key $o.dest) not-in $released })
 
     { resolved: $resolved, ops: $ops, private_ops: $private_ops, artifacts: $artifacts, templates: $analysis.items, problems: $problems }
 }

@@ -129,6 +129,12 @@ def edited-old-artifact [state: record, dest: string, src: string, new_hash: str
     ($current != ($rec.output_hash? | default "")) and ($current != $new_hash)
 }
 
+# Comparison key of a private target path (macOS volumes are case-insensitive by default)
+export def private-key [p: string]: nothing -> string {
+    let n = (normalize-case $p)
+    if $nu.os-info.name == "macos" { $n | str lowercase } else { $n }
+}
+
 # Build the operation plan (RFC-011). Only reads the filesystem and state.
 # Rows: PRUNE first (stale state.links / state.copies), then one row per resolved.targets entry
 # (same order), then one row per expanded [save] destination.
@@ -230,6 +236,12 @@ export def compute-link-ops [
     }
 
     # 3. [save] targets and copy-mode templates
+    # Decrypted and secret-rendered files never travel from the host into a module: [save] leaves active
+    # private targets alone, and a former one is backed up before [save] takes the destination over
+    let active_private = ($resolved.private_targets? | default [] | each { |t| private-key $t.dest })
+    let former_private = ($state.templates? | default {} | items { |d, r| if ($r.private? | default false) { $d } } | compact
+        | append ($state.secret_files? | default {} | columns)
+        | each { |d| private-key $d })
     for s in $save_rows {
         if (($s.origin? | default "") == "template") {
             let art = ($artifacts | where { |a| $a.artifact == $s.src } | get -o 0)
@@ -244,6 +256,14 @@ export def compute-link-ops [
                 plan-file-copy $state $s.module $s.src $s.dest $force $art.output_hash? true
             }
             $ops = ($ops | append { op: $r.op, dest: $s.dest, src: $s.src, module: $s.module, key: $s.key, detail: $r.detail, src_hash: $r.src_hash, dest_hash: $r.dest_hash })
+            continue
+        }
+        let key = (private-key $s.dest)
+        if $key in $active_private {
+            continue
+        }
+        if ($key in $former_private) and (($s.dest | path type) in ["file", "symlink"]) {
+            $ops = ($ops | append { op: "BACKUP_REPLACE", dest: $s.dest, src: $s.src, module: $s.module, key: $s.key, detail: "private_target", src_hash: "", dest_hash: "" })
             continue
         }
         let p = (plan-copy-sync $state $s.module $s.src $s.dest $force)

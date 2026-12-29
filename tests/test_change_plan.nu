@@ -423,3 +423,148 @@ export def test_change_plan_problems_never_prune_and_stop_apply [] {
         assert equal ($problems | select key reason) [{ key: "gone.age", reason: "missing_source" }, { key: "raw.bin", reason: "unknown_provider" }]
     }
 }
+
+# The steps of an apply that follow planning; failures are returned, not asserted
+def apply-planned [home: string, plan: record, change: record]: nothing -> record {
+    let artifacts = (write-artifacts $home $change.artifacts)
+    let links = (apply-links $home $plan --resolved $change.resolved --ops $change.ops --skip-preflight)
+    { artifacts: $artifacts, links: $links }
+}
+
+# regression: #84
+export def test_template_edit_after_planning_is_never_recorded_as_ygg_output [] {
+    for accent in ["blue", "green"] {
+        with-temp-ygg { |home|
+            let dest = (two-mode-module $home | get l)
+            deploy $home | ignore
+            two-mode-module $home $accent | ignore
+            let plan = (resolve-effective-plan $home)
+            let change = (build-change-plan $home $plan)
+            "mine" | save -f $dest
+
+            let done = (apply-planned $home $plan $change)
+            # a pending write of the artifact is refused once the artifact holds something new
+            if (not (fs-windows)) and ($accent == "green") {
+                assert equal ($done.artifacts.failed | get stderr | where { |e| $e =~ "changed after planning" } | length) 1
+            }
+            assert equal (open --raw $dest) "mine"
+
+            two-mode-module $home "red" | ignore
+            let next = (change-of $home)
+            assert equal ($next.ops | where dest == $dest | get op) ["CONFLICT"]
+            if not (fs-windows) {
+                assert equal ($next.artifacts | where key == "l.tmpl" | get action) ["conflict"]
+            }
+            deploy $home | ignore
+            assert equal (open --raw $dest) "mine"
+        }
+    }
+}
+
+# regression: #84
+export def test_template_edit_after_planning_survives_switch_to_copy_mode [] {
+    with-temp-ygg { |home|
+        let write = { |mode: string|
+            let body = $"[templates]\n\"t.tmpl\" = { target = \"~/t\", mode = \"($mode)\" }\n"
+            make-module $home "app" { "ygg.toml": (manifest "app" $body), "t.tmpl": "blue\n" } | ignore
+        }
+        do $write "link"
+        use-modules $home ["app"]
+        let dest = (sb-path $home "t")
+        deploy $home | ignore
+        do $write "copy"
+        let plan = (resolve-effective-plan $home)
+        let change = (build-change-plan $home $plan)
+        "mine" | save -f (artifact-of $home "app" "t.tmpl")
+
+        apply-planned $home $plan $change | ignore
+        deploy $home | ignore
+        assert equal (open --raw $dest) "blue\n"
+        assert ("mine" in (backup-contents $home))
+    }
+}
+
+# Module "app" with an age mock; returns the environment that makes [secret_files] deployable
+def age-env [home: string]: nothing -> record {
+    let root = ($home | path dirname)
+    let bin = ($root | path join "bin")
+    write-mock-cli $bin "age" 'cat "$YGG_T_PLAIN"' 'type "%YGG_T_PLAIN%"'
+    "SECRET-PLAIN\n" | save -f ($root | path join "plain.txt")
+    "AGE-SECRET-KEY" | save -f ($root | path join "identity.txt")
+    prepend-path-env $bin | merge {
+        YGG_T_PLAIN: ($root | path join "plain.txt"),
+        YGG_AGE_IDENTITY: ($root | path join "identity.txt")
+    }
+}
+
+def private-section [kind: string, dest: string]: nothing -> string {
+    if $kind == "template" {
+        $"[templates]\n\"p.tmpl\" = { target = \"($dest)\", private = true }\n"
+    } else {
+        $"[secret_files]\n\"s.age\" = \"($dest)\"\n"
+    }
+}
+
+# regression: #84
+export def test_save_never_captures_a_former_private_target [] {
+    for kind in ["template", "secret_file"] {
+        for has_source in [false, true] {
+            with-temp-ygg { |home|
+                with-env (age-env $home) {
+                    let mod_dir = (make-module $home "app" {
+                        "ygg.toml": (manifest "app" (private-section $kind "~/s")),
+                        "p.tmpl": "SECRET-PLAIN\n",
+                        "s.age": "ciphertext"
+                    })
+                    use-modules $home ["app"]
+                    let dest = (sb-path $home "s")
+                    let source = ($mod_dir | path join "kept")
+                    deploy $home | ignore
+                    assert equal (open --raw $dest) "SECRET-PLAIN\n"
+
+                    manifest "app" "[save]\n\"kept\" = \"~/s\"\n" | save -f ($mod_dir | path join "ygg.toml")
+                    if $has_source { "public\n" | save -f $source }
+                    for _ in 1..2 {
+                        deploy $home | ignore
+                        save-copied-files $home (resolve-effective-plan $home) | ignore
+                    }
+
+                    if $has_source {
+                        assert equal (open --raw $source) "public\n"
+                        assert equal (open --raw $dest) "public\n"
+                    } else {
+                        assert equal ($source | path type) null
+                        assert equal ($dest | path type) null
+                    }
+                    assert ("SECRET-PLAIN\n" in (backup-contents $home))
+                    let state = (load-state $home)
+                    assert equal ($state.templates? | default {}) {}
+                    assert equal ($state.secret_files? | default {}) {}
+                }
+            }
+        }
+    }
+}
+
+# regression: #84
+export def test_save_glob_leaves_private_targets_alone [] {
+    for kind in ["template", "secret_file"] {
+        with-temp-ygg { |home|
+            with-env (age-env $home) {
+                let body = (private-section $kind "~/d/s") + "[save]\n\"kept\" = \"~/d/*\"\n"
+                let mod_dir = (make-module $home "app" {
+                    "ygg.toml": (manifest "app" $body),
+                    "p.tmpl": "SECRET-PLAIN\n",
+                    "s.age": "ciphertext"
+                })
+                use-modules $home ["app"]
+                for _ in 1..3 {
+                    deploy $home | ignore
+                    save-copied-files $home (resolve-effective-plan $home) | ignore
+                }
+                assert equal ($mod_dir | path join "kept" | path type) null
+                assert equal (open --raw (sb-path $home "d/s")) "SECRET-PLAIN\n"
+            }
+        }
+    }
+}

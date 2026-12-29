@@ -15,7 +15,7 @@ use primitives.nu [ensure-executable, append-lock-hint]
 use backup.nu [backup-with-notice]
 use windows.nu [create-windows-dir-link, write-cmd-shim]
 use copy.nu [plan-copy-sync, run-copy-sync, warn-copy-conflict, prune-copy]
-use plan.nu [resolve-link-targets, report-collisions, compute-link-ops, preflight-check, format-preflight-errors]
+use plan.nu [resolve-link-targets, report-collisions, compute-link-ops, preflight-check, format-preflight-errors, private-key]
 use ../private.nu [plan-private-ops, apply-private-files]
 
 def warn-template-conflict [row: record]: nothing -> nothing {
@@ -34,6 +34,11 @@ def record-template [templates: record, row: record, mode: string, output_hash: 
         { input_hash: "", output_hash: $output_hash }
     }
     $templates | upsert $row.dest ($owner | merge $hashes)
+}
+
+# True when the artifact does not hold the planned render (a host edit or a failed write)
+def artifact-changed [artifact: string, output_hash: string]: nothing -> bool {
+    (open --raw $artifact | into binary | hash sha256) != $output_hash
 }
 
 # Remove an artifact; one edited through its link (differs from what ygg wrote) goes to backups
@@ -162,6 +167,9 @@ export def apply-links [
                 if $is_template and (($src_path | path type) != "file") {
                     error make { msg: $"rendered file '($src_path)' is missing" }
                 }
+                if $is_template and (artifact-changed $src_path $tgt.output_hash) {
+                    error make { msg: $"rendered file '($src_path)' changed after planning; re-run ygg apply" }
+                }
                 if ($op in ["BACKUP_REPLACE", "RETARGET"]) {
                     if (is-link-or-junction $dest) {
                         remove-link-only $dest
@@ -193,7 +201,7 @@ export def apply-links [
             $state.copies = ($state.copies | upsert $dest $res.copy_record)
             $state.links = ($state.links | upsert $dest { module: $mod_name, src: $src_path, type: "copy", cmd_shim: $res.shim })
             if $is_template {
-                $state.templates = (record-template $state.templates $tgt "link" $res.copy_record.last_synced_hash $res.conflict)
+                $state.templates = (record-template $state.templates $tgt "link" $tgt.output_hash $res.conflict)
             }
             if ($op != "OK") {
                 $applied_links = ($applied_links | append $dest)
@@ -265,15 +273,15 @@ export def apply-links [
         if not $is_windows and not $tgt.is_dir and (($dest | path dirname | path basename) == "bin") {
             ensure-executable $src_path
         }
-        # "target_modified": the artifact holds a host edit, so it is not what ygg wrote
-        if $is_template and ($row.detail != "target_modified") {
-            let hash = (open --raw $src_path | into binary | hash sha256)
-            $state.templates = (record-template $state.templates $tgt "link" $hash false)
+        # an artifact that differs from the planned render holds something ygg did not write: keep old hashes
+        if $is_template {
+            $state.templates = (record-template $state.templates $tgt "link" $tgt.output_hash (artifact-changed $src_path $tgt.output_hash))
         }
     }
 
     # 4. [save] targets (3-way sync copy)
     let save_ops = ($ops | where op != "PRUNE" | skip ($resolved.targets | length))
+    mut released = []
     for row in $save_ops {
         let dest_file = $row.dest
         $active_copies = ($active_copies | append $dest_file)
@@ -283,6 +291,9 @@ export def apply-links [
             let res = (try {
                 if ($row.src | path type) != "file" {
                     error make { msg: $"rendered file '($row.src)' is missing" }
+                }
+                if (artifact-changed $row.src $tpl.output_hash) {
+                    error make { msg: $"rendered file '($row.src)' changed after planning; re-run ygg apply" }
                 }
                 # a link in the way is removed: writing through it would change the module
                 if (is-link-or-junction $dest_file) {
@@ -303,11 +314,19 @@ export def apply-links [
                 continue
             }
             $state.copies = ($state.copies | upsert $dest_file $res.copy_record)
-            $state.templates = (record-template $state.templates $tpl "copy" $res.copy_record.last_synced_hash $res.conflict)
+            $state.templates = (record-template $state.templates $tpl "copy" $tpl.output_hash $res.conflict)
             $synced_copies = ($synced_copies | append $dest_file)
             continue
         }
         let res = (try {
+            # the private plaintext is moved away before [save] looks at the destination
+            if $row.detail == "private_target" {
+                if (is-link-or-junction $dest_file) {
+                    remove-link-only $dest_file
+                } else if ($dest_file | path type) == "file" {
+                    backup-with-notice $ygg_home $dest_file --private | ignore
+                }
+            }
             let pre_src = if (($row.src_hash? | default "") != "") { $row.src_hash } else { null }
             let pre_dest = if (($row.dest_hash? | default "") != "") { $row.dest_hash } else { null }
             let p = (plan-copy-sync $state $row.module $row.src $dest_file $force --src-hash $pre_src --dest-hash $pre_dest)
@@ -323,6 +342,9 @@ export def apply-links [
         }
         $state.copies = ($state.copies | upsert $dest_file $res.copy_record)
         $synced_copies = ($synced_copies | append $dest_file)
+        if $row.detail == "private_target" {
+            $released = ($released | append (private-key $dest_file))
+        }
     }
 
     # 5. Forget copy records that are no longer copies (e.g. a Windows file turned into a directory link)
@@ -339,6 +361,16 @@ export def apply-links [
     for d in ($state.templates | columns) {
         if (not (($state.templates | get $d).private? | default false)) and ($d not-in $tpl_dests) and ($d not-in $failed_dests) {
             $state.templates = ($state.templates | reject $d)
+        }
+    }
+
+    # private records of the files [save] took over
+    for section in ["templates", "secret_files"] {
+        for d in ($state | get -o $section | default {} | columns) {
+            let private = ($section == "secret_files") or (($state | get $section | get $d).private? | default false)
+            if $private and ((private-key $d) in $released) {
+                $state = ($state | upsert $section ($state | get $section | reject $d))
+            }
         }
     }
 
