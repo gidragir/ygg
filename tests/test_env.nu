@@ -750,3 +750,104 @@ export def test_compile_env_aliases_trim_and_reject_injection [] {
         }
     }
 }
+
+export def test_env_cache_writes_hash_and_skips_unchanged [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = ($home | path join "sb")
+        mkdir $sb
+        let plan = { modules: [], env: { EDITOR: "nvim" }, aliases: { ll: "eza -la" }, path: ["~/.local/bin"] }
+
+        # First call creates outputs and writes state.hashes.env
+        compile-environment $home $plan --sandbox $sb
+        let env_nu = ($home | path join ".state" "env" "env.nu")
+        assert ($env_nu | path exists)
+        let st1 = (load-state $home)
+        let hash1 = ($st1.hashes?.env? | default "")
+        assert ($hash1 | is-not-empty) "expected state.hashes.env to be recorded after first compile"
+
+        # Inject marker into env.nu; second call with same plan without --force must skip rewrite
+        "# YGG_CACHE_SENTINEL\n" | save -f $env_nu
+        compile-environment $home $plan --sandbox $sb
+        assert equal (open --raw $env_nu) "# YGG_CACHE_SENTINEL\n" "cache hit must skip rewriting env files"
+        let st2 = (load-state $home)
+        assert equal ($st2.hashes?.env? | default "") $hash1
+    }
+}
+
+export def test_env_cache_invalidated_when_output_deleted [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = ($home | path join "sb")
+        mkdir $sb
+        let plan = { modules: [], env: { FOO: "bar" }, aliases: { g: "git status" }, path: [] }
+
+        compile-environment $home $plan --sandbox $sb
+        let env_fish = ($home | path join ".state" "env" "env.fish")
+        assert ($env_fish | path exists)
+
+        # Deleting one output file must invalidate cache and recreate it
+        rm -f $env_fish
+        assert (not ($env_fish | path exists))
+        compile-environment $home $plan --sandbox $sb
+        assert ($env_fish | path exists) "deleted output file must be recreated on cache invalidation"
+        assert ((open --raw $env_fish) | str contains "set -gx FOO 'bar'")
+    }
+}
+
+export def test_env_cache_bypassed_by_force [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = ($home | path join "sb")
+        mkdir $sb
+        let plan = { modules: [], env: { EDITOR: "hx" }, aliases: {}, path: [] }
+
+        compile-environment $home $plan --sandbox $sb
+        let env_nu = ($home | path join ".state" "env" "env.nu")
+        "# YGG_FORCE_SENTINEL\n" | save -f $env_nu
+
+        # --force must bypass cache and rewrite files
+        compile-environment $home $plan --force --sandbox $sb
+        let content = (open --raw $env_nu)
+        assert (not ($content | str contains "YGG_FORCE_SENTINEL")) "--force must rewrite cached env files"
+        assert ($content | str contains "EDITOR")
+    }
+}
+
+export def test_env_cache_dry_run_does_not_write_hash_or_files [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = ($home | path join "sb")
+        mkdir $sb
+        let plan = { modules: [], env: { DRY_VAR: "1" }, aliases: { d: "echo 1" }, path: ["~/.local/bin"] }
+
+        compile-environment $home $plan --dry-run --sandbox $sb
+        let env_dir = ($home | path join ".state" "env")
+        assert (not (($env_dir | path join "env.nu") | path exists))
+        assert (not (($env_dir | path join "env.zsh") | path exists))
+        assert (not (($env_dir | path join "local.nu") | path exists))
+        let st = (load-state $home)
+        assert equal ($st.hashes?.env?) null "dry-run must not write state.hashes.env"
+    }
+}
+
+export def test_env_cache_invalidated_on_plan_change [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = ($home | path join "sb")
+        mkdir $sb
+        let plan1 = { modules: [], env: { MODE: "v1" }, aliases: {}, path: [] }
+        let plan2 = { modules: [], env: { MODE: "v2" }, aliases: {}, path: [] }
+
+        compile-environment $home $plan1 --sandbox $sb
+        let hash1 = ((load-state $home).hashes?.env? | default "")
+        assert ($hash1 | is-not-empty)
+
+        compile-environment $home $plan2 --sandbox $sb
+        let hash2 = ((load-state $home).hashes?.env? | default "")
+        assert ($hash2 | is-not-empty)
+        assert ($hash1 != $hash2) "plan change must update state.hashes.env"
+        let env_nu = ($home | path join ".state" "env" "env.nu")
+        assert ((open --raw $env_nu) | str contains "v2")
+    }
+}
