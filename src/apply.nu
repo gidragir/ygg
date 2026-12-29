@@ -64,6 +64,10 @@ export def format-apply-failures [prune_failed: list, pkg_failed: list, link_fai
     $errors
 }
 
+def plan-error-status [msg: string]: nothing -> record<exit_code: int, changes: int, unchanged: int, error: string> {
+    { exit_code: 3, changes: 0, unchanged: 0, error: $msg }
+}
+
 # Apply pipeline shared by `apply`, `diff` and `add` (--extra-modules: virtual modules, RFC-012)
 export def apply-plan [
     --dry-run,
@@ -80,8 +84,9 @@ export def apply-plan [
     --force-system-prune,
     --containers-enable: list<string> = [],
     --containers-disable: list<string> = [],
-    --added-module: string = ""
-] {
+    --added-module: string = "",
+    --return-status
+]: nothing -> any {
     assert-pkg-flags $pkg $skip_packages
     let effective_sandbox = if ($sandbox != "") {
         $sandbox
@@ -95,7 +100,22 @@ export def apply-plan [
         ensure-ygg-dirs $ygg_home
     }
 
-    let plan = (apply-container-overrides (resolve-effective-plan $ygg_home --extra-modules $extra_modules) $containers_enable $containers_disable)
+    let load_plan = { ||
+        apply-container-overrides (resolve-effective-plan $ygg_home --extra-modules $extra_modules) $containers_enable $containers_disable
+    }
+    let plan_load = if $return_status {
+        try {
+            { ok: true, plan: (do $load_plan), err: "" }
+        } catch { |e|
+            { ok: false, plan: null, err: ($e.msg? | default ($e | to text)) }
+        }
+    } else {
+        { ok: true, plan: (do $load_plan), err: "" }
+    }
+    if not $plan_load.ok {
+        return (plan-error-status $plan_load.err)
+    }
+    let plan = $plan_load.plan
     let docs_env = if ($nu.os-info.family == "windows") and ($effective_sandbox == "") and (($env.YGG_DOCUMENTS_DIR? | default "") == "") and (($plan | to json --raw) | str contains "$DOCUMENTS") {
         { YGG_DOCUMENTS_DIR: (resolve-documents-dir) }
     } else {
@@ -106,7 +126,11 @@ export def apply-plan [
     if $locked {
         let lock_errors = (verify-ygg-lock $ygg_home $plan)
         if ($lock_errors | is-not-empty) {
-            error make { msg: ($lock_errors | str join "; ") }
+            let msg = ($lock_errors | str join "; ")
+            if $return_status {
+                return (plan-error-status $msg)
+            }
+            error make { msg: $msg }
         }
     }
 
@@ -114,7 +138,11 @@ export def apply-plan [
     let plan_mods = ($plan.modules? | default [])
     let state_links = ($state.links? | default {})
     if ($plan_mods | is-empty) and ($state_links | columns | is-not-empty) and (not $force) {
-        error make { msg: "Plan contains 0 modules but active links exist. Refusing to prune all links without --force." }
+        let msg = "Plan contains 0 modules but active links exist. Refusing to prune all links without --force."
+        if $return_status {
+            return (plan-error-status $msg)
+        }
+        error make { msg: $msg }
     }
 
     # 0. Pre-flight barrier (RFC-020): before package managers and before any link change.
@@ -125,7 +153,11 @@ export def apply-plan [
     if not $dry_run { progress-step "preflight" "checking plan" }
     let problems = (preflight-check $ygg_home $plan $resolved $initial_ops --force=$force --sandbox=$effective_sandbox)
     if ($problems | is-not-empty) {
-        error make { msg: (format-preflight-errors $problems) }
+        let msg = (format-preflight-errors $problems)
+        if $return_status {
+            return (plan-error-status $msg)
+        }
+        error make { msg: $msg }
     }
     let ops = if not $dry_run {
         let had_orphan_probes = ($initial_ops | any { |o|
@@ -215,6 +247,9 @@ export def apply-plan [
         let changes = (($ops | where op != "OK" | length) + ($pkg_res.executed | length) + ($pruned_cmds | length) + $setup_count + ($hooks | length) + ($svc_res | length) + ($ctr_res.results | length))
         let unchanged = ($ops | where op == "OK" | length)
         print $"Plan: ($changes) change\(s\), ($unchanged) unchanged across ($mod_count) module\(s\). No changes made."
+        if $return_status {
+            return { exit_code: (if $changes > 0 { 2 } else { 0 }), changes: $changes, unchanged: $unchanged, error: "" }
+        }
         return
     }
 

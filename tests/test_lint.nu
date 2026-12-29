@@ -577,7 +577,7 @@ export def test_lint_cli_json_and_exit_codes [] {
         assert equal ($res_dot.stderr | str trim) ""
         assert equal ($res_dot.stdout | from json) []
 
-        # 2. Warn-only module ([scopes.x]) -> exit 0, JSON contains warn finding, empty stderr
+        # 2. Warn-only module ([scopes.x]) -> exit 2, JSON contains warn finding, empty stderr
         let warn_dir = ($home | path join "modules" "cli-warn")
         mkdir $warn_dir
         ([
@@ -588,14 +588,14 @@ export def test_lint_cli_json_and_exit_codes [] {
         ] | str join "\n") | save -f ($warn_dir | path join "ygg.toml")
 
         let res_warn = (^nu $YGG_BIN lint $warn_dir --json | complete)
-        assert equal $res_warn.exit_code 0 $res_warn.stderr
+        assert equal $res_warn.exit_code 2 $res_warn.stderr
         assert equal ($res_warn.stderr | str trim) ""
         let parsed_warn = ($res_warn.stdout | from json)
         assert (($parsed_warn | length) >= 1)
         assert ($parsed_warn | all { |f| $f.severity != "error" })
         assert ($parsed_warn | any { |f| ($f.check == "schema") and ($f.severity == "warn") and ($f.target == "ygg.toml scopes") })
 
-        # 3. Error module (missing source) -> exit 1, JSON has {check, severity, target, detail, fix}, empty stderr
+        # 3. Error module (missing source triggers L2 source + L5 plan preflight error) -> exit 3, JSON has {check, severity, target, detail, fix}, empty stderr
         let err_dir = ($home | path join "modules" "cli-err")
         mkdir $err_dir
         ([
@@ -606,7 +606,7 @@ export def test_lint_cli_json_and_exit_codes [] {
         ] | str join "\n") | save -f ($err_dir | path join "ygg.toml")
 
         let res_err = (^nu $YGG_BIN lint $err_dir --json | complete)
-        assert equal $res_err.exit_code 1
+        assert equal $res_err.exit_code 3
         assert equal ($res_err.stderr | str trim) ""
         let parsed_err = ($res_err.stdout | from json)
         let first_err = ($parsed_err | where severity == "error" | first)
@@ -616,13 +616,13 @@ export def test_lint_cli_json_and_exit_codes [] {
         assert equal $first_err.check "source"
         assert equal $first_err.target "ygg.toml [links] missing.conf"
 
-        # 4. Broken ygg.toml with --json -> exit 1, valid JSON array, empty stderr
+        # 4. Broken ygg.toml with --json -> exit 3 (manifest parse error), valid JSON array, empty stderr
         let broken_dir = ($home | path join "modules" "cli-broken")
         mkdir $broken_dir
         "name = [unclosed\n" | save -f ($broken_dir | path join "ygg.toml")
 
         let res_broken = (^nu $YGG_BIN lint $broken_dir --json | complete)
-        assert equal $res_broken.exit_code 1
+        assert equal $res_broken.exit_code 3
         assert equal ($res_broken.stderr | str trim) ""
         let parsed_broken = ($res_broken.stdout | from json)
         assert (($parsed_broken | length) >= 1)
@@ -657,7 +657,7 @@ export def test_lint_cli_human_output_stdout_only [] {
         ] | str join "\n") | save -f ($mixed_dir | path join "ygg.toml")
 
         let res_mixed = (^nu $YGG_BIN lint $mixed_dir | complete)
-        assert equal $res_mixed.exit_code 1
+        assert equal $res_mixed.exit_code 3
         assert equal ($res_mixed.stderr | str trim) ""
         assert ($res_mixed.stdout | str contains "schema")
         assert ($res_mixed.stdout | str contains "plan")
@@ -683,7 +683,7 @@ export def test_lint_cli_human_output_stdout_only [] {
         assert equal ($res_linux.stdout | from json) []
 
         let res_win = (^nu $YGG_BIN lint $os_dir --os windows --json | complete)
-        assert equal $res_win.exit_code 1
+        assert equal $res_win.exit_code 3
         assert equal ($res_win.stderr | str trim) ""
         let parsed_win = ($res_win.stdout | from json)
         assert ($parsed_win | any { |f| ($f.check == "plan") and ($f.severity == "error") and ($f.os == "windows") })
@@ -702,7 +702,7 @@ export def test_lint_cli_human_output_stdout_only [] {
         let res_pkg = (with-env { YGG_MOCK_PKG_LOG: $mock_log, YGG_MOCK_PKG_UNKNOWN: "bad-crate" } {
             ^nu $YGG_BIN lint $pkg_dir --packages --json | complete
         })
-        assert equal $res_pkg.exit_code 1
+        assert equal $res_pkg.exit_code 2
         assert equal ($res_pkg.stderr | str trim) ""
         assert ($mock_log | path exists)
         assert ((open --raw $mock_log) | str contains "probe cargo fd-find")
@@ -741,7 +741,7 @@ export def test_lint_non_record_containers_and_bad_fixture_types [] {
         assert ($f_base | any { |f| ($f.check == "schema") and ($f.severity == "error") and ($f.target == "[containers]") })
 
         let r_base = (^nu $YGG_BIN lint $d_base --json | complete)
-        assert equal $r_base.exit_code 1 $r_base.stderr
+        assert equal $r_base.exit_code 3 $r_base.stderr
         assert equal ($r_base.stderr | str trim) ""
         let j_base = ($r_base.stdout | from json)
         assert ($j_base | any { |f| ($f.check == "schema") and ($f.severity == "error") and ($f.target == "[containers]") })
@@ -756,7 +756,7 @@ export def test_lint_non_record_containers_and_bad_fixture_types [] {
         ] | str join "\n") | save -f ($d_scope | path join "ygg.toml")
 
         let r_scope = (^nu $YGG_BIN lint $d_scope --json | complete)
-        assert equal $r_scope.exit_code 1 $r_scope.stderr
+        assert equal $r_scope.exit_code 3 $r_scope.stderr
         assert equal ($r_scope.stderr | str trim) ""
         let j_scope = ($r_scope.stdout | from json)
         assert ($j_scope | any { |f| ($f.check == "schema") and ($f.severity == "error") and ($f.target == "[scope.work.containers]") })
@@ -770,7 +770,7 @@ export def test_lint_non_record_containers_and_bad_fixture_types [] {
             'files = { bad = 1 }'
         ] | str join "\n") | save -f ($d_files | path join "ygg.toml")
         let r_files = (^nu $YGG_BIN lint $d_files --json | complete)
-        assert equal $r_files.exit_code 1 $r_files.stderr
+        assert equal $r_files.exit_code 3 $r_files.stderr
         assert equal ($r_files.stderr | str trim) ""
         let j_files = ($r_files.stdout | from json)
         assert ($j_files | any { |f| ($f.check == "schema") and ($f.severity == "error") and ($f.target == "[containers] files") })
@@ -799,7 +799,7 @@ export def test_lint_non_record_containers_and_bad_fixture_types [] {
         let r_fx = (with-env { TMPDIR: $tmp_sub, TEMP: $tmp_sub, TMP: $tmp_sub } {
             ^nu $YGG_BIN lint $d_fx --json | complete
         })
-        assert equal $r_fx.exit_code 1 $r_fx.stderr
+        assert equal $r_fx.exit_code 2 $r_fx.stderr
         assert equal ($r_fx.stderr | str trim) ""
         let j_fx = ($r_fx.stdout | from json)
         let fx_errs = ($j_fx | where check == "fixture" and severity == "error" and target == "ci/hosts/bad-types.toml")
@@ -1066,7 +1066,7 @@ export def test_lint_leaks_cli_json_and_read_only [] {
 
         let home_before = (snapshot-tree $home)
         let res = (^nu $YGG_BIN lint $d --json | complete)
-        assert equal $res.exit_code 1
+        assert equal $res.exit_code 2
         assert equal ($res.stderr | str trim) ""
         let parsed = ($res.stdout | from json)
         assert ($parsed | any { |f| ($f.check == "leaks") and ($f.severity == "error") and ($f.target == "leaked.conf:1") })

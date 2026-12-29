@@ -125,15 +125,26 @@ ygg <command> [options]
 | **`add`** | `<source> [-s, --scope <scopes>] [--dry-run] [--force]` | Clone or link a module (`owner/repo`, Git URL, or local path) and apply it. Accepts inline scopes: `repo@work,pc`. |
 | **`remove`** | `<name> [--force]` | Safely unlink managed files and remove module configuration, guarding against uncommitted work. |
 | **`apply`** | `[-n, --dry-run] [-f, --force] [--sandbox <path>]` | Execute the full pipeline: install packages, deploy links, export environment, and run `setup.nu` hooks. |
-| **`diff`** | `[--sandbox <path>]` | Dry-run preview of planned symlink and copy operations without modifying the filesystem. |
-| **`doctor`** | `[--json] [--fix] [-y] [--ack-shadow]` | Read-only host audit: checks broken links, orphan files, collisions, permission leaks, and uncommitted edits. Exits with code `1` on error. `--fix` repairs safe findings; `--ack-shadow` marks reviewed backup-shadow warnings as `info` until a newer backup of the same path appears. |
-| **`lint`** | `[path] [--packages] [--os <list>] [--json]` | Read-only module validation (schemas, sources across all scopes, scope syntax, `setup.nu`, plan simulation, compose files, and optional package probes) in isolated sandboxes. Exits with code `1` on error. |
+| **`diff`** | `[--sandbox <path>]` | Dry-run preview of planned symlink and copy operations without modifying the filesystem. Uses structured exit codes (`0` clean, `2` drift, `3` manifest/preflight). |
+| **`doctor`** | `[--json] [--fix] [-y] [--ack-shadow]` | Read-only host audit: checks broken links, orphan files, collisions, permission leaks, and uncommitted edits. Uses structured exit codes (`0` clean, `2` findings/warnings, `3` manifest/preflight). `--fix` repairs safe findings; `--ack-shadow` marks reviewed backup-shadow warnings as `info` until a newer backup of the same path appears. |
+| **`lint`** | `[path] [--packages] [--os <list>] [--json]` | Read-only module validation (schemas, sources across all scopes, scope syntax, `setup.nu`, plan simulation, compose files, and optional package probes) in isolated sandboxes. Uses structured exit codes (`0` clean, `2` findings/warnings, `3` manifest/preflight). |
 | **`update`** | | Fetch and rebase all Git modules. Safely aborts on conflict; auto-applies on success. |
 | **`self-update`** | `[--channel stable\|main] [--check] [--no-lock]` | Update the ygg engine itself to the latest stable release tag (default) or the tip of `main`. `--check` only reports whether a newer release exists. |
 | **`save`** | `[--sandbox <path>]` | Synchronize modified host files defined in `[save]` back to their source module repos. |
 | **`status`** | `[--json]` | Display module status table (Git branch, dirty state, links, packages). Use `--json` for machine-readable output. |
 | **`completions`** | `<shell>` | Generate shell completions (`nu`, `zsh`, `bash`, `fish`, `ps1`, `powershell`, `carapace`). |
 | **`version`** | `[-v, --version]` | Output current `ygg` engine version and Git commit hash. |
+
+### Exit Codes (`diff`, `doctor`, `lint`)
+
+`ygg diff`, `ygg doctor`, and `ygg lint` return consistent exit codes in both text and `--json` modes for CI and shell scripting:
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Clean — no drift, errors, or warnings (`info` findings are allowed). |
+| `1` | Runtime or internal error. |
+| `2` | Drift detected (`diff`) or warnings/findings reported (`doctor`, `lint`). |
+| `3` | Manifest parse/schema error or preflight failure. |
 
 ### Shell Completions (Carapace)
 
@@ -298,7 +309,7 @@ Validate a module repository locally, before `git push`, and in CI without mutat
 ygg lint [path] [--packages] [--os <list>] [--json]
 ```
 
-`ygg lint` runs read-only checks inside ephemeral temporary sandboxes (cleaned up automatically) and exits with code `1` only when at least one `error` finding is reported (`warn` and `info` exit `0`):
+`ygg lint` runs read-only checks inside ephemeral temporary sandboxes (cleaned up automatically) and follows the structured CLI exit code contract (`0` clean or `info` only, `1` runtime error, `2` warnings/findings, `3` manifest/schema or preflight error):
 
 * **L1 (Schemas):** parses `ygg.toml` and companion TOML files (`packages.toml`, `links.toml`, `env.toml`, `aliases.toml`, `services.toml`, `secrets.example.toml`); warns on unknown top-level keys in `ygg.toml` and validates `os` values and package manager names.
 * **L1 (Schemas):** parses `ygg.toml` and companion manifests (`packages.toml`, `links.toml`, `env.toml`, `aliases.toml`, `services.toml`, `secrets.example.toml`), flags unknown top-level keys, validates SemVer for optional `version` / `min_ygg` and engine compatibility (`current >= min_ygg`).

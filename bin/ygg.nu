@@ -6,6 +6,17 @@ use ../src/lint.nu [run-lint]
 
 const YGG_VERSION = "0.4.0"
 
+# Compute CLI exit code for structured report commands (doctor, lint)
+def report-exit-code [report: list, manifest_checks: list<string>]: nothing -> int {
+    if ($report | any { |r| ($r.severity == "error") and ($r.check in $manifest_checks) }) {
+        3
+    } else if ($report | any { |r| $r.severity in ["error", "warn"] }) {
+        2
+    } else {
+        0
+    }
+}
+
 # Print ygg version (with short git commit when run from a git checkout)
 def "main version" [] {
     let root = ($env.FILE_PWD? | default "." | path dirname)
@@ -20,6 +31,13 @@ def "main version" [] {
     }
 }
 
+# Yggdrasil (ygg) — Minimalist cross-platform modular configuration manager
+#
+# Exit codes (diff, doctor, lint):
+#   0  Clean (no drift, errors, or warnings; info findings allowed)
+#   1  Runtime / internal error
+#   2  Drift detected (diff) or warnings/findings reported (doctor, lint)
+#   3  Manifest parse/schema error or preflight failure
 def main [
     --version (-v) # Print version
 ] {
@@ -46,11 +64,17 @@ def main [
     print "  ygg clean [--backups] [--hashes] [--dry-run] [--no-lock]  Clean old backups and orphaned state hashes"
     print "  ygg status [--all] [--json]              Display module sync and git status table"
     print "  ygg secrets [--json]                     Show secrets.toml status and expected module variables"
-    print "  ygg doctor [--json] [--fix] [-y] [--ack-shadow]  Host audit & self-healing (exit code 1 on errors)"
+    print "  ygg doctor [--json] [--fix] [-y] [--ack-shadow]  Host audit & self-healing"
     print "  ygg lint [path] [--packages] [--os <os>] [--json]  Validate module manifest, links, scopes and setup"
     print "  ygg self-update [--channel <c>] [--check] [--no-lock]  Update the ygg engine to the latest release (or main)"
     print "  ygg completions <shell>                  Generate shell completions (nu, zsh, bash, fish, ps1, carapace)"
     print "  ygg version                              Print version (also --version / -v)"
+    print ""
+    print "Exit codes (diff, doctor, lint):"
+    print "  0  Clean (no drift, errors, or warnings; info findings allowed)"
+    print "  1  Runtime / internal error"
+    print "  2  Drift detected (diff) or warnings/findings reported (doctor, lint)"
+    print "  3  Manifest parse/schema error or preflight failure"
     print ""
     print "SDK Subcommands (for setup.nu scripts):"
     print "  ygg onchange <key> <watch> <cmd>         Conditionally run command if watched files change"
@@ -341,6 +365,7 @@ def "main upgrade" [
 }
 
 # Show planned changes across all modules without modifying the filesystem
+# Exit codes: 0 clean, 1 runtime error, 2 drift detected, 3 manifest/preflight error
 def "main diff" [
     --force (-f), # Preview overwriting conflicting files and links (with backup)
     --all (-a), # List unchanged operations too in the dry-run output
@@ -355,7 +380,38 @@ def "main diff" [
     --no-containers, # Preview stopping compose stacks (of the given modules, or of all modules)
     ...modules: string # Modules for --containers / --no-containers
 ] {
-    main apply --dry-run --force=$force --all=$all --skip-packages=$skip_packages --pkg=$pkg --refresh-packages=$refresh_packages --sandbox=$sandbox --locked=$locked --prune-packages=$prune_packages --force-system-prune=$force_system_prune --containers=$containers --no-containers=$no_containers ...$modules
+    if $containers and $no_containers {
+        error make { msg: "--containers and --no-containers are mutually exclusive" }
+    }
+    if ($modules | is-not-empty) and (not $containers) and (not $no_containers) {
+        error make { msg: "module names require --containers or --no-containers" }
+    }
+    let effective_sandbox = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
+    assert-sandbox-home $effective_sandbox
+    let ygg_home = (get-ygg-home)
+    mut ctr_enable: list<string> = []
+    mut ctr_disable: list<string> = []
+    if $containers or $no_containers {
+        let mode = if $containers { "enable" } else { "disable" }
+        let base_res = (try {
+            { ok: true, plan: (resolve-effective-plan $ygg_home), err: "" }
+        } catch { |e|
+            { ok: false, plan: null, err: ($e.msg? | default ($e | to text)) }
+        })
+        if not $base_res.ok {
+            print -e $"Error: ($base_res.err)"
+            exit 3
+        }
+        let targets = (resolve-container-targets $base_res.plan $modules $mode)
+        if $containers { $ctr_enable = $targets } else { $ctr_disable = $targets }
+    }
+    let res = (apply-plan --dry-run --force=$force --all=$all --skip-packages=$skip_packages --pkg=$pkg --refresh-packages=$refresh_packages --sandbox=$sandbox --locked=$locked --prune-packages=$prune_packages --force-system-prune=$force_system_prune --containers-enable=$ctr_enable --containers-disable=$ctr_disable --return-status)
+    if ($res.error? | default "") != "" {
+        print -e $"Error: ($res.error)"
+    }
+    if ($res.exit_code? | default 0) != 0 {
+        exit $res.exit_code
+    }
 }
 
 # Update git modules via rebase and apply if clean
@@ -740,7 +796,8 @@ def "main secrets" [
     }
 }
 
-# Host audit (RFC-017) & self-healing (RFC-038): prints findings and a summary; exit code 1 when any error remains
+# Host audit (RFC-017) & self-healing (RFC-038): prints findings and a summary
+# Exit codes: 0 clean, 1 runtime error, 2 findings/warnings, 3 manifest/preflight error
 def "main doctor" [
     --json, # Print findings as JSON
     --fix, # Repair fixable findings
@@ -849,12 +906,14 @@ def "main doctor" [
         let warns = ($report | where { |r| $r.severity == "warn" } | length)
         print $"Doctor: ($errors) error\(s\), ($warns) warning\(s\)."
     }
-    if $errors > 0 {
-        exit 1
+    let code = (report-exit-code $report ["plan"])
+    if $code != 0 {
+        exit $code
     }
 }
 
 # Validate a module directory (manifest, links, scopes, setup, compose, optional packages) without mutating host state
+# Exit codes: 0 clean, 1 runtime error, 2 findings/warnings, 3 manifest/preflight error
 def "main lint" [
     path: string = ".", # Module directory to validate
     --packages, # Probe whether declared packages exist
@@ -879,8 +938,9 @@ def "main lint" [
         let warns = ($report | where { |r| $r.severity == "warn" } | length)
         print $"Lint: ($errors) error\(s\), ($warns) warning\(s\)."
     }
-    if $errors > 0 {
-        exit 1
+    let code = (report-exit-code $report ["schema", "plan"])
+    if $code != 0 {
+        exit $code
     }
 }
 

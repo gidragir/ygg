@@ -269,3 +269,107 @@ os = ["linux", "windows", "macos", "cachyos"]
     }
 }
 
+# regression: #87
+export def test_e2e_structured_exit_codes [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        mkdir $sb
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
+
+        # --help documents the exit code table
+        let help_res = (^nu $ygg_bin --help | complete)
+        assert equal $help_res.exit_code 0
+        for needle in ["Exit codes (diff, doctor, lint):", "0  Clean", "1  Runtime", "2  Drift", "3  Manifest"] {
+            assert ($help_res.stdout | str contains $needle) $"missing help text: ($needle)"
+        }
+
+        let mod_dir = ($home | path join "modules" "ec-mod")
+        mkdir $mod_dir
+        "ok = 1\n" | save -f ($mod_dir | path join "app.conf")
+        ([
+            'name = "ec-mod"'
+            'os = ["linux", "windows", "macos", "cachyos"]'
+            '[links]'
+            '"app.conf" = "~/.config/ec.conf"'
+        ] | str join "\n") | save -f ($mod_dir | path join "ygg.toml")
+        "[[modules]]\nname = \"ec-mod\"\n" | save -f ($home | path join "host.toml")
+
+        with-env {
+            YGG_HOME: $home,
+            YGG_SANDBOX: $sb,
+            YGG_HOST_OS_OVERRIDE: $host_os_ovr,
+            HOME: $sb,
+            GIT_CONFIG_COUNT: "2",
+            GIT_CONFIG_KEY_0: "user.name",
+            GIT_CONFIG_VALUE_0: "Test",
+            GIT_CONFIG_KEY_1: "user.email",
+            GIT_CONFIG_VALUE_1: "test@example.com"
+        } {
+            # diff: 2 (drift) -> apply -> 0 (clean)
+            let d_drift = (^nu $ygg_bin diff --sandbox $sb | complete)
+            assert equal $d_drift.exit_code 2 $d_drift.stderr
+
+            let ap = (^nu $ygg_bin apply --sandbox $sb | complete)
+            assert equal $ap.exit_code 0 $ap.stderr
+
+            let d_clean = (^nu $ygg_bin diff --sandbox $sb | complete)
+            assert equal $d_clean.exit_code 0 $d_clean.stderr
+
+            # diff: 1 (runtime / invalid flags)
+            let d_rt = (^nu $ygg_bin diff --containers --no-containers --sandbox $sb | complete)
+            assert equal $d_rt.exit_code 1
+
+            # lint: 0 (clean), 2 (warn/findings), 3 (manifest parse error) in text and --json
+            for args in [[$mod_dir], [$mod_dir, "--json"]] {
+                let l0 = (^nu $ygg_bin lint ...$args | complete)
+                assert equal $l0.exit_code 0 $l0.stderr
+            }
+
+            let warn_dir = ($home | path join "modules" "ec-warn")
+            mkdir $warn_dir
+            'name = "ec-warn"
+os = ["linux", "windows", "macos", "cachyos"]
+[scopes.extra]
+foo = "bar"
+' | save -f ($warn_dir | path join "ygg.toml")
+            for args in [[$warn_dir], [$warn_dir, "--json"]] {
+                let l2 = (^nu $ygg_bin lint ...$args | complete)
+                assert equal $l2.exit_code 2 $l2.stderr
+            }
+
+            let bad_dir = ($home | path join "modules" "ec-bad")
+            mkdir $bad_dir
+            "name = [broken\n" | save -f ($bad_dir | path join "ygg.toml")
+            for args in [[$bad_dir], [$bad_dir, "--json"]] {
+                let l3 = (^nu $ygg_bin lint ...$args | complete)
+                assert equal $l3.exit_code 3 $l3.stderr
+            }
+
+            # doctor: 0 (clean) in text and --json
+            for args in [[], ["--json"]] {
+                let doc0 = (^nu $ygg_bin doctor ...$args --sandbox $sb | complete)
+                assert equal $doc0.exit_code 0 $doc0.stderr
+            }
+
+            # doctor: 2 (warn/error findings) in text and --json
+            let secret_file = ($home | path join "modules" "ec-mod" "secrets.example.toml")
+            "[env]\nEC_TEST_KEY = \"\"\n" | save -f $secret_file
+            for args in [[], ["--json"]] {
+                let doc2 = (^nu $ygg_bin doctor ...$args --sandbox $sb | complete)
+                assert equal $doc2.exit_code 2 $doc2.stderr
+            }
+
+            # diff & doctor: 3 (malformed host.toml)
+            "[[modules]\nbroken = true\n" | save -f ($home | path join "host.toml")
+            let d_bad = (^nu $ygg_bin diff --sandbox $sb | complete)
+            assert equal $d_bad.exit_code 3 $d_bad.stderr
+            for args in [[], ["--json"]] {
+                let doc3 = (^nu $ygg_bin doctor ...$args --sandbox $sb | complete)
+                assert equal $doc3.exit_code 3 $doc3.stderr
+            }
+        }
+    }
+}
+
+

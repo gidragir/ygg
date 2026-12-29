@@ -132,9 +132,11 @@ export def assert-post-apply-invariants [
         assert ($diff_res.stdout | str contains "Plan: 0 change(s)") $"post-apply diff expected 0 changes, got:\n($diff_res.stdout)"
 
         let doc_res = (^$nu.current-exe $ygg_bin doctor --json --sandbox $sandbox | complete)
-        assert equal $doc_res.exit_code 0 $"post-apply doctor failed: ($doc_res.stdout)\n($doc_res.stderr)"
         let findings = ($doc_res.stdout | from json)
         let errs = ($findings | where { |f| ($f.severity? | default "") == "error" })
+        let warns = ($findings | where { |f| ($f.severity? | default "") == "warn" })
+        let expected_doc_code = if ($errs | is-not-empty) or ($warns | is-not-empty) { 2 } else { 0 }
+        assert equal $doc_res.exit_code $expected_doc_code $"post-apply doctor exit mismatch: ($doc_res.stdout)\n($doc_res.stderr)"
         assert equal ($errs | length) 0 $"post-apply doctor reported errors: ($errs | to json --raw)"
     }
     assert equal ($ygg_home | path join ".state" "host.lock" | path type) null "host.lock must be cleaned up after apply"

@@ -346,11 +346,11 @@ export def test_doctor_canonical_warns_and_cli_exits_0 [] {
             assert (not ($rep | any { |r| $r.severity == "error" }))
 
             let res = (^nu $ygg_bin doctor --sandbox $sb | complete)
-            assert equal $res.exit_code 0 $res.stderr
+            assert equal $res.exit_code 2 $res.stderr
             assert ($res.stdout | str contains "canonical")
             assert ($res.stdout | str contains "0 error(s)")
             let js = (^nu $ygg_bin doctor --json --sandbox $sb | complete)
-            assert equal $js.exit_code 0 $js.stderr
+            assert equal $js.exit_code 2 $js.stderr
             let parsed = ($js.stdout | from json)
             assert (($parsed | length) > 0)
             assert equal ($parsed | first | columns | sort) ["check", "detail", "fix", "severity", "target"]
@@ -380,10 +380,10 @@ export def test_doctor_is_read_only_and_cli_exits_1_on_error [] {
             let rep = (run-doctor $home --sandbox $sb)
             assert ($rep | any { |r| $r.severity == "error" })
             let res = (^nu $ygg_bin doctor --sandbox $sb | complete)
-            assert equal $res.exit_code 1
+            assert equal $res.exit_code 2
             assert ($res.stdout | str contains "error(s)")
             let js = (^nu $ygg_bin doctor --json --sandbox $sb | complete)
-            assert equal $js.exit_code 1
+            assert equal $js.exit_code 2
             let parsed = ($js.stdout | from json)
             assert ($parsed | any { |r| ($r.check == "link") and ($r.severity == "error") })
             if $nu.os-info.family != "windows" {

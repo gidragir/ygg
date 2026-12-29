@@ -28,14 +28,15 @@ export def test_cli_doctor_fix [] {
             # Check doctor without --fix reports errors/warnings and does not mutate
             let res_audit = (^nu $ygg_bin doctor --sandbox $sb | complete)
             if $nu.os-info.family != "windows" {
-                assert equal $res_audit.exit_code 1
+                assert equal $res_audit.exit_code 2
                 assert ($res_audit.stdout | str contains "perm")
             }
             assert ($res_audit.stdout | str contains "orphan_link")
 
             # Check doctor --fix -y fixes perm and orphan_link
             let res_fix = (^nu $ygg_bin doctor --fix -y --sandbox $sb | complete)
-            assert equal $res_fix.exit_code 0 $res_fix.stderr
+            assert ($res_fix.exit_code in [0, 2]) $"unexpected exit ($res_fix.exit_code): ($res_fix.stderr)"
+            assert ($res_fix.stdout | str contains "0 error(s)")
             assert ($res_fix.stdout | str contains "Fixed findings:")
             if $nu.os-info.family != "windows" {
                 assert ($res_fix.stdout | str contains "perm")
@@ -51,8 +52,9 @@ export def test_cli_doctor_fix [] {
 
             # Check doctor --fix --json output structure
             let res_json = (^nu $ygg_bin doctor --fix -y --json --sandbox $sb | complete)
-            assert equal $res_json.exit_code 0
             let parsed = ($res_json.stdout | from json)
+            let has_findings = ($parsed.findings | any { |r| $r.severity in ["error", "warn"] })
+            assert equal $res_json.exit_code (if $has_findings { 2 } else { 0 })
             assert ($parsed | columns | any { |c| $c == "findings" })
             assert ($parsed | columns | any { |c| $c == "fixed" })
         }

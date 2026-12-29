@@ -112,10 +112,14 @@ niri = "~/.config/niri"
         let host_os_ovr = if $nu.os-info.family == "windows" { "windows" } else { "cachyos" }
         with-env { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: $host_os_ovr, YGG_MOCK_PKG_LOG: ($home | path join "pkg.log") } {
             # 1. diff and apply --dry-run show the plan and change nothing
-            for args in [["diff"], ["apply", "--dry-run"]] {
+            # diff exits 2 when drift is detected; apply --dry-run stays 0 on successful plan preview
+            for case in [
+                { args: ["diff"], code: 2 },
+                { args: ["apply", "--dry-run"], code: 0 }
+            ] {
                 let before = (snapshot-all $home $sb)
-                let res = (^nu $ygg_bin ...$args --sandbox $sb | complete)
-                assert equal $res.exit_code 0 $res.stderr
+                let res = (^nu $ygg_bin ...$case.args --sandbox $sb | complete)
+                assert equal $res.exit_code $case.code $res.stderr
                 let out_lines = ($res.stdout | lines | each { |l| $l | str trim })
                 assert ($out_lines | any { |l| ($l | str starts-with "LINK") and ($l | str contains $niri) })
                 assert ($out_lines | any { |l| ($l | str starts-with "BACKUP_REPLACE") and ($l | str contains $star) })
@@ -340,9 +344,9 @@ mise = ["ripgrep"]
             assert ($e1.stderr | str contains "--skip-packages")
             assert equal (do $log_lines) []
 
-            # diff --pkg shows only the selected manager
+            # diff --pkg shows only the selected manager (exits 2 on drift)
             let d1 = (^nu $ygg_bin diff --pkg cargo --sandbox $sb | complete)
-            assert equal $d1.exit_code 0 $d1.stderr
+            assert equal $d1.exit_code 2 $d1.stderr
             let pkg1 = ($d1.stdout | lines | each { |l| $l | str trim } | where { |l| $l starts-with "PKG" })
             assert equal ($pkg1 | length) 1
             assert ($pkg1.0 | str contains "cargo install bat")
@@ -457,7 +461,7 @@ os = ["linux", "windows", "macos", "cachyos"]
 
             # 3. ygg doctor detects interrupted journal
             let doc_res = (^nu $ygg_bin doctor --json --sandbox $sb | complete)
-            assert equal $doc_res.exit_code 1
+            assert equal $doc_res.exit_code 2
             let findings = ($doc_res.stdout | from json)
             let wal_errors = ($findings | where check == "journal_interrupted")
             assert equal ($wal_errors | length) 1
@@ -471,8 +475,9 @@ os = ["linux", "windows", "macos", "cachyos"]
 
             # 5. ygg doctor is clean again
             let doc_clean = (^nu $ygg_bin doctor --json --sandbox $sb | complete)
-            assert equal $doc_clean.exit_code 0
             let findings_clean = ($doc_clean.stdout | from json)
+            let has_findings = ($findings_clean | any { |r| $r.severity in ["error", "warn"] })
+            assert equal $doc_clean.exit_code (if $has_findings { 2 } else { 0 })
             assert equal ($findings_clean | where check == "journal_interrupted" | length) 0
         }
     }
@@ -750,9 +755,15 @@ os = ["linux", "windows", "macos", "cachyos"]
 
         with-env { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: $host_os_ovr, YGG_MOCK_PKG_LOG: ($home | path join "pkg.log") } {
             # Read-only / dry-run команды не выводят прогресс
-            for cmd in [["diff"], ["apply", "--dry-run", "--sandbox", $sb], ["add", $bare, "--dry-run", "--sandbox", $sb], ["status", "--json"], ["doctor", "--json", "--sandbox", $sb]] {
-                let r = (^nu $ygg_bin ...$cmd | complete)
-                assert equal $r.exit_code 0 $r.stderr
+            for case in [
+                { cmd: ["diff"], codes: [2] },
+                { cmd: ["apply", "--dry-run", "--sandbox", $sb], codes: [0] },
+                { cmd: ["add", $bare, "--dry-run", "--sandbox", $sb], codes: [0] },
+                { cmd: ["status", "--json"], codes: [0] },
+                { cmd: ["doctor", "--json", "--sandbox", $sb], codes: [0, 2] }
+            ] {
+                let r = (^nu $ygg_bin ...$case.cmd | complete)
+                assert ($r.exit_code in $case.codes) $"unexpected exit ($r.exit_code) for ($case.cmd): ($r.stderr)"
                 assert not ($r.stdout | str contains "[links]")
                 assert not ($r.stderr | str contains "[links]")
                 assert not ($r.stderr | str contains "[git]")
@@ -977,7 +988,7 @@ enable = ["demo.service"]
         } {
             let before = (snapshot-all $home $sb)
             let res = (^nu $ygg_bin diff --sandbox $sb | complete)
-            assert equal $res.exit_code 0 $res.stderr
+            assert equal $res.exit_code 2 $res.stderr
             let link_op = if $nu.os-info.family == "windows" { "COPY" } else { "LINK" }
             assert ($res.stdout | str contains $link_op) $res.stdout
             assert ($res.stdout | str contains "SETUP") $res.stdout
@@ -988,10 +999,10 @@ enable = ["demo.service"]
 
             # Flags matching `apply --dry-run` are accepted by `diff`
             let res_flags = (^nu $ygg_bin diff --force --prune-packages --no-containers --sandbox $sb | complete)
-            assert equal $res_flags.exit_code 0 $res_flags.stderr
+            assert equal $res_flags.exit_code 2 $res_flags.stderr
             assert equal (snapshot-all $home $sb) $before
             let res_locked = (^nu $ygg_bin diff --locked --sandbox $sb | complete)
-            assert ($res_locked.exit_code != 0) "diff --locked must fail without matching ygg.lock"
+            assert equal $res_locked.exit_code 3 $"diff --locked must exit 3 without matching ygg.lock: ($res_locked.stderr)"
             assert equal (snapshot-all $home $sb) $before
         }
     }
