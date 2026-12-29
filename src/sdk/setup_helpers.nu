@@ -1,7 +1,8 @@
 # src/sdk/setup_helpers.nu
 # Small helpers for setup.nu scripts: context, GitHub release assets, lines in a config section.
 
-use ../state.nu [expand-target-path]
+use ../state.nu [expand-target-path, get-ygg-home]
+use ../link/backup.nu [backup-with-notice]
 use archive.nu [fetch-archive]
 
 const ARCHIVE_NAME_REGEX = '(?i)\.(tar\.gz|tgz|tar\.xz|txz|tar\.bz2|tbz2|tar|zip)$'
@@ -82,12 +83,30 @@ def installed-release [dest: string, marker: string]: nothing -> any {
     if $present { $info } else { null }
 }
 
+# Extract an archive asset into dest. fetch-archive replaces dest and deletes what was there,
+# so a non-empty dest is moved to $YGG_HOME/.state/backups first and moved back on failure.
+def extract-with-backup [url: string, target: string, version: string]: nothing -> nothing {
+    let kind = ($target | path type | default "")
+    let keep = $kind != "" and ($kind != "dir" or (ls -a $target | is-not-empty))
+    let bkp = if $keep { backup-with-notice (get-ygg-home) $target } else { "" }
+    try {
+        # --force: the release marker already decided that dest is stale
+        fetch-archive $url $target --version $version --force
+    } catch { |err|
+        if $bkp != "" and ($target | path type) == null {
+            mv $bkp $target
+        }
+        error make { msg: $err.msg }
+    }
+}
+
 # Download exactly one asset of a GitHub release into dest; archives are extracted by fetch-archive.
+# An archive asset replaces dest: previous content is kept in $YGG_HOME/.state/backups.
 # With --tag an already installed asset is reported without any network request.
 export def fetch-github-release [
     repo: string,               # owner/name
     --asset-pattern: string,    # regex matching exactly one asset name
-    --dest: string,             # destination directory (replaced entirely for an archive asset)
+    --dest: string,             # destination directory (an archive asset replaces it, old content is backed up)
     --tag: string = ""          # pinned release tag; latest release if empty
 ]: nothing -> record<tag: string, asset: string, changed: bool> {
     if not ($repo =~ '^[\w.-]+/[\w.-]+$') {
@@ -127,8 +146,7 @@ export def fetch-github-release [
     }
 
     if ($name =~ $ARCHIVE_NAME_REGEX) {
-        # --force: the marker above already decided that dest is stale
-        fetch-archive $asset.browser_download_url $target --version $resolved --force
+        extract-with-backup $asset.browser_download_url $target $resolved
     } else {
         mkdir $target
         download-asset $asset.browser_download_url ($target | path join $name)
@@ -165,7 +183,10 @@ export def ensure-file-lines [
     # Parts keep their trailing "\r", so untouched lines are written back byte for byte
     let parts = if $content == "" { [] } else { $content | split row "\n" }
     let clean = ($parts | each { |l| $l | str replace --regex '^\x{FEFF}' '' | str trim --right })
-    let start = ($clean | enumerate | where { |e| $e.item == ($header | str trim --right) } | get -o 0.index)
+    # A section header may carry a trailing comment: "[core] # note"
+    let comment = '^(\s*\[[^\]]*\]+)\s*[#;].*$'
+    let wanted = ($header | str trim --right | str replace --regex $comment '$1')
+    let start = ($clean | enumerate | where { |e| ($e.item | str replace --regex $comment '$1') == $wanted } | get -o 0.index)
 
     let body = if $start == null {
         []

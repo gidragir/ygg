@@ -70,7 +70,7 @@ def main [
     print "  ygg export-secrets <dotenv>              Export selected secrets to environment dotenv"
     print "  ygg safe-link <src> <dest>               Link dest to src, backing up a real file/dir at dest"
     print "  ygg fetch-archive <url> <dest>           Download and extract archive with version/sha256/subpath"
-    print "  ygg fetch-github-release <repo>          Download one release asset (--asset-pattern, --dest, --tag)"
+    print "  ygg fetch-github-release <repo>          Download one release asset (--asset-pattern, --dest, --tag; archive replaces --dest, old content backed up)"
     print "  ygg ensure-file-lines <path>             Add missing lines to a config section (--header, --lines JSON)"
 }
 
@@ -357,7 +357,7 @@ def "main fetch-archive" [
     cmd-fetch-archive $url $dest --version $version --sha256 $sha256 --subpath $subpath --force=$force --dry-run=$dry_run
 }
 
-# Download one GitHub release asset into a directory (SDK helper)
+# Download one GitHub release asset into a directory, backing up a dest an archive replaces (SDK helper)
 def "main fetch-github-release" [
     repo: string,
     --asset-pattern: string = "",

@@ -1548,3 +1548,60 @@ export def test_ensure_file_lines_cli_accepts_json_lines [] {
         assert equal (open --raw $f) "[A]\nx=1\ny=2\n"
     }
 }
+
+export def test_fetch_github_release_backs_up_foreign_dest_content [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "arc-src")
+        mkdir $src_dir
+        "tool\n" | save -f ($src_dir | path join "tool.txt")
+        let archive = ($home | path join "tool.tar.gz")
+        assert equal (^tar -czf $archive -C $src_dir "." | complete).exit_code 0
+        let mock = ($home | path join "release.json")
+        { tag_name: "v1", assets: [{ name: "tool.tar.gz", browser_download_url: (make-file-url $archive) }] } | to json | save -f $mock
+        let dest = ($home | path join "dest")
+        mkdir $dest
+        "mine" | save -f ($dest | path join "foreign.txt")
+        let backups = ($home | path join ".state" "backups")
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "true", YGG_FORCE: "false" } {
+            fetch-github-release "o/r" --asset-pattern 'tool' --dest $dest | ignore
+        }
+        assert equal ($backups | path type) null
+        assert equal (open --raw ($dest | path join "foreign.txt")) "mine"
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern 'tool' --dest $dest).changed true
+        }
+        assert equal (open --raw ($dest | path join "tool.txt")) "tool\n"
+        let saved = (glob $"($backups | str replace --all '\' '/')/**/foreign.txt")
+        assert equal ($saved | length) 1
+        assert equal (open --raw ($saved | first)) "mine"
+    }
+}
+
+export def test_fetch_github_release_restores_dest_when_extract_fails [] {
+    with-temp-ygg { |home|
+        let archive = ($home | path join "broken.tar.gz")
+        "not an archive" | save -f $archive
+        let mock = ($home | path join "release.json")
+        { tag_name: "v1", assets: [{ name: "broken.tar.gz", browser_download_url: (make-file-url $archive) }] } | to json | save -f $mock
+        let dest = ($home | path join "dest")
+        mkdir $dest
+        "mine" | save -f ($dest | path join "foreign.txt")
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let err = (try { fetch-github-release "o/r" --asset-pattern 'broken' --dest $dest; "" } catch { |e| $e.msg })
+            assert ($err | str contains "fetch-archive")
+        }
+        assert equal (open --raw ($dest | path join "foreign.txt")) "mine"
+        assert equal (ls -a $dest | length) 1
+    }
+}
+
+export def test_ensure_file_lines_header_with_trailing_comment [] {
+    with-temp-ygg { |home|
+        let f = ($home | path join "conf.ini")
+        "[core] # note\nx=1\n" | save -f $f
+        with-env { YGG_DRY_RUN: "false" } {
+            assert (ensure-file-lines $f --header "[core]" --lines ["y=2"])
+        }
+        assert equal (open --raw $f) "[core] # note\nx=1\ny=2\n"
+    }
+}
