@@ -53,3 +53,43 @@ Task 5: fix round 1/5 (1 addressed, 0 open; commits 5b359d4..c2c7bb1)
 Task 5: complete (rebased, review clean)
 Full run after Task 3: 556 pass, 1 fail (test_host_lock_is_exclusive_under_race). Повтор: w2-main 2 из 5 падений под нагрузкой агентов; при чередовании 10+10 запусков — 0 падений и на e8b189d, и на wave2. src/state/lock.nu волной не менялся. Ruling: тайминг теста (процесс, стартовавший позже 2 с удержания, законно забирает stale-lock) — гипотеза, не доказана на 100% — если неверна: реальная дыра в блокировке
 Handoff: прогресс в docs/superpowers/prompts/2026-12-29-ygg-1.0-wave2-continue.md; Task 8 90cf313 не отревьюена; ветки запушены
+Resume on Linux (Nu 0.118.0): task 8 worktree .worktrees/w2-task-8; full baseline started on a35aece
+Task 8: review f911d00..90cf313: needs fixes (Important: OK/CONFLICT не переносят module/key записи)
+Task 8: minor (deferred): окно между бэкапом и atomic-save (private.nu:353); produce-content вне try (private.nu:445) — сбой decrypt обрывает фазу без сохранения состояния; чужие ACE на перенесённых бэкапах
+Baseline Linux: PASS (575) на a35aece, test_host_lock_is_exclusive_under_race прошёл
+Task 8: fix round 1/5 (1 addressed, 0 open; commits 90cf313..d570d32)
+Task 8: complete (rebased, review clean)
+Task 9: review 9b61979..1e26982: needs fixes (Important: output_hash берётся с диска, правка через ссылку затирается без бэкапа)
+Task 9: Ruling: Minor 3 (замена [secret_files] на [save] с тем же dest пишет расшифрованный текст в модуль) поднят в обязательный — анти-цель «утечка секрета» — если неверно: лишняя правка в plan.nu
+Task 9: minor (deferred): secrets.toml читается при одних PRUNE в unlink-module (private.nu:282); wildcard в target template/secret_file без preflight (resolve.nu:7); нет теста unlink-module с [secret_files]
+Task 9: fix round 1/5 (2 addressed, 0 open; commits 1e26982..c7ee273)
+Task 9: complete (commits 9b61979..c7ee273, review clean)
+Task 9: minor (deferred): нет отдельного сообщения, когда бывший приватный файл уходит в бэкап под [save]; private-target сравнивается по тексту пути, не физически; private-key дублирует fold-path
+Task 10, 11, 12: dispatched in parallel, BASE c7ee273
+Task 12: Ruling: src/cli/modules.nu разрешён вне Files — ygg add показывает развёрнутые шаблоны как PRUNE — если неверно: лишняя правка в одном вызове
+Full run Linux after Task 9 (c7ee273): PASS (610)
+Task 11: review c7ee273..b6b8f05: needs fixes (lint-watch расходится с hash-watch-set)
+Task 11: minor (deferred): неизвестный provider молча отключает плановые проверки; STATIC_REASONS фильтрует без учёта причины; нет моков «провайдеры не вызываются»; templates.nu дублирует read-source
+Task 11: fix round 1/5 (1 addressed, 0 open; commits b6b8f05..d398dd6)
+Task 11: complete (commits c7ee273..d398dd6, review clean)
+Task 11: minor (deferred): lint читает и хэширует содержимое watch-файлов, для абсолютных/~ шаблонов — файлы хоста, текст предупреждения неточен
+Task 12: complete (commits c7ee273..4ce33c8, review clean, rebased)
+Task 12: minor (deferred): фильтр missing_required_var в ygg add действует на все модули (cli/modules.nu:65); status не показывает problems шаблонов (git/sync.nu ~212); нет теста успешного add с required_vars и проверки doctor --json на plaintext
+Task 10: review 82c6ecf..5ed3176: needs fixes (Critical: on_change/restart приватных целей не повторяются после сбоя; Important: кэш пакетов не пишется на быстром пути)
+Task 10: Ruling: правка src/pkg/exec.nu разрешена вне Files — иначе кэш пакетов не записать — если неверно: изменение контракта install-packages
+Task 10: minor (deferred): путь packages в compute-step-work без тестов; on_change для приватной цели в CONFLICT; дубль sanitize-remote-url в step_work.nu:82; имя early_private_failed; finalize сверяет origin с ygg.lock (отклонение принято ревьюером)
+Task 10: fix round 1/5 (2 addressed, 0 open; commits 5ed3176..2108e7c)
+Task 10: complete (commits 82c6ecf..2108e7c, review clean)
+Task 10: minor (deferred): ygg diff не учитывает unrecorded; нет теста invalid_spec на быстром пути
+Full run Linux after Task 10 (2108e7c): see next line
+PASS (644 tests passed)
+Task 13: bench Linux: конвейер 1-го apply ~275 мс, 2-го ~30 мс; процесс 1.6/1.37 с
+Загрузка ygg version (Linux, лучший из 3): d82788a 92 мс; origin/main (Wave 1) 869; f911d00 974; c7ee273 1095; 2108e7c 1348 — Ruling: вне scope Волны 2 (design line 30), в итог пользователю и отдельной задачей — если неверно: релиз с CLI в 15 раз медленнее старого main
+Task 13: review needs fixes (README: пример без os)
+Task 13: Ruling: в тот же круг взяты три неточности README (якорь, fast apply, nu>=0.116) — документация не должна врать — если неверно: лишняя правка README
+Task 13: minor (deferred): e2e не проверяет вызов hook-link/hook-private и непустоту state до remove; README «since ygg 1.0.0» при версии 0.4.0
+Task 13: fix round 1/5 (4 addressed, 0 open; commits 9439b76..9008835)
+Task 13: Ruling: повторное ревью docs-only фикса объединено с финальным ревью ветки — если неверно: неточность README дойдёт до финала
+Task 13: complete (commits 2108e7c..9008835)
+Checks before final review (9008835): completions ok, core purity ok, bench 2nd apply pipeline 29 ms / process 1.39 s
+Stopped by user: финальное ревью ветки (opus, e8b189d..9008835) прервано без результата — запустить заново
