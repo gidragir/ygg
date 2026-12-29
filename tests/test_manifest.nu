@@ -805,3 +805,62 @@ export def test_secrets_config_sops_env_wins_and_defaults_empty [] {
         }
     }
 }
+
+def manifest-error [home: string, files: record]: nothing -> string {
+    let d = (make-module $home "app" ({ "ygg.toml": "name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n" } | merge $files))
+    try { load-module-manifest $d | ignore; "" } catch { |e| $e.msg }
+}
+
+def assert-manifest-errors [cases: list<record>]: nothing -> nothing {
+    with-temp-ygg { |home|
+        let os = "name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n"
+        for case in $cases {
+            rm -rf ($home | path join "modules")
+            let body = if $case.file == "ygg.toml" { $os + $case.toml } else { $case.toml }
+            let msg = (manifest-error $home { $case.file: $body })
+            for want in (["Module 'app'", $case.file] | append $case.want) {
+                assert ($msg | str contains $want) $"($case.toml) -> '($msg)' lacks '($want)'"
+            }
+        }
+    }
+}
+
+export def test_manifest_rejects_non_bool_private_and_non_string_on_change [] {
+    assert-manifest-errors [
+        { file: "ygg.toml", toml: "[templates]\n\"a.tmpl\" = { target = \"~/a\", private = \"true\" }\n", want: ["a.tmpl", "'private' must be true or false"] }
+        { file: "ygg.toml", toml: "[scope.work.templates]\n\"a.tmpl\" = { target = \"~/a\", private = 1 }\n", want: ["[scope.work]", "a.tmpl", "'private' must be true or false"] }
+        { file: "links.toml", toml: "[templates]\n\"a.tmpl\" = { target = \"~/a\", on_change = [\"x\"] }\n", want: ["a.tmpl", "'on_change' must be a string"] }
+        { file: "ygg.toml", toml: "[secret_files]\n\"s.age\" = { target = \"~/s\", on_change = true }\n", want: ["s.age", "'on_change' must be a string"] }
+    ]
+}
+
+export def test_manifest_rejects_non_table_sections [] {
+    assert-manifest-errors [
+        { file: "ygg.toml", toml: "templates = \"~/x\"\n", want: ["'templates' must be a table"] }
+        { file: "ygg.toml", toml: "secret_files = [\"~/x\"]\n", want: ["'secret_files' must be a table"] }
+        { file: "ygg.toml", toml: "vars = \"x\"\n", want: ["'vars' must be a table"] }
+        { file: "ygg.toml", toml: "[scope.work]\ntemplates = [\"~/x\"]\n", want: ["[scope.work]", "'templates' must be a table"] }
+    ]
+}
+
+export def test_links_toml_rejects_same_named_links_with_hint [] {
+    let hint = "a same-named link goes under [links]"
+    assert-manifest-errors [
+        { file: "links.toml", toml: "templates = \"~/x\"\n", want: ["'templates' must be a table", $hint] }
+        { file: "links.toml", toml: "templates = [\"~/x\"]\n", want: ["'templates' must be a table", $hint] }
+        { file: "links.toml", toml: "secret_files = \"~/x\"\n", want: ["'secret_files' must be a table", $hint] }
+        { file: "links.toml", toml: "vars = \"~/x\"\n", want: ["'vars' must be a table", $hint] }
+        { file: "links.toml", toml: "required_vars = \"~/x\"\n", want: ["'required_vars' must be a list of variable names", $hint] }
+        { file: "links.toml", toml: "required_vars = [\"~/x\"]\n", want: ["'required_vars' must be a list of variable names", $hint] }
+        { file: "links.toml", toml: "templates = { target = \"~/x\" }\n", want: ["'templates'", $hint] }
+        { file: "links.toml", toml: "[scope.work]\ntemplates = \"~/x\"\n", want: ["[scope.work]", "'templates' must be a table", $hint] }
+        { file: "links.toml", toml: "[scope.work]\nrequired_vars = \"~/x\"\n", want: ["[scope.work]", "'required_vars' is not supported in scopes", $hint] }
+    ]
+}
+
+export def test_manifest_rejects_bad_required_vars [] {
+    assert-manifest-errors [
+        { file: "ygg.toml", toml: "required_vars = \"email\"\n", want: ["'required_vars' must be a list of variable names"] }
+        { file: "ygg.toml", toml: "required_vars = [1]\n", want: ["'required_vars' must be a list of variable names"] }
+    ]
+}

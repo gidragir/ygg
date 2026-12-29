@@ -104,6 +104,72 @@ def read-optional-str [raw: record, key: string, mod_dir: string]: nothing -> st
     $val | str trim
 }
 
+# Type errors of vars / required_vars / templates / secret_files in one manifest table.
+# `where` is "<file>" or "<file> [scope.<name>]"; links.toml errors hint at the same-named link case.
+def check-data-sections [mod_name: string, where: string, tbl: any]: nothing -> nothing {
+    if not (($tbl | describe) starts-with "record") {
+        return
+    }
+    let in_links = ($where | str starts-with "links.toml")
+    let in_scope = ($where | str contains "[scope.")
+    let prefix = $"Module '($mod_name)': ($where)"
+    let hint = { |base: string| if $in_links { $"($base); a same-named link goes under [links]" } else { $base } }
+
+    for key in ["vars", "templates", "secret_files"] {
+        if $key not-in ($tbl | columns) {
+            continue
+        }
+        let section = ($tbl | get $key)
+        if not (($section | describe) starts-with "record") {
+            error make { msg: $"($prefix) key '($key)' must be a table (do $hint $'declare it as [($key)]')" }
+        }
+        if $key == "vars" {
+            continue
+        }
+        # `templates = { target = ... }` is a link table form, not a section
+        if $in_links and ("target" in ($section | columns)) {
+            error make { msg: $"($prefix) key '($key)' looks like a link table (do $hint $'each entry of [($key)] is a source file')" }
+        }
+        for entry in ($section | columns) {
+            let value = ($section | get $entry)
+            if not (($value | describe) starts-with "record") {
+                continue
+            }
+            if ("private" in ($value | columns)) and (($value.private | describe) != "bool") {
+                error make { msg: $"($prefix) [($key)] '($entry)': 'private' must be true or false \(remove the quotes\)" }
+            }
+            if ("on_change" in ($value | columns)) and (($value.on_change | describe) != "string") {
+                error make { msg: $"($prefix) [($key)] '($entry)': 'on_change' must be a string \(a single command line\)" }
+            }
+        }
+    }
+
+    if "required_vars" not-in ($tbl | columns) {
+        return
+    }
+    if $in_scope {
+        error make { msg: $"($prefix) key 'required_vars' is not supported in scopes (do $hint 'declare it at the top level')" }
+    }
+    let names = $tbl.required_vars
+    let is_name_list = ((($names | describe) starts-with "list") and ($names | all { |n|
+        (($n | describe) == "string") and ($n =~ '^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*$')
+    }))
+    if not $is_name_list {
+        error make { msg: $"($prefix) key 'required_vars' must be a list of variable names (do $hint 'for example ["email"]')" }
+    }
+}
+
+# Check a manifest file table and each of its [scope.<name>] tables
+def check-manifest-types [mod_name: string, file: string, tbl: record]: nothing -> nothing {
+    check-data-sections $mod_name $file $tbl
+    let scopes = ($tbl.scope? | default {})
+    if (($scopes | describe) starts-with "record") {
+        for s_name in ($scopes | columns) {
+            check-data-sections $mod_name $"($file) [scope.($s_name)]" ($scopes | get $s_name)
+        }
+    }
+}
+
 # Apply a [setup] table on top of the current spec: dry_run_safe is overridden, watch is appended.
 # watch stays null while no table declares it.
 def merge-setup [base: record, overlay: any]: nothing -> SetupSpec {
@@ -128,6 +194,8 @@ export def load-module-manifest [mod_dir: string]: nothing -> record {
     if ($mod_name == "") {
         error make { msg: $"Module manifest in '($mod_dir)' missing required field 'name'" }
     }
+
+    check-manifest-types $mod_name "ygg.toml" $raw
 
     let mod_version = (read-optional-str $raw "version" $mod_dir)
     let mod_min_ygg = (read-optional-str $raw "min_ygg" $mod_dir)
@@ -173,7 +241,7 @@ export def load-module-manifest [mod_dir: string]: nothing -> record {
         containers: ($raw.containers? | default {}),
         setup: (merge-setup { dry_run_safe: false, watch: null } $raw.setup?),
         vars: ($raw.vars? | default {}),
-        required_vars: (to-string-list ($raw.required_vars? | default [])),
+        required_vars: ($raw.required_vars? | default []),
         templates: ($raw.templates? | default {}),
         secret_files: ($raw.secret_files? | default {})
     }
@@ -243,6 +311,7 @@ export def load-module-manifest [mod_dir: string]: nothing -> record {
     let links_file = ($mod_dir | path join "links.toml")
     if ($links_file | path exists) {
         let ext = (open $links_file)
+        check-manifest-types $mod_name "links.toml" $ext
         if ($ext.services? != null) {
             $manifest.services = (merge-services-deep $manifest.services $ext.services)
         }
@@ -250,7 +319,7 @@ export def load-module-manifest [mod_dir: string]: nothing -> record {
             $manifest.links = ($manifest.links | merge $ext.links)
         }
         $manifest.vars = ($manifest.vars | merge deep --strategy=overwrite ($ext.vars? | default {}))
-        $manifest.required_vars = ($manifest.required_vars | append (to-string-list ($ext.required_vars? | default [])) | uniq)
+        $manifest.required_vars = ($manifest.required_vars | append ($ext.required_vars? | default []) | uniq)
         $manifest.templates = ($manifest.templates | merge ($ext.templates? | default {}))
         $manifest.secret_files = ($manifest.secret_files | merge ($ext.secret_files? | default {}))
         for col in ($ext | columns | where { |c| $c not-in (["links", "scope", "services"] | append $LINKS_TOML_DATA_KEYS) }) {
