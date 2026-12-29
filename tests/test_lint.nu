@@ -944,3 +944,132 @@ export def test_lint_version_and_min_ygg [] {
         assert ($ns_res.findings | any { |f| ($f.severity == "error") and ($f.target == "ygg.toml") })
     }
 }
+
+# regression: #88
+export def test_lint_leaks_paths_and_safe_placeholders [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "leak-paths")
+        let linux_p = ("/ho" + "me/alice/.config/app.toml")
+        let mac_p = ("/Us" + "ers/bob/Library/foo")
+        let win_p = ("C:\\Us" + "ers\\carol\\AppData\\Local\\tool")
+        let win_fwd_p = ("D:/Us" + "ers/dave/bin")
+        let tilde_named = ("~eve/.ssh/config")
+
+        ([
+            'name = "leak-paths"'
+            'os = ["linux", "windows", "macos"]'
+            '[links]'
+            '"app.toml" = "~/.config/app.toml"'
+        ] | str join "\n") | save -f ($d | path join "ygg.toml")
+
+        ([
+            '# Valid portable paths and placeholders (must not trigger):'
+            'portable = "~/.config/ok"'
+            'doc_linux = "/home/<user>/.config"'
+            'doc_env = "/home/$USER/.config"'
+            'doc_mac = "/Users/Shared/tool"'
+            'doc_win_pub = "C:\\Users\\Public\\Desktop"'
+            'doc_win_var = "C:\\Users\\%USERNAME%\\app"'
+            $'bad_linux = "($linux_p)"'
+            $'bad_mac = "($mac_p)"'
+            $'bad_win = "($win_p)"'
+            $'bad_win_fwd = "($win_fwd_p)"'
+            $'bad_tilde = "($tilde_named)"'
+        ] | str join "\n") | save -f ($d | path join "app.toml")
+
+        let findings = (lint-leaks $d)
+        assert equal ($findings | length) 5 $"expected 5 path leak findings, got: ($findings)"
+        assert ($findings | all { |f| ($f.check == "leaks") and ($f.severity == "error") })
+        let targets = ($findings | get target)
+        assert ("app.toml:8" in $targets)
+        assert ("app.toml:9" in $targets)
+        assert ("app.toml:10" in $targets)
+        assert ("app.toml:11" in $targets)
+        assert ("app.toml:12" in $targets)
+        # Ensure usernames are redacted from finding details
+        let joined_details = ($findings | get detail | str join "\n")
+        for leaked_user in ["alice", "bob", "carol", "dave", "eve"] {
+            assert (not ($joined_details | str contains $leaked_user)) $"detail leaked username ($leaked_user)"
+        }
+    }
+}
+
+# regression: #88
+export def test_lint_leaks_secrets_and_redaction [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "leak-secrets")
+        let fake_gh = ("gh" + "p_" + (1..36 | each { "a" } | str join ""))
+        let fake_ant = ("sk-" + "ant-" + (1..24 | each { "b" } | str join ""))
+        let fake_aws = ("AK" + "IA" + "0123456789ABCDEF")
+        let fake_pem = ("-----BEGIN " + "OPENSSH " + "PRIVATE KEY-----")
+
+        ([
+            $'token_gh = "($fake_gh)"'
+            $'token_ant = "($fake_ant)"'
+            $'token_aws = "($fake_aws)"'
+            $fake_pem
+            'placeholder = "sk-xxxx"'
+        ] | str join "\n") | save -f ($d | path join "notes.txt")
+
+        let findings = (lint-leaks $d)
+        assert equal ($findings | length) 4 $"expected 4 secret findings, got: ($findings)"
+        let targets = ($findings | get target)
+        assert ("notes.txt:1" in $targets)
+        assert ("notes.txt:2" in $targets)
+        assert ("notes.txt:3" in $targets)
+        assert ("notes.txt:4" in $targets)
+        # Raw secrets must never appear in finding details
+        let joined_details = ($findings | get detail | str join "\n")
+        assert (not ($joined_details | str contains $fake_gh))
+        assert (not ($joined_details | str contains $fake_ant))
+        assert (not ($joined_details | str contains $fake_aws))
+    }
+}
+
+# regression: #88
+export def test_lint_leaks_suppression_and_git_tracked [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "leak-suppress")
+        let bad_linux = ("/ho" + "me/secretuser/work")
+        let fake_gh = ("gh" + "p_" + (1..36 | each { "z" } | str join ""))
+
+        ([
+            $'ok_inline = "($bad_linux)" # ygg:ignore-leak'
+            '# ygg:ignore-leak'
+            $'ok_next_line = "($fake_gh)"'
+            $'real_leak = "($bad_linux)"'
+        ] | str join "\n") | save -f ($d | path join "config.toml")
+
+        mkdir ($d | path join "docs")
+        $'ignored = "($bad_linux)"' | save -f ($d | path join "docs" "example.md")
+        "docs/*.md\n" | save -f ($d | path join ".ygglintignore")
+
+        # Untracked local scratch file inside git repo must not be scanned
+        $'local_only = "($bad_linux)"' | save -f ($d | path join "untracked.txt")
+
+        let _ = (^git -C $d init -b main | complete)
+        let _ = (^git -C $d add ygg.toml config.toml .ygglintignore docs/example.md | complete)
+
+        let findings = (lint-leaks $d)
+        assert equal ($findings | length) 1 $"expected 1 unsuppressed tracked leak, got: ($findings)"
+        assert equal $findings.0.target "config.toml:4"
+        assert equal $findings.0.check "leaks"
+    }
+}
+
+# regression: #88
+export def test_lint_leaks_cli_json_and_read_only [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "leak-cli")
+        let bad_path = ("/ho" + "me/someone/secret")
+        $'path = "($bad_path)"' | save -f ($d | path join "leaked.conf")
+
+        let home_before = (snapshot-tree $home)
+        let res = (^nu $YGG_BIN lint $d --json | complete)
+        assert equal $res.exit_code 1
+        assert equal ($res.stderr | str trim) ""
+        let parsed = ($res.stdout | from json)
+        assert ($parsed | any { |f| ($f.check == "leaks") and ($f.severity == "error") and ($f.target == "leaked.conf:1") })
+        assert equal (snapshot-tree $home) $home_before
+    }
+}
