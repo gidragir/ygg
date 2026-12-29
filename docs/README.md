@@ -17,5 +17,6 @@
 | Скаффолдинг AI-скиллов в `ygg init --ai-skills` | [2026-12-26-ygg-init-ai-skills-design](superpowers/specs/2026-12-26-ygg-init-ai-skills-design.md) | [init --ai-skills](superpowers/plans/2026-12-26-ygg-init-ai-skills.md) |
 | Поля `version` / `min_ygg` и релиз `v0.4.0` | — | [version / min_ygg](superpowers/plans/2026-12-28-module-version-and-min-ygg.md) |
 | Дистрибуция пакетов (AUR, Homebrew, Scoop, mise) (#89) | — | [дистрибуция пакетов](superpowers/plans/2026-12-29-package-distribution.md) |
+| Релиз v1.0.0: архитектура, Nu 0.118, #84–#86, CI и агентский workspace | [2026-12-29-ygg-1.0-architecture-design](specs/2026-12-29-ygg-1.0-architecture-design.md) | [Волна 1: фундамент](superpowers/plans/2026-12-29-ygg-1.0-wave1-foundation.md) |
 
 Журнал изменений — [CHANGELOG.md](../CHANGELOG.md), собирается `mise run changelog` из коммитов.
