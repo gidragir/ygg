@@ -1,7 +1,7 @@
 # 🌳 Yggdrasil (`ygg`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Nushell](https://img.shields.io/badge/Nushell->=_0.116-green.svg)](https://www.nushell.sh/)
+[![Nushell](https://img.shields.io/badge/Nushell->=_0.118-green.svg)](https://www.nushell.sh/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey.svg)](#)
 [![Tests](https://img.shields.io/badge/Tests-124%20passed-success.svg)](#-testing--development)
 
@@ -15,7 +15,7 @@
 Traditional dotfile managers either rely on complex templating engines (`.tmpl`, Jinja, Go templates) that break syntax highlighting in your editor, or struggle in corporate environments where Windows Administrator privileges and Developer Mode are restricted.
 
 `ygg` takes a different approach:
-* **Plain Files First:** All declarations are flat, native `TOML` files (`links.toml`, `packages.toml`, etc.). Dotfile sources stay pure, syntax-valid files; only the files you list in [`[templates]`](#templates-variables-and-encrypted-files) get `{{ name }}` substitution (no loops, conditions or filters).
+* **Plain Files First:** All declarations are flat, native `TOML` files (`links.toml`, `packages.toml`, etc.). Dotfile sources stay pure, syntax-valid files; only the files you list in [`[templates]`](#-templates-variables-and-encrypted-files) get `{{ name }}` substitution (no loops, conditions or filters).
 * **Modular Multi-Repo Architecture:** Split your configuration into modular Git repositories or local folders (e.g. `base`, `desktop`, `work-configs`, `ai-stack`) and combine them per machine.
 * **First-Class Windows Non-Admin:** Works out-of-the-box on Windows 11 / Server without administrative rights or Developer Mode using NTFS Directory Junctions (`mklink /J`), 3-way hash copy synchronization, and user-space `.cmd` shims.
 * **Bidirectional 3-Way GUI Sync (`ygg save`):** Automatically track host-side modifications made by external GUI applications (such as Windows Terminal, GlazeWM, VSCode) back into your module repositories without git conflicts.
@@ -27,7 +27,7 @@ Traditional dotfile managers either rely on complex templating engines (`.tmpl`,
 
 ## ⚡ Quick Start & Installation
 
-Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid collisions with Yggdrasil Network), while the installed CLI command remains **`ygg`**. All package managers pull in Nushell (`nu >= 0.116`) as a dependency.
+Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid collisions with Yggdrasil Network), while the installed CLI command remains **`ygg`**. All package managers pull in Nushell (`nu >= 0.118`) as a dependency.
 
 ### Linux
 
@@ -37,7 +37,7 @@ Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid 
   ```
 * **mise:**
   ```bash
-  mise use -g "nushell@>=0.116" "github:gidragir/ygg"
+  mise use -g "nushell@>=0.118" "github:gidragir/ygg"
   ```
 * **Bootstrap script (SHA256-verified release archive):**
   ```bash
@@ -52,7 +52,7 @@ Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid 
   ```
 * **mise:**
   ```bash
-  mise use -g "nushell@>=0.116" "github:gidragir/ygg"
+  mise use -g "nushell@>=0.118" "github:gidragir/ygg"
   ```
 * **Bootstrap script (SHA256-verified release archive):**
   ```bash
@@ -68,7 +68,7 @@ Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid 
   ```
 * **mise:**
   ```powershell
-  mise use -g "nushell@>=0.116" "github:gidragir/ygg"
+  mise use -g "nushell@>=0.118" "github:gidragir/ygg"
   ```
 * **Bootstrap script (SHA256-verified release archive):**
   ```powershell
@@ -256,6 +256,7 @@ Available since ygg `1.0.0`; needs Nushell `>= 0.118`.
 ```toml
 # ygg.toml
 name = "app"
+os = ["linux", "windows", "macos"]
 required_vars = ["email"]           # must be set by the module or the host
 
 [vars]
@@ -334,7 +335,7 @@ Unchanged results are not rewritten and do not run `on_change`. `--force` implie
 
 ### Fast `apply` and `[setup] watch`
 
-When nothing changed, `apply` skips every step, writes nothing and prints `(no changes)`. Without `watch`, `setup.nu` runs on every `apply`. With `watch`, it runs only when `setup.nu`, a watched file, the active scopes or the module `config` changed; `watch = []` means it depends only on `setup.nu` itself, the scopes and `config`. `[scope.<name>.setup].watch` adds to the base list. `--force` runs everything.
+When nothing changed, `apply` skips every step, writes nothing and prints `(no changes)`. This needs every `setup.nu` to declare `watch`: without it the script runs on every `apply`, so that `apply` is not a no-op. With `watch`, it runs only when `setup.nu`, a watched file, the active scopes or the module `config` changed; `watch = []` means it depends only on `setup.nu` itself, the scopes and `config`. `[scope.<name>.setup].watch` adds to the base list. `--force` runs everything.
 
 `ygg apply` without `--skip-packages` still checks declared packages (for example `pacman -T`). Use `--timing` (or `YGG_TIMING=1`) for per-phase and per-module `setup.nu` timings; `nu scripts/bench-apply.nu` measures a repeated `apply` in a temporary directory.
 
