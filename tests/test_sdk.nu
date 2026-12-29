@@ -1427,3 +1427,124 @@ export def test_service_actions_quiet_dry_run [] {
         assert equal ($res.stdout | str contains "SERVICE") false
     }
 }
+
+export def test_ygg_context_types [] {
+    with-env { YGG_DRY_RUN: "true", YGG_FORCE: "false", YGG_SANDBOX: "", YGG_SCOPES: '["a","b"]', YGG_MODULE_DIR: "m", YGG_HOME: "h" } {
+        assert equal (ygg-context) { dry_run: true, sandbox: "", force: false, scopes: ["a", "b"], module_dir: "m", ygg_home: "h" }
+    }
+}
+
+# Write a GitHub release API mock with a zip and a text asset; returns its path.
+def write-release-mock [home: string]: nothing -> string {
+    let assets_dir = ($home | path join "release assets")
+    mkdir $assets_dir
+    "zip-bytes" | save -f ($assets_dir | path join "app-linux.zip")
+    "hello" | save -f ($assets_dir | path join "app.txt")
+    let mock = ($home | path join "release.json")
+    {
+        tag_name: "v1",
+        assets: (["app-linux.zip", "app.txt"] | each { |n| { name: $n, browser_download_url: (make-file-url ($assets_dir | path join $n)) } })
+    } | to json | save -f $mock
+    $mock
+}
+
+export def test_fetch_github_release_selects_one_asset [] {
+    with-temp-ygg { |home|
+        let dest = ($home | path join "dest")
+        with-env { YGG_MOCK_GITHUB_RELEASE: (write-release-mock $home), YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest) { tag: "v1", asset: "app.txt", changed: true }
+            assert equal (open --raw ($dest | path join "app.txt")) "hello"
+            let none = (try { fetch-github-release "o/r" --asset-pattern 'nope' --dest $dest; "" } catch { |e| $e.msg })
+            assert ($none | str contains "app-linux.zip")
+            let many = (try { fetch-github-release "o/r" --asset-pattern 'app' --dest $dest; "" } catch { |e| $e.msg })
+            assert ($many | str contains "2 assets")
+        }
+    }
+}
+
+export def test_fetch_github_release_pinned_tag_is_offline [] {
+    with-temp-ygg { |home|
+        let dest = ($home | path join "dest")
+        with-env { YGG_MOCK_GITHUB_RELEASE: (write-release-mock $home), YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest --tag "v1").changed true
+        }
+        with-env { YGG_MOCK_GITHUB_RELEASE: ($home | path join "missing.json"), YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest --tag "v1").changed false
+        }
+    }
+}
+
+export def test_fetch_github_release_dry_run_no_network [] {
+    with-temp-ygg { |home|
+        let dest = ($home | path join "dest")
+        with-env { YGG_MOCK_GITHUB_RELEASE: ($home | path join "missing.json"), YGG_DRY_RUN: "true" } {
+            fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest | ignore
+        }
+        assert equal ($dest | path type) null
+    }
+}
+
+export def test_fetch_github_release_extracts_archive_asset [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "arc-src")
+        mkdir $src_dir
+        "tool-v1\n" | save -f ($src_dir | path join "tool.txt")
+        let archive = ($home | path join "tool.tar.gz")
+        assert equal (^tar -czf $archive -C $src_dir "." | complete).exit_code 0
+        let mock = ($home | path join "release.json")
+        { tag_name: "v2", assets: [{ name: "tool.tar.gz", browser_download_url: (make-file-url $archive) }] } | to json | save -f $mock
+        let dest = ($home | path join "dest")
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern 'tool' --dest $dest) { tag: "v2", asset: "tool.tar.gz", changed: true }
+            assert equal (open --raw ($dest | path join "tool.txt")) "tool-v1\n"
+            assert equal (open --raw ($dest | path join ".version") | str trim) "v2"
+            assert equal (fetch-github-release "o/r" --asset-pattern 'tool' --dest $dest) { tag: "v2", asset: "tool.tar.gz", changed: false }
+        }
+    }
+}
+
+export def test_ensure_file_lines [] {
+    with-temp-ygg { |home|
+        let f = ($home | path join "conf.ini")
+        "[A]\r\nx=1\r\n\r\n[B]\r\ny=2\r\n" | save -f $f
+        assert (ensure-file-lines $f --header "[A]" --lines ["x=1", "z=3"])
+        assert equal (open --raw $f) "[A]\r\nx=1\r\nz=3\r\n\r\n[B]\r\ny=2\r\n"
+        assert (not (ensure-file-lines $f --header "[A]" --lines ["x=1", "z=3"]))
+        assert (ensure-file-lines $f --header "[C]" --lines ["q=1"])
+        assert (open --raw $f | str ends-with "[C]\r\nq=1\r\n")
+    }
+}
+
+export def test_ensure_file_lines_follows_link_and_respects_dry_run [] {
+    with-temp-ygg { |home|
+        let real_dir = ($home | path join "real")
+        mkdir $real_dir
+        let real = ($real_dir | path join "conf.ini")
+        "[A]\n" | save -f $real
+        # Windows: a file inside a junction directory; Unix: a file symlink
+        let lnk = if $nu.os-info.family == "windows" {
+            let lnk_dir = ($home | path join "lnk")
+            test-link-dir $real_dir $lnk_dir
+            $lnk_dir | path join "conf.ini"
+        } else {
+            let l = ($home | path join "lnk.ini")
+            ^ln -s $real $l
+            $l
+        }
+        with-env { YGG_DRY_RUN: "false" } { ensure-file-lines $lnk --header "[A]" --lines ["n=1"] | ignore }
+        assert ((open --raw $real) | str contains "n=1")
+        if $nu.os-info.family != "windows" { assert equal ($lnk | path type) "symlink" }
+        with-env { YGG_DRY_RUN: "true" } { ensure-file-lines $real --header "[A]" --lines ["m=1"] | ignore }
+        assert (not ((open --raw $real) | str contains "m=1"))
+    }
+}
+
+export def test_ensure_file_lines_cli_accepts_json_lines [] {
+    with-temp-ygg { |home|
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let f = ($home | path join "new dir" "conf.ini")
+        let r = (^nu $ygg_bin ensure-file-lines $f --header "[A]" --lines '["x=1","y=2"]' | complete)
+        assert equal $r.exit_code 0 $r.stderr
+        assert equal (open --raw $f) "[A]\nx=1\ny=2\n"
+    }
+}
