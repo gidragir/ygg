@@ -1073,3 +1073,37 @@ export def test_lint_leaks_cli_json_and_read_only [] {
         assert equal (snapshot-tree $home) $home_before
     }
 }
+
+export def test_lint_submodule_imports_and_default_src_dir [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "lint-facade-check")
+        "use sdk.nu [onchange safe-link]\nlet x = 1\n" | save -f ($d | path join "setup.nu")
+
+        # lint-setup without explicit src_dir uses YGG_SRC_DIR from src/types.nu (pointing to src/, not src/lint/)
+        assert equal (lint-setup $d) []
+
+        # Both `use lint.nu *` and `use lint *` expose all 10 public exports and work with default YGG_SRC_DIR
+        let expected_exports = [
+            "compute-lint-targets"
+            "compute-scope-sets"
+            "lint-compose"
+            "lint-finding"
+            "lint-leaks"
+            "lint-schemas"
+            "lint-scopes"
+            "lint-setup"
+            "lint-sources"
+            "run-lint"
+        ]
+        for import_stmt in ["use lint.nu *", "use lint *"] {
+            let script = $"($import_stmt); let cmds = \(scope commands | where name in ($expected_exports | to nuon) | get name | sort\); let findings = \(run-lint $env.YGG_TEST_MOD\); print \(\{ cmds: $cmds, findings: $findings \} | to json -r\)"
+            let res = (with-env { YGG_TEST_MOD: $d } {
+                ^nu -I $SRC_DIR -c $script | complete
+            })
+            assert equal $res.exit_code 0 $"($import_stmt) failed: ($res.stderr)"
+            let out = ($res.stdout | from json)
+            assert equal $out.cmds $expected_exports $"($import_stmt) missing exports"
+            assert equal $out.findings [] $"($import_stmt) unexpected findings: ($out.findings)"
+        }
+    }
+}
