@@ -242,7 +242,7 @@ cargo = ["ripgrep"]
             assert equal ($tool | first | get target) "cargo"
         }
         with-env { YGG_HOST_OS_OVERRIDE: "cachyos", YGG_MOCK_PKG_LOG: $log, YGG_MOCK_PKG_MISSING: "" } {
-            # nu >= 0.116 and git are present on the test host; the manager is available
+            # nu >= 0.118 and git are present on the test host; the manager is available
             assert equal (rows-of (run-doctor $home --sandbox $sb) "tool" | length) 0
         }
         assert (not ($log | path exists))
@@ -423,11 +423,27 @@ export def test_doctor_does_not_create_ygg_dirs [] {
 }
 
 export def test_doctor_core_has_no_user_specific_names [] {
-    let doctor_src = ($env.FILE_PWD | path join "../src/doctor.nu" | path expand)
-    let text = (open --raw $doctor_src | str lowercase)
-    for word in ["chezmoi", "sops", "omni-dotfiles", "ai-dotfiles", "win-dotfiles", "hermes"] {
-        assert (not ($text | str contains $word)) $"src/doctor.nu must not mention '($word)'"
+    let doctor_files = (
+        [($env.FILE_PWD | path join "../src/doctor.nu" | path expand)]
+        | append (ls ($env.FILE_PWD | path join "../src/doctor" | path expand) | where type == "file" | get name)
+    )
+    for f in $doctor_files {
+        let text = (open --raw $f | str lowercase)
+        for word in ["chezmoi", "sops", "omni-dotfiles", "ai-dotfiles", "win-dotfiles", "hermes"] {
+            assert (not ($text | str contains $word)) $"($f) must not mention '($word)'"
+        }
     }
+}
+
+export def test_doctor_dual_import_facade [] {
+    let src_dir = ($env.FILE_PWD | path join ".." "src" | path expand)
+    let r1 = (^($nu.current-exe) -I $src_dir -c "use doctor.nu [nu-version-ok, ack-shadow, doctor-fix, run-doctor, check-perms, secrets-status, is-windows-acl-insecure, select-powershell, read-windows-acl]; nu-version-ok '0.118.0'" | complete)
+    assert equal $r1.exit_code 0 $"use doctor.nu failed: ($r1.stderr)"
+    assert equal ($r1.stdout | str trim) "true"
+
+    let r2 = (^($nu.current-exe) -I $src_dir -c "use doctor [nu-version-ok, ack-shadow, doctor-fix, run-doctor, check-perms, secrets-status, is-windows-acl-insecure, select-powershell, read-windows-acl]; nu-version-ok '0.117.9'" | complete)
+    assert equal $r2.exit_code 0 $"use doctor failed: ($r2.stderr)"
+    assert equal ($r2.stdout | str trim) "false"
 }
 
 export def test_journal_transaction_lifecycle_and_doctor_detection [] {
@@ -716,8 +732,10 @@ export def test_doctor_fix_state_orphan_keeps_regular_file [] {
 
 export def test_nu_version_ok [] {
     assert (nu-version-ok "1.0.0")
-    assert (nu-version-ok "0.116.1")
-    assert (nu-version-ok "0.117.0")
+    assert (nu-version-ok "0.118.0")
+    assert (nu-version-ok "0.119.0")
+    assert (not (nu-version-ok "0.117.9"))
+    assert (not (nu-version-ok "0.116.1"))
     assert (not (nu-version-ok "0.115.0"))
     assert (not (nu-version-ok "0.99.9"))
 }
