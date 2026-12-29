@@ -1,7 +1,7 @@
 # src/lint/links.nu
 # L2 source validation and L4 setup.nu syntax checks for `ygg lint`
 
-use ../types.nu [YGG_SRC_DIR]
+use ../types.nu [YGG_SRC_DIR, LINKS_TOML_DATA_KEYS]
 use targets.nu [
     COMPOSE_DEFAULT_NAMES,
     is-record,
@@ -163,7 +163,7 @@ export def lint-sources [mod_dir: string]: nothing -> list<record> {
 
             let root_entries = ($raw
                 | columns
-                | where { |c| $c not-in ["links", "scope", "services"] }
+                | where { |c| $c not-in (["links", "scope", "services"] | append $LINKS_TOML_DATA_KEYS) }
                 | reduce -f {} { |c, acc| $acc | upsert $c ($raw | get $c) })
             $findings = ($findings | append (check-link-map $mod_dir "links.toml" "[links]" $root_entries --check-mode))
 
@@ -174,7 +174,7 @@ export def lint-sources [mod_dir: string]: nothing -> list<record> {
                         let s_links = if ($sv.links? != null) {
                             $sv.links
                         } else {
-                            $sv | columns | where { |c| $c != "services" } | reduce -f {} { |c, acc| $acc | upsert $c ($sv | get $c) }
+                            $sv | columns | where { |c| $c not-in (["services"] | append $LINKS_TOML_DATA_KEYS) } | reduce -f {} { |c, acc| $acc | upsert $c ($sv | get $c) }
                         }
                         $findings = ($findings | append (check-link-map $mod_dir "links.toml" ("[scope." + $expr + "]") $s_links --check-mode))
                     }

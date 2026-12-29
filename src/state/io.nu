@@ -207,8 +207,8 @@ export def collect-active-hash-keys [plan: record]: nothing -> list<string> {
         $active = ($active | append $"pkg:($mgr)")
     }
 
-    # 2. Links on_change hooks: on_change:<module>:<key>
-    for l in ($plan.links? | default []) {
+    # 2. on_change hooks of links, templates and secret files: on_change:<module>:<key>
+    for l in ($plan.links? | default [] | append ($plan.templates? | default []) | append ($plan.secret_files? | default [])) {
         if (($l.on_change? | default "") != "") {
             $active = ($active | append $"on_change:($l.module):($l.key)")
         }

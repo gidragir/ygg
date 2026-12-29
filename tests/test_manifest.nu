@@ -2,7 +2,9 @@
 use std/assert
 use ../src/manifest.nu *
 use ../src/link.nu [preflight-check]
-use helpers.nu [with-temp-ygg]
+use helpers.nu [with-temp-ygg, make-module, write-host, run-ygg]
+use ../src/lint/links.nu [lint-sources]
+use ../src/state.nu [collect-active-hash-keys]
 
 export def test_scope_isolation_and_last_module_wins [] {
     with-temp-ygg { |home|
@@ -646,5 +648,160 @@ export def test_manifest_version_and_min_ygg [] {
         "name = \"ver-bad-min\"\nmin_ygg = 123\nos = [\"linux\"]\n" | save -f ($mod_bad_min | path join "ygg.toml")
         let err2 = (try { load-module-manifest $mod_bad_min; "" } catch { |e| $e.msg })
         assert ($err2 | str contains "min_ygg") $err2
+    }
+}
+
+# regression: #84
+export def test_plan_vars_precedence [] {
+    with-temp-ygg { |home|
+        make-module $home "app" { "ygg.toml": '
+name = "app"
+os = ["linux", "windows", "macos"]
+required_vars = ["email"]
+[vars]
+accent = "blue"
+shell.path = "sh"
+shell.login = true
+[scope.work.vars]
+accent = "red"
+shell.path = "fish"
+' }
+        write-host $home { vars: { accent: "green", foreign: 1 }, modules: [{ name: "app", scopes: ["work"], vars: { email: "a@example.com" } }] }
+        let m = (resolve-effective-plan $home).modules.0
+        assert equal $m.vars { accent: "green", shell: { path: "fish", login: true }, email: "a@example.com" }
+        assert equal $m.required_vars ["email"]
+        assert equal ($m.vars_declared | sort) ["accent", "shell"]
+    }
+}
+
+# regression: #84
+export def test_plan_templates_and_secret_files_rows [] {
+    with-temp-ygg { |home|
+        make-module $home "app" { "ygg.toml": '
+name = "app"
+os = ["linux", "windows", "macos"]
+[templates]
+"a.tmpl" = "~/a"
+"b.tmpl" = { target = ["~/b1", "~/b2"], mode = "copy", on_change = "x" }
+"skip.tmpl" = "~/skip"
+[secret_files]
+"s/config.age" = "~/.ssh/config"
+"s/app.sops.yaml" = { target = "~/app.yaml" }
+"s/raw.bin" = "~/raw"
+[scope.work.templates]
+"a.tmpl" = "~/a-work"
+' }
+        write-host $home { modules: [{ name: "app", scopes: ["work"], exclude: ["skip.tmpl"] }] }
+        let p = (resolve-effective-plan $home)
+        assert equal ($p.templates | get dest_raw | sort) ["~/a-work", "~/b1", "~/b2"]
+        assert equal ($p.templates | where dest_raw == "~/b1" | first | select mode on_change private) { mode: "copy", on_change: "x", private: false }
+        assert equal ($p.secret_files | select key provider | sort-by key) [
+            { key: "s/app.sops.yaml", provider: "sops" }
+            { key: "s/config.age", provider: "age" }
+            { key: "s/raw.bin", provider: "" }
+        ]
+    }
+}
+
+export def test_links_toml_new_sections_are_not_links [] {
+    with-temp-ygg { |home|
+        let d = (make-module $home "app" {
+            "ygg.toml": "name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n"
+            "links.toml": "[templates]\n\"a.tmpl\" = \"~/a\"\n[scope.work.secret_files]\n\"s.age\" = \"~/s\"\n[scope.work.vars]\nx = 1\n"
+        })
+        let m = (load-module-manifest $d)
+        assert equal $m.links {}
+        assert equal ($m.templates | columns) ["a.tmpl"]
+        assert equal ($m.scope.work.links? | default {}) {}
+        assert equal $m.scope.work.vars { x: 1 }
+    }
+}
+
+export def test_setup_watch_merges_scopes [] {
+    with-temp-ygg { |home|
+        make-module $home "app" { "ygg.toml": "name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n[setup]\nwatch = [\"a\"]\n[scope.work.setup]\nwatch = [\"b\"]\ndry_run_safe = true\n" }
+        write-host $home { modules: [{ name: "app", scopes: ["work"] }] }
+        assert equal (resolve-effective-plan $home).modules.0.manifest.setup { dry_run_safe: true, watch: ["a", "b"] }
+        make-module $home "plain" { "ygg.toml": "name = \"plain\"\nos = [\"linux\", \"windows\", \"macos\"]\n" }
+        assert equal (load-module-manifest ($home | path join "modules" "plain")).setup.watch null
+    }
+}
+
+export def test_secrets_config_env_wins [] {
+    with-temp-ygg { |home|
+        write-host $home { modules: [], ygg: { secrets: { age_identity: "~/id.txt", sops_age_key_file: "~/sops.txt" } } }
+        with-env { YGG_AGE_IDENTITY: ($home | path join "env-id.txt") } {
+            let c = (resolve-effective-plan $home).secrets_config
+            assert equal $c.age_identity ($home | path join "env-id.txt")
+            assert equal $c.sops_age_key_file ($env.YGG_SANDBOX | path join "sops.txt")
+        }
+    }
+}
+
+
+export def test_links_toml_new_sections_pass_lint [] {
+    with-temp-ygg { |home|
+        let d = (make-module $home "app" {
+            "ygg.toml": "name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n"
+            "links.toml": "required_vars = [\"email\"]\n[vars]\nx = \"y\"\n[templates]\n\"a.tmpl\" = \"~/a\"\n[scope.work.secret_files]\n\"s.age\" = \"~/s\"\n[scope.work.vars]\nx = \"z\"\n"
+        })
+        assert equal (lint-sources $d) []
+        let m = (load-module-manifest $d)
+        assert equal $m.required_vars ["email"]
+        assert equal $m.vars { x: "y" }
+        assert equal ($m.scope.work.secret_files | columns) ["s.age"]
+    }
+}
+
+export def test_plan_on_change_keys_of_new_sections_stay_active [] {
+    with-temp-ygg { |home|
+        make-module $home "app" { "ygg.toml": 'name = "app"
+os = ["linux", "windows", "macos"]
+[templates]
+"a.tmpl" = { target = "~/a", on_change = "x" }
+"q.tmpl" = "~/q"
+[secret_files]
+"s.age" = { target = "~/s", on_change = "y" }
+' }
+        write-host $home { modules: [{ name: "app" }] }
+        let keys = (collect-active-hash-keys (resolve-effective-plan $home))
+        assert equal ($keys | sort) ["on_change:app:a.tmpl", "on_change:app:s.age"]
+    }
+}
+
+export def test_plan_rejects_unknown_template_mode_and_provider [] {
+    with-temp-ygg { |home|
+        let os = "name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n"
+        write-host $home { modules: [{ name: "app" }] }
+        for case in [
+            { toml: "[templates]\n\"a.tmpl\" = { target = \"~/a\", mode = \"dir\" }\n", want: "unknown mode 'dir'" }
+            { toml: "[secret_files]\n\"s\" = { target = \"~/s\", provider = \"gpg\" }\n", want: "unknown provider 'gpg'" }
+            { toml: "[templates]\n\"a.tmpl\" = { mode = \"copy\" }\n", want: "requires 'target'" }
+        ] {
+            make-module $home "app" { "ygg.toml": ($os + $case.toml) }
+            let msg = (try { resolve-effective-plan $home | ignore; "" } catch { |e| $e.msg })
+            assert ($msg | str contains $case.want) $msg
+        }
+    }
+}
+
+export def test_manifest_run_ygg_helper [] {
+    with-temp-ygg { |home|
+        make-module $home "app" { "ygg.toml": "name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n" }
+        write-host $home { modules: [{ name: "app" }] }
+        let res = (run-ygg diff --sandbox $env.YGG_SANDBOX)
+        assert equal $res.exit_code 0 $res.stderr
+        assert ($res.stdout | str contains "Plan: 0 change(s)") $res.stdout
+    }
+}
+
+export def test_secrets_config_sops_env_wins_and_defaults_empty [] {
+    with-temp-ygg { |home|
+        write-host $home { modules: [] }
+        assert equal (resolve-effective-plan $home).secrets_config { age_identity: "", sops_age_key_file: "" }
+        write-host $home { modules: [], ygg: { secrets: { sops_age_key_file: "~/sops.txt" } } }
+        with-env { SOPS_AGE_KEY_FILE: ($home | path join "env-sops.txt") } {
+            assert equal (resolve-effective-plan $home).secrets_config.sops_age_key_file ($home | path join "env-sops.txt")
+        }
     }
 }

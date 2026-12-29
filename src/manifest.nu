@@ -1,7 +1,8 @@
 # src/manifest.nu
 # Yggdrasil configuration manager — Manifest parser, OS guard & scope resolution
 
-use state.nu [detect-host-os]
+use state.nu [detect-host-os, expand-target-path]
+use types.nu [SetupSpec, SecretsConfig, LINKS_TOML_DATA_KEYS]
 use container.nu [discover-stacks]
 
 # Load host configuration from $YGG_HOME/host.toml (defaults to { modules: [] })
@@ -86,7 +87,7 @@ export def merge-services-deep [base: any, overlay: any]: any -> any {
 }
 
 # Top-level keys recognized in ygg.toml
-export const YGG_MANIFEST_KEYS = ["name", "version", "min_ygg", "os", "depends_on", "description", "config", "packages", "links", "save", "services", "env", "aliases", "path", "scope", "doctor", "containers", "setup"]
+export const YGG_MANIFEST_KEYS = ["name", "version", "min_ygg", "os", "depends_on", "description", "config", "packages", "links", "save", "services", "env", "aliases", "path", "scope", "doctor", "containers", "setup", "vars", "required_vars", "templates", "secret_files"]
 
 # Supported OS and distribution tokens for ygg.toml `os` field
 export const KNOWN_OS_VALUES = ["linux", "windows", "macos", "darwin", "unix", "arch", "cachyos", "ubuntu", "debian", "pop", "mint", "fedora", "rhel", "centos", "opensuse", "sles", "opensuse-tumbleweed", "opensuse-leap"]
@@ -101,6 +102,16 @@ def read-optional-str [raw: record, key: string, mod_dir: string]: nothing -> st
         error make { msg: $"Module manifest in '($mod_dir)': field '($key)' must be a string" }
     }
     $val | str trim
+}
+
+# Apply a [setup] table on top of the current spec: dry_run_safe is overridden, watch is appended.
+# watch stays null while no table declares it.
+def merge-setup [base: record, overlay: any]: nothing -> SetupSpec {
+    let watch = $overlay.watch?
+    {
+        dry_run_safe: ($overlay.dry_run_safe? | default $base.dry_run_safe),
+        watch: (if $watch == null { $base.watch } else { $base.watch | default [] | append (to-string-list $watch) | uniq })
+    }
 }
 
 # Load module manifest ygg.toml and merge optional packages.toml, links.toml, env.toml, aliases.toml
@@ -160,7 +171,11 @@ export def load-module-manifest [mod_dir: string]: nothing -> record {
         scope: ($raw.scope? | default {}),
         doctor: ($raw.doctor? | default {}),
         containers: ($raw.containers? | default {}),
-        setup: { dry_run_safe: ($raw.setup?.dry_run_safe? | default false) }
+        setup: (merge-setup { dry_run_safe: false, watch: null } $raw.setup?),
+        vars: ($raw.vars? | default {}),
+        required_vars: (to-string-list ($raw.required_vars? | default [])),
+        templates: ($raw.templates? | default {}),
+        secret_files: ($raw.secret_files? | default {})
     }
 
     if ($manifest.env.path? != null) {
@@ -234,16 +249,31 @@ export def load-module-manifest [mod_dir: string]: nothing -> record {
         if ($ext.links? != null) {
             $manifest.links = ($manifest.links | merge $ext.links)
         }
-        for col in ($ext | columns | where { |c| $c != "links" and $c != "scope" and $c != "services" }) {
+        $manifest.vars = ($manifest.vars | merge deep --strategy=overwrite ($ext.vars? | default {}))
+        $manifest.required_vars = ($manifest.required_vars | append (to-string-list ($ext.required_vars? | default [])) | uniq)
+        $manifest.templates = ($manifest.templates | merge ($ext.templates? | default {}))
+        $manifest.secret_files = ($manifest.secret_files | merge ($ext.secret_files? | default {}))
+        for col in ($ext | columns | where { |c| $c not-in (["links", "scope", "services"] | append $LINKS_TOML_DATA_KEYS) }) {
             $manifest.links = ($manifest.links | upsert $col ($ext | get $col))
         }
         if ($ext.scope? != null) {
             for s_name in ($ext.scope | columns) {
                 let s_val = ($ext.scope | get $s_name)
-                let s_links = if ($s_val.links? != null) { $s_val.links } else { $s_val }
+                let s_links = if ($s_val.links? != null) { $s_val.links } else {
+                    $LINKS_TOML_DATA_KEYS | reduce -f $s_val { |k, acc| if $k in ($acc | columns) { $acc | reject $k } else { $acc } }
+                }
                 let cur_scope = ($manifest.scope | get -o $s_name | default {})
                 let cur_scope_links = ($cur_scope.links? | default {})
                 mut updated_scope = ($cur_scope | upsert links ($cur_scope_links | merge $s_links))
+                if ($s_val.vars? != null) {
+                    $updated_scope = ($updated_scope | upsert vars ($cur_scope.vars? | default {} | merge deep --strategy=overwrite $s_val.vars))
+                }
+                for section in ["templates", "secret_files"] {
+                    let added = ($s_val | get -o $section)
+                    if $added != null {
+                        $updated_scope = ($updated_scope | upsert $section ($cur_scope | get -o $section | default {} | merge $added))
+                    }
+                }
                 if ($s_val.services? != null) {
                     let cur_scope_services = ($updated_scope.services? | default {})
                     $updated_scope = ($updated_scope | upsert services (merge-services-deep $cur_scope_services $s_val.services))
@@ -399,6 +429,48 @@ def normalize-link-value [key: string, value: any]: nothing -> record<targets: l
         error make { msg: $"Link '($key)': mode cannot be combined with /*" }
     }
     { targets: (to-string-list $value.target), on_change: ($value.on_change? | default ""), mode: $mode }
+}
+
+# Normalize a [templates] / [secret_files] value: target string | list, or a table with 'target'
+def normalize-file-value [kind: string, key: string, value: any]: nothing -> record<targets: list<string>, on_change: string, opts: record> {
+    if not (($value | describe) starts-with "record") {
+        return { targets: (to-string-list $value), on_change: "", opts: {} }
+    }
+    if ($value.target? == null) {
+        error make { msg: $"($kind) '($key)': table form requires 'target'" }
+    }
+    { targets: (to-string-list $value.target), on_change: ($value.on_change? | default ""), opts: $value }
+}
+
+# Provider of an encrypted source: explicit, else derived from the file name ("" = unknown)
+def secret-provider [key: string, explicit: string]: nothing -> string {
+    if $explicit not-in ["", "age", "sops"] {
+        error make { msg: $"Secret file '($key)': unknown provider '($explicit)' \(expected 'age' or 'sops'\)" }
+    }
+    if $explicit != "" {
+        return $explicit
+    }
+    let name = ($key | path basename)
+    if ($name | str ends-with ".age") {
+        "age"
+    } else if ($name | str contains ".sops.") {
+        "sops"
+    } else {
+        ""
+    }
+}
+
+# [ygg.secrets] key locations; environment variables win, paths are expanded
+def resolve-secrets-config [host_cfg: record]: nothing -> SecretsConfig {
+    let cfg = ($host_cfg.ygg?.secrets? | default {})
+    let pick = { |env_value: string, key: string|
+        let raw = if $env_value != "" { $env_value } else { $cfg | get -o $key | default "" }
+        if $raw == "" { "" } else { expand-target-path $raw }
+    }
+    {
+        age_identity: (do $pick ($env.YGG_AGE_IDENTITY? | default "") "age_identity"),
+        sops_age_key_file: (do $pick ($env.SOPS_AGE_KEY_FILE? | default "") "sops_age_key_file")
+    }
 }
 
 # Replace base entries whose key is redefined in a scope; scoped entries take the scope origin_rank (RFC-010)
@@ -687,6 +759,8 @@ export def resolve-effective-plan [
     mut plan_aliases = {}
     mut plan_path = []
     mut plan_containers = []
+    mut plan_templates = []
+    mut plan_secret_files = []
     mut key_order = 0
     mut mod_rank = -1
 
@@ -714,6 +788,11 @@ export def resolve-effective-plan [
         # Collect module's links / save as candidate tables (origin_rank 0 = base, RFC-010)
         mut mod_links = (entries-with-rank $manifest.links 0)
         mut mod_save = (entries-with-rank $manifest.save 0)
+        # Templates and encrypted files use the same candidate tables as links
+        mut mod_templates = (entries-with-rank $manifest.templates 0)
+        mut mod_secret_files = (entries-with-rank $manifest.secret_files 0)
+        # Module vars, then active scopes in manifest order (host vars are applied after the loop)
+        mut mod_vars = $manifest.vars
         # Collect module's env
         mut mod_env = $manifest.env
         # Collect module's aliases
@@ -772,8 +851,18 @@ export def resolve-effective-plan [
                         $mod_path = ($mod_path | append $p | uniq)
                     }
                     # setup in scope
-                    if ($scope_data.setup?.dry_run_safe? != null) {
-                        $manifest = ($manifest | upsert setup { dry_run_safe: $scope_data.setup.dry_run_safe })
+                    if ($scope_data.setup? != null) {
+                        $manifest = ($manifest | upsert setup (merge-setup $manifest.setup $scope_data.setup))
+                    }
+                    # templates, encrypted files and vars in scope
+                    if ($scope_data.templates? != null) {
+                        $mod_templates = (merge-link-entries $mod_templates (entries-with-rank $scope_data.templates $scope_rank))
+                    }
+                    if ($scope_data.secret_files? != null) {
+                        $mod_secret_files = (merge-link-entries $mod_secret_files (entries-with-rank $scope_data.secret_files $scope_rank))
+                    }
+                    if ($scope_data.vars? != null) {
+                        $mod_vars = ($mod_vars | merge deep --strategy=overwrite $scope_data.vars)
                     }
                 }
             }
@@ -842,6 +931,68 @@ export def resolve-effective-plan [
             }
         }
 
+        # Template candidates, one row per target
+        for entry in $mod_templates {
+            let tpl_key = $entry.key
+            let spec = (normalize-file-value "Template" $tpl_key $entry.value)
+            let mode = ($spec.opts.mode? | default "")
+            if $mode not-in ["", "link", "copy"] {
+                error make { msg: $"Template '($tpl_key)': unknown mode '($mode)' \(expected 'link' or 'copy'\)" }
+            }
+            for dest_raw in $spec.targets {
+                if ($tpl_key in $excludes) or ($dest_raw in $excludes) {
+                    continue
+                }
+                $plan_templates = ($plan_templates | append {
+                    module: $mod_name,
+                    module_rank: $mod_rank,
+                    origin_rank: $entry.origin_rank,
+                    key_order: $key_order,
+                    key: $tpl_key,
+                    src_path: ($mod_dir | path join (native-rel ($tpl_key | str replace --regex '^\./' ''))),
+                    dest_raw: $dest_raw,
+                    mode: $mode,
+                    private: ($spec.opts.private? | default false),
+                    on_change: $spec.on_change
+                })
+                $key_order = $key_order + 1
+            }
+        }
+
+        # Encrypted file candidates, one row per target
+        for entry in $mod_secret_files {
+            let file_key = $entry.key
+            let spec = (normalize-file-value "Secret file" $file_key $entry.value)
+            let provider = (secret-provider $file_key ($spec.opts.provider? | default ""))
+            for dest_raw in $spec.targets {
+                if ($file_key in $excludes) or ($dest_raw in $excludes) {
+                    continue
+                }
+                $plan_secret_files = ($plan_secret_files | append {
+                    module: $mod_name,
+                    module_rank: $mod_rank,
+                    origin_rank: $entry.origin_rank,
+                    key_order: $key_order,
+                    key: $file_key,
+                    src_path: ($mod_dir | path join (native-rel ($file_key | str replace --regex '^\./' ''))),
+                    dest_raw: $dest_raw,
+                    provider: $provider,
+                    on_change: $spec.on_change
+                })
+                $key_order = $key_order + 1
+            }
+        }
+
+        # Vars: host [vars] only for names the module declares, then [[modules]].vars as a whole
+        let vars_declared = ($mod_vars | columns)
+        let known_names = ($manifest.required_vars | each { |n| $n | split row "." | first } | prepend $vars_declared | uniq)
+        let host_vars = ($host_cfg.vars? | default {})
+        let shared_vars = ($host_vars | columns | where { |c| $c in $known_names }
+            | reduce -f {} { |k, acc| $acc | insert $k ($host_vars | get $k) })
+        let effective_vars = ($mod_vars
+            | merge deep --strategy=overwrite $shared_vars
+            | merge deep --strategy=overwrite ($mod_entry.vars? | default {}))
+
         # Merge packages across modules
         for mgr in ($mod_packages | columns) {
             let cur = ($plan_packages | get -o $mgr | default [])
@@ -871,6 +1022,9 @@ export def resolve-effective-plan [
             config: $effective_config,
             scopes: $active_scopes,
             manifest: $manifest,
+            vars: $effective_vars,
+            vars_declared: $vars_declared,
+            required_vars: $manifest.required_vars,
             depends_on: $item.depends_on,
             has_setup: ($mod_dir | path join "setup.nu" | path exists),
             pin: ($mod_entry.pin? | default false),
@@ -890,6 +1044,9 @@ export def resolve-effective-plan [
         aliases: $plan_aliases,
         path: $plan_path,
         containers: $plan_containers,
+        templates: $plan_templates,
+        secret_files: $plan_secret_files,
+        secrets_config: (resolve-secrets-config $host_cfg),
         container_settings: {
             runtime: ($host_cfg.ygg?.containers?.runtime? | default ""),
             timeout: ($host_cfg.ygg?.containers?.timeout? | default 600)
