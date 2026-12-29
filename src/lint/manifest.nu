@@ -4,7 +4,7 @@
 use ../types.nu [YGG_SRC_DIR]
 use ../manifest.nu [load-module-manifest, eval-scope-expression, list-module-scopes, resolve-effective-plan, YGG_MANIFEST_KEYS, KNOWN_OS_VALUES]
 use ../engine.nu [parse-semver, check-min-ygg]
-use ../link.nu [resolve-link-targets, compute-link-ops, preflight-check]
+use ../change_plan.nu [build-change-plan, preflight-change-plan]
 use ../state.nu [detect-host-os, has-wildcard]
 use ../pkg.nu [KNOWN_PKG_MANAGERS, probe-packages]
 use ../container.nu [detect-container-runtime, run-compose, find-override-file]
@@ -24,8 +24,11 @@ use targets.nu [
 ]
 use links.nu [lint-sources, lint-setup]
 use secrets.nu [lint-leaks]
+use templates.nu [lint-templates, lint-secret-files]
 
 const MANIFEST_COMPANIONS = ["packages.toml", "links.toml", "env.toml", "aliases.toml", "services.toml"]
+# Plan problems of the linted module that lint-templates / lint-secret-files also report
+const STATIC_REASONS = ["template_syntax", "undeclared_var", "reserved_var", "private_link_mode", "unknown_provider", "missing_source"]
 
 def validate-semver-field [field: string, raw: any, check_engine: bool, skip_non_string: bool = false]: nothing -> list<record> {
     if ($raw == null) {
@@ -435,6 +438,7 @@ def load-lint-fixtures [
             []
         }
 
+        let fx_vars = ($data.vars? | default {})
         let raw_mods = ($data.modules? | default [])
         let mods_desc = ($raw_mods | describe)
         if not (($mods_desc starts-with "list") or ($mods_desc starts-with "table")) {
@@ -523,7 +527,8 @@ def load-lint-fixtures [
                 has_os: $has_os,
                 os: $fx_os,
                 self_scopes: $self_scopes,
-                extra_modules: $extra_mods
+                extra_modules: $extra_mods,
+                vars: (if (is-record $fx_vars) { $fx_vars } else { {} })
             })
         }
     }
@@ -541,6 +546,13 @@ def map-preflight-fix [reason: string]: nothing -> string {
         "missing_source" => "Add the missing source file/directory to the module or fix the link key",
         "invalid_mode_source" => "Point the link key to a directory or remove mode = \"dir\"",
         "shadowed_files" => "Link entries individually (glob /*) or confirm replacement with mode = \"dir\"",
+        "template_syntax" => "Fix the template syntax; write '\\{{' for a literal '{{'",
+        "undeclared_var" => "Declare the variable in [vars] or required_vars for every scope that renders the template",
+        "missing_required_var" => "Set the variable in [vars] or [[modules]].vars of the ci/hosts/ fixture",
+        "reserved_var" => "Rename the variable",
+        "private_link_mode" => "Remove 'mode' or set mode = \"copy\"",
+        "unknown_provider" => "Set provider = \"age\" or \"sops\"",
+        "target_conflict" => "Keep only one resource per target",
         _ => "Resolve pre-flight conflict shown in detail"
     }
 }
@@ -550,12 +562,22 @@ def run-single-plan-check [
     target_os: string,
     scopes: list<string>,
     extra_mods: list<record>,
-    has_fixture: bool,
+    fixture: string,
+    host_vars: record,
+    static_targets: list<string>,
     native: record,
     tmp_ygg: string,
     tmp_sb: string,
     tmp_mock_log: string
 ]: nothing -> list<record> {
+    let has_fixture = ($fixture != "")
+    # global [vars] of a fixture reach the plan the same way as those of host.toml
+    let host_file = ($tmp_ygg | path join "host.toml")
+    if ($host_vars | is-empty) {
+        rm -f $host_file
+    } else {
+        { vars: $host_vars } | to toml | save -f $host_file
+    }
     let is_cross_os = (
         ($target_os != $native.os)
         and ($target_os != $native.distro)
@@ -577,16 +599,23 @@ def run-single-plan-check [
     } {
         try {
             let plan = (resolve-effective-plan $tmp_ygg --extra-modules $extra_mods)
-            let resolved = (resolve-link-targets $plan --sandbox $tmp_sb)
-            let ops = (compute-link-ops $tmp_ygg $resolved --sandbox $tmp_sb)
-            let problems = (preflight-check $tmp_ygg $plan $resolved $ops --sandbox $tmp_sb --quiet)
-            { ok: true, collisions: ($resolved.collisions? | default []), problems: $problems, err: "" }
+            let change = (build-change-plan $tmp_ygg $plan --sandbox $tmp_sb)
+            let problems = (preflight-change-plan $tmp_ygg $plan $change --sandbox $tmp_sb --quiet)
+            { ok: true, collisions: ($change.resolved.collisions? | default []), problems: $problems, resource_problems: $change.problems, err: "" }
         } catch { |e|
-            { ok: false, collisions: [], problems: [], err: ($e.rendered? | default $e.msg) }
+            { ok: false, collisions: [], problems: [], resource_problems: [], err: ($e.rendered? | default $e.msg) }
         }
     })
 
     if not $res.ok {
+        # an unknown explicit provider stops plan resolution; it is already reported statically
+        let reported = ($static_targets | any { |t|
+            let key = ($t | str replace $"($mod_name): " "")
+            $res.err | str contains $"Secret file '($key)': unknown provider"
+        })
+        if $reported {
+            return []
+        }
         let detail = ($res.err + $cross_note)
         return [((lint-finding "plan" "error" $"($mod_name): plan" $detail "Fix manifest or scope configuration causing plan resolution failure")
             | merge { os: $target_os, scopes: $scopes, cross_os: $is_cross_os })]
@@ -608,22 +637,46 @@ def run-single-plan-check [
         if ($p.module == $mod_name) and ($p.reason in ["invalid_min_ygg", "incompatible_ygg_version"]) {
             continue
         }
+        # only problems of templates and encrypted files; link problems keep their per-plan reports
+        let is_resource = ($p in $res.resource_problems)
+        let target = $"($p.module): ($p.key)"
+        if $is_resource and ($p.reason in $STATIC_REASONS) and ($target in $static_targets) {
+            continue
+        }
+        # required values come from the host: only a fixture can be checked for them
+        if ($p.reason == "missing_required_var") and (not $has_fixture) {
+            continue
+        }
         let is_unverified_dep = (not $has_fixture) and ($p.reason == "missing_dependency")
         let sev = if $is_unverified_dep { "warn" } else { "error" }
-        let target = $"($p.module): ($p.key)"
         let base_detail = if $is_unverified_dep {
             $"($p.detail) \(dependency not verified without ci/hosts/ fixture\)"
         } else {
             $p.detail
         }
-        let detail = ($base_detail + $cross_note)
+        let fixture_note = if $p.reason == "missing_required_var" { $" \(fixture ($fixture)\)" } else { "" }
+        let detail = ($base_detail + $fixture_note + $cross_note)
+        let once = if $is_resource { $"($p.reason)|($target)|($base_detail)($fixture_note)" } else { "" }
         $findings = ($findings | append (
             (lint-finding "plan" $sev $target $detail (map-preflight-fix $p.reason))
-            | merge { os: $target_os, scopes: $scopes, cross_os: $is_cross_os }
+            | merge { os: $target_os, scopes: $scopes, cross_os: $is_cross_os, once: $once }
         ))
     }
 
     $findings
+}
+
+# A problem of a template or encrypted file repeats for every OS and scope set: keep one, native first
+def dedupe-once [findings: list<any>]: nothing -> list<any> {
+    let rows = ($findings | enumerate)
+    let repeated = ($rows | where { |r| ($r.item.once? | default "") != "" })
+    $rows
+    | where { |r| ($r.item.once? | default "") == "" }
+    | append ($repeated | group-by { |r| $r.item.once } | values | each { |g|
+        $g | where { |r| not $r.item.cross_os } | append $g | first
+    })
+    | sort-by index
+    | each { |r| if "once" in ($r.item | columns) { $r.item | reject once } else { $r.item } }
 }
 
 def lint-plan [
@@ -634,7 +687,8 @@ def lint-plan [
     tmp_ygg: string,
     tmp_sb: string,
     deps_dir: string,
-    tmp_mock_log: string
+    tmp_mock_log: string,
+    static_targets: list<string>
 ]: nothing -> list<record> {
     let fx_res = (load-lint-fixtures $mod_dir $manifest.name $deps_dir)
     mut findings = $fx_res.findings
@@ -646,11 +700,11 @@ def lint-plan [
             for scopes in $scope_sets {
                 let extra_mods = [{ name: $manifest.name, path: $mod_dir, scopes: $scopes }]
                 $findings = ($findings | append (
-                    run-single-plan-check $manifest.name $target_os $scopes $extra_mods false $native $tmp_ygg $tmp_sb $tmp_mock_log
+                    run-single-plan-check $manifest.name $target_os $scopes $extra_mods "" {} $static_targets $native $tmp_ygg $tmp_sb $tmp_mock_log
                 ))
             }
         }
-        return $findings
+        return (dedupe-once $findings)
     }
 
     let norm_filter = ($os_filter | each { |s| $s | str lowercase } | where { |s| $s != "" })
@@ -668,12 +722,12 @@ def lint-plan [
         }
         for target_os in $fx_targets {
             $findings = ($findings | append (
-                run-single-plan-check $manifest.name $target_os $fx.self_scopes $fx.extra_modules true $native $tmp_ygg $tmp_sb $tmp_mock_log
+                run-single-plan-check $manifest.name $target_os $fx.self_scopes $fx.extra_modules $fx.file $fx.vars $static_targets $native $tmp_ygg $tmp_sb $tmp_mock_log
             ))
         }
     }
 
-    $findings
+    dedupe-once $findings
 }
 
 def merge-pkg-map [acc: record, pkg_map: any]: nothing -> record {
@@ -761,7 +815,9 @@ export def run-lint [
                 $out = ($out | append (lint-sources $abs_mod_dir))
                 $out = ($out | append (lint-scopes $manifest))
                 $out = ($out | append (lint-setup $abs_mod_dir $eff_src))
-                $out = ($out | append (lint-plan $abs_mod_dir $manifest $native $os $tmp_ygg $tmp_sb $deps_dir $tmp_mock_log))
+                let static = (lint-templates $abs_mod_dir $manifest | append (lint-secret-files $abs_mod_dir $manifest))
+                $out = ($out | append $static)
+                $out = ($out | append (lint-plan $abs_mod_dir $manifest $native $os $tmp_ygg $tmp_sb $deps_dir $tmp_mock_log ($static | where severity == "error" | get -o target | default [])))
                 $out = ($out | append (lint-compose $abs_mod_dir $manifest))
                 if $packages {
                     $out = ($out | append (lint-packages $manifest $native))
