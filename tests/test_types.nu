@@ -22,14 +22,16 @@ export def test_types_apply_steps [] {
     assert equal $APPLY_STEPS [
         "prune_packages"
         "packages"
+        "templates"
         "links"
         "env"
+        "secret_files"
         "setup"
         "services"
         "containers"
         "finalize"
     ]
-    assert equal ($APPLY_STEPS | length) 8
+    assert equal ($APPLY_STEPS | length) 10
 }
 
 export def test_types_host_os_runtime_check [] {

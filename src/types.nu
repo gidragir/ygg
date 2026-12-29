@@ -9,8 +9,10 @@ export const STATE_SCHEMA_VERSION: int = 1
 export const APPLY_STEPS: list<string> = [
     "prune_packages"
     "packages"
+    "templates"
     "links"
     "env"
+    "secret_files"
     "setup"
     "services"
     "containers"
