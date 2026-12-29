@@ -16,6 +16,39 @@ use backup.nu [backup-with-notice]
 use windows.nu [create-windows-dir-link, write-cmd-shim]
 use copy.nu [plan-copy-sync, run-copy-sync, warn-copy-conflict, prune-copy]
 use plan.nu [resolve-link-targets, report-collisions, compute-link-ops, preflight-check, format-preflight-errors]
+use ../private.nu [plan-private-ops, apply-private-files]
+
+def warn-template-conflict [row: record]: nothing -> nothing {
+    print -e $"[ygg] Warning: '($row.dest)' was modified on the host; keeping it. Move the change into template '($row.key)' of module '($row.module)', or run 'ygg apply --force' to replace it \(the host version is backed up\)."
+}
+
+# state.templates with the record of a delivered public template; a conflict keeps the hashes of the last write
+def record-template [templates: record, row: record, mode: string, output_hash: string, conflict: bool]: nothing -> record {
+    let owner = { module: $row.module, key: $row.key, mode: $mode, private: false, artifact: $row.src }
+    let old = ($templates | get -o $row.dest)
+    let hashes = if not $conflict {
+        { input_hash: $row.input_hash, output_hash: $output_hash }
+    } else if ($old != null) {
+        { input_hash: ($old.input_hash? | default ""), output_hash: ($old.output_hash? | default "") }
+    } else {
+        { input_hash: "", output_hash: $output_hash }
+    }
+    $templates | upsert $row.dest ($owner | merge $hashes)
+}
+
+# Remove an artifact; one edited through its link (differs from what ygg wrote) goes to backups
+def drop-artifact [ygg_home: string, artifact: string, records: list<any>]: nothing -> nothing {
+    if ($artifact | path type) != "file" {
+        return
+    }
+    let own = ($records | where { |r| ($r.artifact? | default "") == $artifact })
+    let linked = ($own | any { |r| ($r.mode? | default "") == "link" })
+    if $linked and ((open --raw $artifact | into binary | hash sha256) not-in ($own | get -o output_hash | default [])) {
+        backup-with-notice $ygg_home $artifact | ignore
+    } else {
+        rm -f $artifact
+    }
+}
 
 # Apply resolved links (RFC-010 priorities) from the operation plan (RFC-011): pre-flight barrier,
 # PRUNE first, idempotent/atomic symlinks (RFC-009), Windows junction fallback (RFC-006), .cmd shims,
@@ -53,6 +86,16 @@ export def apply-links [
         }
     }
     report-collisions $resolved
+
+    # Public templates of this run; private targets are written by private.nu
+    let tpl_targets = ($resolved.targets | where { |t| ($t.origin? | default "") == "template" })
+    let tpl_saves = ($resolved.save_targets? | default [] | where { |s| ($s.origin? | default "") == "template" })
+    let old_templates = ($state.templates? | default {})
+    let old_public = ($old_templates | values | where { |r| not ($r.private? | default false) })
+    # a private file that is replaced keeps restricted permissions in its backup
+    let private_dests = ($old_templates | items { |d, r| if ($r.private? | default false) { $d } } | compact
+        | append ($state.secret_files? | default {} | columns))
+    $state = ($state | upsert templates $old_templates)
 
     let prune_ops = ($ops | where op == "PRUNE")
     if $dry_run {
@@ -109,49 +152,66 @@ export def apply-links [
         let [$tgt, $row] = $pair
         let { dest: $dest, src: $src_path, module: $mod_name } = $tgt
         let op = $row.op
+        let is_template = (($tgt.origin? | default "") == "template")
 
         if $is_windows and not $tgt.is_dir {
             # Single file on Windows: 3-way copy sync (a link or directory in the way is replaced first)
             $active_copies = ($active_copies | append $dest)
             let dir_target = $is_windows and (($dest | path type) == "dir") and not (is-link-or-junction $dest)
             let res = (try {
+                if $is_template and (($src_path | path type) != "file") {
+                    error make { msg: $"rendered file '($src_path)' is missing" }
+                }
                 if ($op in ["BACKUP_REPLACE", "RETARGET"]) {
                     if (is-link-or-junction $dest) {
                         remove-link-only $dest
                     } else {
-                        backup-with-notice $ygg_home $dest | ignore
+                        backup-with-notice $ygg_home $dest --private=($dest in $private_dests) | ignore
                     }
                 }
                 mkdir ($dest | path dirname)
                 let cmd_shim = (write-cmd-shim $dest --if-missing=($op == "OK"))
-                let pre_src = if (($row.src_hash? | default "") != "") { $row.src_hash } else { null }
+                let pre_src = if (not $is_template) and (($row.src_hash? | default "") != "") { $row.src_hash } else { null }
                 let pre_dest = if ($op in ["BACKUP_REPLACE", "RETARGET"]) {
                     ""
-                } else if (($row.dest_hash? | default "") != "") {
+                } else if (not $is_template) and (($row.dest_hash? | default "") != "") {
                     $row.dest_hash
                 } else {
                     null
                 }
-                let p = (plan-copy-sync $state $mod_name $src_path $dest $force --src-hash $pre_src --dest-hash $pre_dest)
+                let p = (plan-copy-sync $state $mod_name $src_path $dest $force --src-hash $pre_src --dest-hash $pre_dest --one-way=$is_template)
                 run-copy-sync $p
                 if ($p.op == "CONFLICT") {
-                    warn-copy-conflict $dest
+                    if $is_template { warn-template-conflict $tgt } else { warn-copy-conflict $dest }
                 }
-                { err: "", shim: $cmd_shim, copy_record: $p.copy_record }
-            } catch { |e| { err: $e.msg, shim: "", copy_record: {} } })
+                { err: "", shim: $cmd_shim, copy_record: $p.copy_record, conflict: ($p.op == "CONFLICT") }
+            } catch { |e| { err: $e.msg, shim: "", copy_record: {}, conflict: false } })
             if ($res.err != "") {
                 $failed = ($failed | append { dest: $dest, src: $src_path, module: $mod_name, stderr: (append-lock-hint $dest $res.err $dir_target) })
                 continue
             }
             $state.copies = ($state.copies | upsert $dest $res.copy_record)
             $state.links = ($state.links | upsert $dest { module: $mod_name, src: $src_path, type: "copy", cmd_shim: $res.shim })
+            if $is_template {
+                $state.templates = (record-template $state.templates $tgt "link" $res.copy_record.last_synced_hash $res.conflict)
+            }
             if ($op != "OK") {
                 $applied_links = ($applied_links | append $dest)
             }
             continue
         }
 
-        if ($op == "OK") {
+        if ($op == "CONFLICT") {
+            # template edited on the host: link, artifact and records stay
+            warn-template-conflict $tgt
+            continue
+        }
+        if $is_template and (($src_path | path type) != "file") {
+            $failed = ($failed | append { dest: $dest, src: $src_path, module: $mod_name, stderr: $"rendered file '($src_path)' is missing" })
+            continue
+        }
+
+        if ($op in ["OK", "RENDER"]) {
             let existing_type = (($state.links | get -o $dest).type? | default "")
             let keep_type = if ($row.detail == "dir_copy preserved") {
                 print -e $"[ygg] Warning: '($dest)' is a directory copy \(dir_copy\) and is not synchronized automatically."
@@ -171,7 +231,7 @@ export def apply-links [
                     if (is-link-or-junction $dest) {
                         remove-link-only $dest
                     } else {
-                        backup-with-notice $ygg_home $dest | ignore
+                        backup-with-notice $ygg_home $dest --private=($dest in $private_dests) | ignore
                     }
                 }
                 if $is_windows {
@@ -205,6 +265,11 @@ export def apply-links [
         if not $is_windows and not $tgt.is_dir and (($dest | path dirname | path basename) == "bin") {
             ensure-executable $src_path
         }
+        # "target_modified": the artifact holds a host edit, so it is not what ygg wrote
+        if $is_template and ($row.detail != "target_modified") {
+            let hash = (open --raw $src_path | into binary | hash sha256)
+            $state.templates = (record-template $state.templates $tgt "link" $hash false)
+        }
     }
 
     # 4. [save] targets (3-way sync copy)
@@ -213,6 +278,35 @@ export def apply-links [
         let dest_file = $row.dest
         $active_copies = ($active_copies | append $dest_file)
         let dir_target = $is_windows and (($dest_file | path type) == "dir") and not (is-link-or-junction $dest_file)
+        let tpl = ($tpl_saves | where dest == $dest_file | get -o 0)
+        if $tpl != null {
+            let res = (try {
+                if ($row.src | path type) != "file" {
+                    error make { msg: $"rendered file '($row.src)' is missing" }
+                }
+                # a link in the way is removed: writing through it would change the module
+                if (is-link-or-junction $dest_file) {
+                    remove-link-only $dest_file
+                } else if ($row.op == "BACKUP_REPLACE") and (($dest_file | path type) != null) {
+                    backup-with-notice $ygg_home $dest_file --private=($dest_file in $private_dests) | ignore
+                }
+                mkdir ($dest_file | path dirname)
+                let p = (plan-copy-sync $state $row.module $row.src $dest_file $force --one-way)
+                run-copy-sync $p
+                if ($p.op == "CONFLICT") {
+                    warn-template-conflict $tpl
+                }
+                { err: "", copy_record: $p.copy_record, conflict: ($p.op == "CONFLICT") }
+            } catch { |e| { err: $e.msg, copy_record: {}, conflict: false } })
+            if ($res.err != "") {
+                $failed = ($failed | append { dest: $dest_file, src: $row.src, module: $row.module, stderr: (append-lock-hint $dest_file $res.err $dir_target) })
+                continue
+            }
+            $state.copies = ($state.copies | upsert $dest_file $res.copy_record)
+            $state.templates = (record-template $state.templates $tpl "copy" $res.copy_record.last_synced_hash $res.conflict)
+            $synced_copies = ($synced_copies | append $dest_file)
+            continue
+        }
         let res = (try {
             let pre_src = if (($row.src_hash? | default "") != "") { $row.src_hash } else { null }
             let pre_dest = if (($row.dest_hash? | default "") != "") { $row.dest_hash } else { null }
@@ -239,7 +333,24 @@ export def apply-links [
         }
     }
 
+    # 6. Forget public templates that lost their target and remove artifacts nothing refers to
+    let tpl_rows = ($tpl_targets | append $tpl_saves)
+    let tpl_dests = ($tpl_rows | get -o dest | default [])
+    for d in ($state.templates | columns) {
+        if (not (($state.templates | get $d).private? | default false)) and ($d not-in $tpl_dests) and ($d not-in $failed_dests) {
+            $state.templates = ($state.templates | reject $d)
+        }
+    }
+
     save-state $ygg_home $state
+
+    let referenced = ($state.templates | values | get -o artifact | default []
+        | append ($tpl_rows | get -o src | default []))
+    for a in ($old_public | get -o artifact | default [] | uniq) {
+        if $a not-in $referenced {
+            drop-artifact $ygg_home $a $old_public
+        }
+    }
 
     {
         applied: $applied_links,
@@ -249,10 +360,29 @@ export def apply-links [
     }
 }
 
-# Safely unlink all links, .cmd shims and copy tracking for a given module
+# Safely unlink all links, .cmd shims and copy tracking for a given module; rendered and private
+# targets of its templates and secret files are removed too (design 5.6)
 export def unlink-module [ygg_home: string, module_name: string]: nothing -> int {
-    mut state = (load-state $ygg_home)
     mut count = 0
+
+    # Private targets first: private.nu owns their backups and state records
+    let initial = (load-state $ygg_home)
+    let own_private = ($initial.templates? | default {} | items { |d, r| { dest: $d, rec: $r } }
+        | where { |x| ($x.rec.module? == $module_name) and ($x.rec.private? | default false) }
+        | reduce -f {} { |x, acc| $acc | insert $x.dest $x.rec })
+    let own_files = ($initial.secret_files? | default {} | items { |d, r| { dest: $d, rec: $r } }
+        | where { |x| $x.rec.module? == $module_name }
+        | reduce -f {} { |x, acc| $acc | insert $x.dest $x.rec })
+    if ($own_private | is-not-empty) or ($own_files | is-not-empty) {
+        let ops = (plan-private-ops { templates: $own_private, secret_files: $own_files } [] [])
+        let res = (apply-private-files $ygg_home [] $ops {})
+        $count = $count + ($res.pruned | length)
+        for f in $res.failed {
+            print -e $"[ygg] Warning: could not remove '($f.dest)': ($f.stderr)"
+        }
+    }
+
+    mut state = (load-state $ygg_home)
 
     let link_keys = ($state.links | columns)
     for dest in $link_keys {
@@ -278,6 +408,28 @@ export def unlink-module [ygg_home: string, module_name: string]: nothing -> int
 
             $state.links = ($state.links | reject $dest)
             $count = $count + 1
+        }
+    }
+
+    # Copy-mode templates have no link record: an unedited copy is deleted, an edited one backed up
+    let public = ($state.templates? | default {} | items { |d, r| $r | upsert dest $d }
+        | where { |r| ($r.module? == $module_name) and not ($r.private? | default false) })
+    for r in $public {
+        if $r.dest not-in $link_keys {
+            if ($r.dest | path type) != null {
+                $count = $count + 1
+            }
+            prune-copy $ygg_home $r.dest ($r.output_hash? | default "")
+        }
+        $state.templates = ($state.templates | reject $r.dest)
+    }
+    for a in ($public | get -o artifact | default [] | uniq) {
+        drop-artifact $ygg_home $a $public
+    }
+    if ($module_name =~ '^[^/\\]+$') and ($module_name not-in [".", ".."]) {
+        let rendered = ($ygg_home | path join ".state" "rendered" $module_name)
+        if ($rendered | path type) == "dir" {
+            rm -rf $rendered
         }
     }
 

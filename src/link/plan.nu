@@ -7,7 +7,7 @@ use ../container.nu [check-container-stacks]
 use ../engine.nu [check-min-ygg]
 use primitives.nu [is-link-or-junction, normalize-case, link-literal-target, link-target-matches]
 use copy.nu [plan-copy-sync, copy-prune-detail]
-export use resolve.nu [resolve-link-targets, report-collisions]
+export use resolve.nu [resolve-link-targets, report-collisions, winning-templates]
 
 # Read-only classification of a stale state.links entry: unlink | backup_dir_copy | rm_unchanged_copy |
 # backup_edited_copy | forget (record only, nothing on disk is touched)
@@ -26,10 +26,10 @@ def link-prune-detail [state: record, dest: string, entry: record]: nothing -> s
     "forget"
 }
 
-# Expand [save] targets with wildcard destinations into concrete files
+# Expand [save] targets with wildcard destinations into concrete files (template targets are literal)
 def expand-save-targets [save_targets: list]: nothing -> list {
     $save_targets | each { |s|
-        let matches = if (has-wildcard $s.dest) { glob ($s.dest | str replace --all '\' '/') } else { [$s.dest] }
+        let matches = if (($s.origin? | default "") != "template") and (has-wildcard $s.dest) { glob ($s.dest | str replace --all '\' '/') } else { [$s.dest] }
         $matches | each { |d| $s | merge { dest: $d } }
     } | flatten
 }
@@ -94,6 +94,41 @@ def retarget-or [ygg_home: string, dest: string, module_name: string, fallback: 
     }
 }
 
+# 3-way plan of a single file delivered by copy; a differing file ygg did not manage (or --force) is
+# backed up instead of overwritten
+def plan-file-copy [
+    state: record,
+    module_name: string,
+    src: string,
+    dest: string,
+    force: bool,
+    src_hash: any,
+    one_way: bool
+]: nothing -> record<op: string, detail: string, src_hash: string, dest_hash: string> {
+    let p = (plan-copy-sync $state $module_name $src $dest $force --src-hash $src_hash --one-way=$one_way)
+    let tracked = ($dest in ($state.copies | columns))
+    let differs = ($p.dest_hash != $p.src_hash)
+    if (($dest | path type) == "file") and $differs and ((not $tracked) or $force) {
+        { op: "BACKUP_REPLACE", detail: "copy", src_hash: $p.src_hash, dest_hash: $p.dest_hash }
+    } else {
+        { op: $p.op, detail: $p.detail, src_hash: $p.src_hash, dest_hash: $p.dest_hash }
+    }
+}
+
+# True when the template link at dest was moved to another artifact while the old one holds a host edit
+def edited-old-artifact [state: record, dest: string, src: string, new_hash: string]: nothing -> bool {
+    let rec = ($state.templates? | default {} | get -o $dest)
+    if ($rec == null) or (($rec.mode? | default "") != "link") {
+        return false
+    }
+    let old = ($rec.artifact? | default "")
+    if ($old == "") or ($old == $src) or (($old | path type) != "file") or (not (link-target-matches $dest $old)) {
+        return false
+    }
+    let current = (open --raw $old | into binary | hash sha256)
+    ($current != ($rec.output_hash? | default "")) and ($current != $new_hash)
+}
+
 # Build the operation plan (RFC-011). Only reads the filesystem and state.
 # Rows: PRUNE first (stale state.links / state.copies), then one row per resolved.targets entry
 # (same order), then one row per expanded [save] destination.
@@ -101,9 +136,11 @@ export def compute-link-ops [
     ygg_home: string,
     resolved: record,
     --force,
-    --sandbox: string = ""
+    --sandbox: string = "",
+    --state: record = {},
+    --artifacts: list<any> = []
 ]: nothing -> table<op: string, dest: string, src: string, module: string, key: string, detail: string, src_hash: string, dest_hash: string> {
-    let state = (load-state $ygg_home)
+    let state = if ($state | columns | is-empty) { load-state $ygg_home } else { $state }
     let is_windows = (fs-windows)
     let sep = if ($nu.os-info.family == "windows") { "\\" } else { "/" }
     let targets = ($resolved.targets? | default [])
@@ -140,12 +177,20 @@ export def compute-link-ops [
         | where { |o| $o.detail in ["unlink", "backup_dir_copy", "rm_unchanged_copy", "backup_edited_copy"] }
         | each { |o| (normalize-case $o.dest) + $sep })
 
+    let removed_dests = ($ops
+        | where { |o| $o.detail in ["unlink", "backup_dir_copy", "rm_unchanged_copy", "backup_edited_copy"] }
+        | each { |o| normalize-case $o.dest })
+
     # 2. Link targets
     for t in $targets {
         let dest = $t.dest
         let existing_type = (($state.links | get -o $dest).type? | default "")
         let ptype: any = ($dest | path type)
         let under_prune = ($prune_prefixes | any { |p| (normalize-case $dest) | str starts-with $p })
+        let is_template = (($t.origin? | default "") == "template")
+        # Templates: the source hash is the rendered output in memory, the file on disk may be stale
+        let art = if $is_template { $artifacts | where { |a| $a.artifact == $t.src } | get -o 0 } else { null }
+        let edited = (($art.action? | default "") == "conflict")
         let r = if $under_prune {
             # Parent link is pruned first: the path will not exist when this target is created
             if $is_windows and not $t.is_dir { { op: "COPY", detail: "seeded_host" } } else { { op: "LINK", detail: "" } }
@@ -157,17 +202,18 @@ export def compute-link-ops [
             } else if ($ptype == "dir") {
                 { op: "BACKUP_REPLACE", detail: "copy" }
             } else {
-                let tracked = ($dest in ($state.copies | columns))
-                let p = (plan-copy-sync $state $t.module $t.src $dest $force)
-                let differs = ($p.dest_hash != $p.src_hash)
-                if ($ptype == "file") and $differs and ((not $tracked) or $force) {
-                    { op: "BACKUP_REPLACE", detail: "copy", src_hash: $p.src_hash, dest_hash: $p.dest_hash }
-                } else {
-                    { op: $p.op, detail: $p.detail, src_hash: $p.src_hash, dest_hash: $p.dest_hash }
-                }
+                plan-file-copy $state $t.module $t.src $dest $force $art.output_hash? $is_template
+            }
+        } else if $is_template and (link-target-matches $dest $t.src) {
+            match ($art.action? | default "ok") {
+                "conflict" => { { op: "CONFLICT", detail: "target_modified" } }
+                "write" | "backup_write" => { { op: "RENDER", detail: "" } }
+                _ => { { op: "OK", detail: "" } }
             }
         } else if (link-target-matches $dest $t.src) and ($dest | path exists) {
             { op: "OK", detail: "" }
+        } else if $is_template and (not $force) and (edited-old-artifact $state $dest $t.src ($art.output_hash? | default "")) {
+            { op: "CONFLICT", detail: "target_modified" }
         } else if (is-link-or-junction $dest) {
             retarget-or $ygg_home $dest $t.module { op: "RELINK", detail: "" }
         } else if ($ptype != null) {
@@ -175,14 +221,31 @@ export def compute-link-ops [
         } else {
             { op: "LINK", detail: "" }
         }
+        # A new link to an artifact holding a host edit: apply keeps the old state record
+        let detail = if $edited { "target_modified" } else { $r.detail }
         $ops = ($ops | append {
-            op: $r.op, dest: $dest, src: $t.src, module: $t.module, key: $t.key, detail: $r.detail,
+            op: $r.op, dest: $dest, src: $t.src, module: $t.module, key: $t.key, detail: $detail,
             src_hash: ($r.src_hash? | default ""), dest_hash: ($r.dest_hash? | default "")
         })
     }
 
-    # 3. [save] targets
+    # 3. [save] targets and copy-mode templates
     for s in $save_rows {
+        if (($s.origin? | default "") == "template") {
+            let art = ($artifacts | where { |a| $a.artifact == $s.src } | get -o 0)
+            let norm = (normalize-case $s.dest)
+            # a link or directory in the way is never written through
+            let gone = (($norm in $removed_dests) or ($prune_prefixes | any { |p| $norm | str starts-with $p }))
+            let r = if $gone {
+                { op: "COPY", detail: "seeded_host", src_hash: ($art.output_hash? | default ""), dest_hash: "" }
+            } else if (is-link-or-junction $s.dest) or (($s.dest | path type) == "dir") {
+                { op: "BACKUP_REPLACE", detail: "copy", src_hash: ($art.output_hash? | default ""), dest_hash: "" }
+            } else {
+                plan-file-copy $state $s.module $s.src $s.dest $force $art.output_hash? true
+            }
+            $ops = ($ops | append { op: $r.op, dest: $s.dest, src: $s.src, module: $s.module, key: $s.key, detail: $r.detail, src_hash: $r.src_hash, dest_hash: $r.dest_hash })
+            continue
+        }
         let p = (plan-copy-sync $state $s.module $s.src $s.dest $force)
         $ops = ($ops | append { op: $p.op, dest: $s.dest, src: $s.src, module: $s.module, key: $s.key, detail: $p.detail, src_hash: $p.src_hash, dest_hash: $p.dest_hash })
     }
@@ -342,6 +405,16 @@ export def preflight-check [
             key: $n.key,
             reason: "nesting_conflict",
             detail: $"Shared directory ownership conflict: '($n.child_dest)' is inside directory link '($n.parent_dest)' \(($n.parent_module? | default ''): ($n.parent_key? | default '')\)"
+        })
+    }
+
+    # 2b. Two kinds of resources of one module on one target
+    for c in ($resolved.resource_conflicts? | default []) {
+        $problems = ($problems | append {
+            module: $c.module,
+            key: ($c.keys | str join ", "),
+            reason: "target_conflict",
+            detail: $"'($c.dest)' is claimed by several resources of module '($c.module)' \(($c.keys | str join ', ')\); keep only one of them"
         })
     }
 
