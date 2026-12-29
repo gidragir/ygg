@@ -152,7 +152,7 @@ def create-release-tag [root: string, tag: string] {
 
 const YGG_PKG_NAME = "ygg-cli"
 const YGG_REPO = "gidragir/ygg"
-const YGG_MIN_NU = "0.116"
+const YGG_MIN_NU = "0.118.0"
 const YGG_PKG_DESC = "Fast, declarative, multi-module dotfiles and configuration manager powered by Nushell"
 
 def validate-sha256 [raw: string, label: string]: nothing -> string {

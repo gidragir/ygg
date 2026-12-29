@@ -1,6 +1,7 @@
 # src/mod.nu
 # Yggdrasil configuration manager — Public API module
 
+export use types.nu *
 export use state.nu *
 export use manifest.nu *
 export use link.nu *
