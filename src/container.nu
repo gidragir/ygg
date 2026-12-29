@@ -25,9 +25,9 @@ export def normalize-project-name [raw: string]: nothing -> string {
 
 # Absolute path of `<stem>.override.<ext>` next to the compose file, or "" if absent
 export def find-override-file [file: string]: nothing -> string {
-    let p = ($file | path parse)
-    let ext = if ($p.extension | is-empty) { "" } else { $".($p.extension)" }
-    let cand = ($p.parent | path join $"($p.stem).override($ext)")
+    let { parent: $parent, stem: $stem, extension: $extension } = ($file | path parse)
+    let ext = if ($extension | is-empty) { "" } else { $".($extension)" }
+    let cand = ($parent | path join $"($stem).override($ext)")
     if ($cand | path type) == "file" { $cand } else { "" }
 }
 
@@ -150,13 +150,13 @@ def probe-runtime [rt: string]: nothing -> record<runtime: string, status: strin
     if (which $rt | is-empty) {
         return { runtime: $rt, status: "no_runtime", detail: $"($rt) not found in PATH" }
     }
-    let v = (run-with-timeout [$rt "compose" "version"] 30)
-    if $v.exit_code != 0 or not (compose-version-ok ($v.stdout + "\n" + $v.stderr)) {
+    let { exit_code: $v_code, stdout: $v_out, stderr: $v_err } = (run-with-timeout [$rt "compose" "version"] 30)
+    if $v_code != 0 or not (compose-version-ok ($v_out + "\n" + $v_err)) {
         return { runtime: $rt, status: "unsupported_provider", detail: "install the docker-compose v2 plugin" }
     }
-    let d = (run-with-timeout [$rt "compose" "ls" "--format" "json"] 30)
-    if $d.exit_code != 0 {
-        return { runtime: $rt, status: "daemon_down", detail: ($d.stderr | str trim) }
+    let { exit_code: $d_code, stderr: $d_err } = (run-with-timeout [$rt "compose" "ls" "--format" "json"] 30)
+    if $d_code != 0 {
+        return { runtime: $rt, status: "daemon_down", detail: ($d_err | str trim) }
     }
     { runtime: $rt, status: "ok", detail: "" }
 }

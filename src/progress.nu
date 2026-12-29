@@ -155,7 +155,8 @@ export def format-apply-summary [
     let k = ($warnings | length)
     let stdout = ("Applied " + ($mod_count | into string) + " module(s) with " + ($k | into string) + " warning(s).")
     let bullets = ($warnings | each { |w|
-        "  - " + $w.source + " '" + $w.item + "' (" + $w.module + "): " + $w.message
+        let { source: $source, item: $item, module: $module, message: $message } = $w
+        "  - " + $source + " '" + $item + "' (" + $module + "): " + $message
     } | str join "\n")
     let rollback = if ($added_module != "") {
         " · `ygg remove " + $added_module + "` to roll back"

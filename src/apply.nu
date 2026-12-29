@@ -1,6 +1,7 @@
 # src/apply.nu
 # Yggdrasil configuration manager — apply pipeline orchestration (RFC-011/012/020/043/059)
 
+use types.nu [ApplyPlanStatus]
 use state.nu *
 use manifest.nu *
 use link.nu *
@@ -64,8 +65,17 @@ export def format-apply-failures [prune_failed: list, pkg_failed: list, link_fai
     $errors
 }
 
-def plan-error-status [msg: string]: nothing -> record<exit_code: int, changes: int, unchanged: int, error: string> {
+def plan-error-status [msg: string]: nothing -> ApplyPlanStatus {
     { exit_code: 3, changes: 0, unchanged: 0, error: $msg }
+}
+
+def elapsed-ms [start: datetime]: nothing -> int {
+    (((date now) - $start) / 1ms | math round | into int)
+}
+
+def print-timing-report [phases: list<record<phase: string, ms: int>>, total_ms: int]: nothing -> nothing {
+    let parts = ($phases | each { |p| $"($p.phase)=($p.ms)ms" } | str join " ")
+    print -e $"[timing] ($parts) total=($total_ms)ms"
 }
 
 # Apply pipeline shared by `apply`, `diff` and `add` (--extra-modules: virtual modules, RFC-012)
@@ -85,8 +95,11 @@ export def apply-plan [
     --containers-enable: list<string> = [],
     --containers-disable: list<string> = [],
     --added-module: string = "",
-    --return-status
+    --return-status,
+    --timing
 ]: nothing -> any {
+    let t_total = (date now)
+    let timing_enabled = ($timing or (($env.YGG_TIMING? | default "") == "1"))
     assert-pkg-flags $pkg $skip_packages
     let effective_sandbox = if ($sandbox != "") {
         $sandbox
@@ -100,6 +113,7 @@ export def apply-plan [
         ensure-ygg-dirs $ygg_home
     }
 
+    let t_plan = (date now)
     let load_plan = { ||
         apply-container-overrides (resolve-effective-plan $ygg_home --extra-modules $extra_modules) $containers_enable $containers_disable
     }
@@ -116,6 +130,7 @@ export def apply-plan [
         return (plan-error-status $plan_load.err)
     }
     let plan = $plan_load.plan
+    let plan_ms = (elapsed-ms $t_plan)
     let docs_env = if ($nu.os-info.family == "windows") and ($effective_sandbox == "") and (($env.YGG_DOCUMENTS_DIR? | default "") == "") and (($plan | to json --raw) | str contains "$DOCUMENTS") {
         { YGG_DOCUMENTS_DIR: (resolve-documents-dir) }
     } else {
@@ -148,6 +163,7 @@ export def apply-plan [
     # 0. Pre-flight barrier (RFC-020): before package managers and before any link change.
     # Result is reused by apply-links (--resolved/--ops/--skip-preflight) so planning and hashing run once (ADR-04);
     # assumes package installation does not mutate existing link targets.
+    let t_preflight = (date now)
     let resolved = (resolve-link-targets $plan --sandbox=$effective_sandbox)
     let initial_ops = (compute-link-ops $ygg_home $resolved --force=$force --sandbox=$effective_sandbox)
     if not $dry_run { progress-step "preflight" "checking plan" }
@@ -176,6 +192,7 @@ export def apply-plan [
     } else {
         $initial_ops
     }
+    let preflight_ms = (elapsed-ms $t_preflight)
 
     let mod_count = ($plan_mods | length)
 
@@ -198,17 +215,22 @@ export def apply-plan [
     if $dry_run {
         # RFC-011: plan only, nothing on the host changes
         report-collisions $resolved
+        let t_pkg = (date now)
         mut pruned_cmds: list<string> = []
         if $prune_packages {
             let res = (prune-unused-packages $ygg_home $plan --dry-run --force-system-prune=$force_system_prune --pkg=$pkg --sandbox=$effective_sandbox)
             $pruned_cmds = $res.executed
         }
         let pkg_res = (install-packages $ygg_home $plan --dry-run --skip-packages=$skip_packages --pkg=$pkg --pkg-timeout=$pkg_timeout --refresh-packages=$effective_refresh_packages --sandbox=$effective_sandbox)
+        let packages_ms = (elapsed-ms $t_pkg)
+
+        let t_links = (date now)
         for o in $ops {
             if $all or ($o.op != "OK") {
                 print-op-line $o
             }
         }
+        let links_ms = (elapsed-ms $t_links)
         for cmd in $pruned_cmds {
             print ("  " + ("PRUNE" | fill --alignment left --width 15) + " " + $cmd)
         }
@@ -218,7 +240,11 @@ export def apply-plan [
         for mgr in $pkg_res.skipped {
             print ("  " + ("PKG" | fill --alignment left --width 15) + " " + $mgr + " SKIP (cached)")
         }
+        let t_env = (date now)
         compile-environment $ygg_home $plan --dry-run --force=$force --sandbox=$effective_sandbox | ignore
+        let env_ms = (elapsed-ms $t_env)
+
+        let t_setup = (date now)
         mut setup_count = 0
         for mod_entry in $plan_mods {
             let mod_dir = ($mod_entry.dir? | default ($ygg_home | path join "modules" ($mod_entry.name? | default "")))
@@ -238,15 +264,38 @@ export def apply-plan [
         for h in $hooks {
             print ("  " + ("HOOK" | fill --alignment left --width 15) + " " + $h.cmd + "  (" + $h.module + ": " + ($h.keys | str join ", ") + ")")
         }
+        let setup_ms = (elapsed-ms $t_setup)
+
+        let t_svc = (date now)
         let svc_res = (run-service-actions $ygg_home $plan $ops --dry-run --force=$force --sandbox=$effective_sandbox)
+        let services_ms = (elapsed-ms $t_svc)
+
+        let t_ctr = (date now)
         let ctr_res = (run-container-step $ygg_home $plan --dry-run --force-up $containers_enable --sandbox=$effective_sandbox)
         for r in $ctr_res.results {
             let tail = $"  \(($r.module): ($r.reason)\)"
             print ("  " + ("CONTAINER" | fill --alignment left --width 15) + " " + $r.action + " " + $r.project + $tail)
         }
+        let containers_ms = (elapsed-ms $t_ctr)
+
+        let t_fin = (date now)
         let changes = (($ops | where op != "OK" | length) + ($pkg_res.executed | length) + ($pruned_cmds | length) + $setup_count + ($hooks | length) + ($svc_res | length) + ($ctr_res.results | length))
         let unchanged = ($ops | where op == "OK" | length)
         print $"Plan: ($changes) change\(s\), ($unchanged) unchanged across ($mod_count) module\(s\). No changes made."
+        let finalize_ms = (elapsed-ms $t_fin)
+        if $timing_enabled {
+            print-timing-report [
+                { phase: "plan", ms: $plan_ms }
+                { phase: "preflight", ms: $preflight_ms }
+                { phase: "packages", ms: $packages_ms }
+                { phase: "links", ms: $links_ms }
+                { phase: "env", ms: $env_ms }
+                { phase: "setup", ms: $setup_ms }
+                { phase: "services", ms: $services_ms }
+                { phase: "containers", ms: $containers_ms }
+                { phase: "finalize", ms: $finalize_ms }
+            ] (elapsed-ms $t_total)
+        }
         if $return_status {
             return { exit_code: (if $changes > 0 { 2 } else { 0 }), changes: $changes, unchanged: $unchanged, error: "" }
         }
@@ -266,6 +315,7 @@ export def apply-plan [
 
         try {
         # 1. Prune unused packages if requested (RFC-030 / RFC-043)
+        let t_pkg = (date now)
         record-journal-step $ygg_home "prune_packages" "IN_PROGRESS"
         let prune_res = if $prune_packages {
             prune-unused-packages $ygg_home $plan --force-system-prune=$force_system_prune --pkg=$pkg --sandbox=$effective_sandbox
@@ -286,8 +336,10 @@ export def apply-plan [
         } else {
             record-journal-step $ygg_home "packages" "COMMITTED"
         }
+        let packages_ms = (elapsed-ms $t_pkg)
 
         # 3. Deploy links and file copies (PRUNE first; per-link failures are collected)
+        let t_links = (date now)
         record-journal-step $ygg_home "links" "IN_PROGRESS"
         progress-step "links" "applying symlinks and copies"
         let link_res = (apply-links $ygg_home $plan --force=$force --sandbox=$effective_sandbox --resolved $resolved --ops $ops --skip-preflight)
@@ -296,8 +348,10 @@ export def apply-plan [
         } else {
             record-journal-step $ygg_home "links" "COMMITTED"
         }
+        let links_ms = (elapsed-ms $t_links)
 
         # 4. Compile shell environments and aliases
+        let t_env = (date now)
         record-journal-step $ygg_home "env" "IN_PROGRESS"
         let env_res = (try {
             compile-environment $ygg_home $plan --force=$force --sandbox=$effective_sandbox | ignore
@@ -311,8 +365,10 @@ export def apply-plan [
             error make { msg: ([$err_msg] | append $prior | str join "; ") }
         }
         record-journal-step $ygg_home "env" "COMMITTED"
+        let env_ms = (elapsed-ms $t_env)
 
         # 5. Run module procedural setup scripts
+        let t_setup = (date now)
         record-journal-step $ygg_home "setup" "IN_PROGRESS"
         let setup_res = (try {
             for mod_entry in $plan_mods {
@@ -352,8 +408,10 @@ export def apply-plan [
 
         # on_change hooks of links (RFC-015): last step; a failing hook only warns
         let hooks = (run-link-hooks $ygg_home $ok_targets $ok_ops --force=$force --sandbox=$effective_sandbox --modules=$plan_mods)
+        let setup_ms = (elapsed-ms $t_setup)
 
         # 6. Declarative services management (RFC-037 / RFC-043)
+        let t_svc = (date now)
         record-journal-step $ygg_home "services" "IN_PROGRESS"
         let svc_res = (run-service-actions $ygg_home $plan $ok_ops --force=$force --sandbox=$effective_sandbox)
         let svc_failed = ($svc_res | where status == "failed")
@@ -362,8 +420,10 @@ export def apply-plan [
         } else {
             record-journal-step $ygg_home "services" "COMMITTED"
         }
+        let services_ms = (elapsed-ms $t_svc)
 
         # 6b. Module containers (RFC-059)
+        let t_ctr = (date now)
         record-journal-step $ygg_home "containers" "IN_PROGRESS"
         let ctr_strict = (($containers_enable | is-not-empty) or ($containers_disable | is-not-empty))
         let ctr_res = (run-container-step $ygg_home $plan --force-up $containers_enable --strict=$ctr_strict --sandbox=$effective_sandbox)
@@ -373,6 +433,7 @@ export def apply-plan [
         } else {
             record-journal-step $ygg_home "containers" "COMMITTED"
         }
+        let containers_ms = (elapsed-ms $t_ctr)
 
         print-link-failures $link_res.failed
 
@@ -382,6 +443,7 @@ export def apply-plan [
         }
 
         # 7. Finalize (RFC-043)
+        let t_fin = (date now)
         progress-step "finalize" "finalizing state"
         record-journal-step $ygg_home "finalize" "IN_PROGRESS"
         # Rotate old backups and garbage collect orphaned hashes (RFC-028)
@@ -400,6 +462,7 @@ export def apply-plan [
 
         # Commit WAL transaction on clean completion (RFC-043)
         commit-journal-transaction $ygg_home
+        let finalize_ms = (elapsed-ms $t_fin)
 
         progress-clear-line
         let all_warnings = ((hook-warnings $hooks) | append ($pkg_res.warnings? | default []))
@@ -409,6 +472,19 @@ export def apply-plan [
             print -e $summary.stderr
         }
         print-backup-summary $ygg_home $run_backup_id
+        if $timing_enabled {
+            print-timing-report [
+                { phase: "plan", ms: $plan_ms }
+                { phase: "preflight", ms: $preflight_ms }
+                { phase: "packages", ms: $packages_ms }
+                { phase: "links", ms: $links_ms }
+                { phase: "env", ms: $env_ms }
+                { phase: "setup", ms: $setup_ms }
+                { phase: "services", ms: $services_ms }
+                { phase: "containers", ms: $containers_ms }
+                { phase: "finalize", ms: $finalize_ms }
+            ] (elapsed-ms $t_total)
+        }
     } catch { |e|
         progress-clear-line
         fail-journal-transaction $ygg_home ($e.msg? | default ($e | to text))

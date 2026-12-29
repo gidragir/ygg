@@ -279,9 +279,9 @@ def run-init-steps [
             print $"Git repository already exists at ($mod_dir)"
             false
         } else {
-            let r = (^git -C $mod_dir init | complete)
-            if $r.exit_code != 0 {
-                let detail = ([$r.stderr, $r.stdout] | each { |s| $s | str trim } | where { |s| $s != "" } | str join " ")
+            let { exit_code: $code, stderr: $err, stdout: $out } = (^git -C $mod_dir init | complete)
+            if $code != 0 {
+                let detail = ([$err, $out] | each { |s| $s | str trim } | where { |s| $s != "" } | str join " ")
                 error make { msg: $"git init failed in '($mod_dir)': ($detail)" }
             }
             print $"Initialized git repository in ($mod_dir)"

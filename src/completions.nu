@@ -203,8 +203,9 @@ export def complete-entries [kind: string, ygg_home: string]: nothing -> list<re
 
 # Every spelling of a flag: [-s, --long] (short first when present)
 export def flag-spellings [f: record]: nothing -> list<string> {
-    let long = ("--" + $f.long)
-    if ($f.short != "") { [("-" + $f.short), $long] } else { [$long] }
+    let { long: $long_name, short: $short_name } = $f
+    let long = ("--" + $long_name)
+    if ($short_name != "") { [("-" + $short_name), $long] } else { [$long] }
 }
 
 export def generate-completions-nu []: nothing -> string {

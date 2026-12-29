@@ -1,11 +1,12 @@
 # src/engine.nu
 # The ygg engine checkout itself: version, release channels and self-update
 
+use types.nu [YGG_SRC_DIR]
 use progress.nu [progress-step]
 
 const SEMVER_RE = '^v?(?<major>0|[1-9][0-9]*)\.(?<minor>0|[1-9][0-9]*)\.(?<patch>0|[1-9][0-9]*)(?:-(?<pre>(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$'
 const CHANNELS = ["stable", "main"]
-const ENGINE_YGG_BIN = (path self | path dirname | path join ".." "bin" "ygg.nu")
+const ENGINE_YGG_BIN = ($YGG_SRC_DIR | path join ".." "bin" "ygg.nu")
 
 # Parse a SemVer 2.0.0 string (optional leading `v` and build metadata `+...`).
 # Uses ASCII [0-9] and guards int conversion against i64 overflow.
@@ -15,16 +16,17 @@ export def parse-semver [v: string]: nothing -> record<valid: bool, raw: string,
     if ($m | is-empty) {
         return { valid: false, raw: $raw, major: 0, minor: 0, patch: 0, prerelease: "" }
     }
+    let { major: $major, minor: $minor, patch: $patch } = ($m | first)
     let row = ($m | first)
-    if ([$row.major, $row.minor, $row.patch] | any { |s| ($s | str length) > 18 }) {
+    if ([$major, $minor, $patch] | any { |s| ($s | str length) > 18 }) {
         return { valid: false, raw: $raw, major: 0, minor: 0, patch: 0, prerelease: "" }
     }
     let nums = (try {
         {
             ok: true,
-            major: ($row.major | into int),
-            minor: ($row.minor | into int),
-            patch: ($row.patch | into int)
+            major: ($major | into int),
+            minor: ($minor | into int),
+            patch: ($patch | into int)
         }
     } catch {
         { ok: false, major: 0, minor: 0, patch: 0 }

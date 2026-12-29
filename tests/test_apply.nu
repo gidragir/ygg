@@ -61,3 +61,26 @@ os = ["linux", "windows", "macos", "cachyos"]
         }
     }
 }
+
+export def test_apply_plan_accepts_timing_flag [] {
+    with-temp-ygg { |home|
+        let sb = ($home | path join "sb")
+        let mod_dir = ($home | path join "modules" "demo")
+        mkdir $mod_dir $sb
+        'name = "demo"
+os = ["linux", "windows", "macos", "cachyos"]
+[links]
+"hello.conf" = "~/.config/hello.conf"
+' | save -f ($mod_dir | path join "ygg.toml")
+        "hello = 1\n" | save -f ($mod_dir | path join "hello.conf")
+        "[[modules]]\nname = \"demo\"\n" | save -f ($home | path join "host.toml")
+
+        let dest = ($sb | path join ".config" "hello.conf")
+        let host_os_ovr = if ($nu.os-info.family == "windows") { "windows" } else { "cachyos" }
+        with-env { YGG_HOME: $home, YGG_SANDBOX: $sb, YGG_HOST_OS_OVERRIDE: $host_os_ovr, YGG_MOCK_PKG_LOG: ($home | path join "pkg.log") } {
+            apply-plan --dry-run --timing --sandbox $sb
+            assert equal ($dest | path type) null "dry-run --timing must not create link"
+            assert equal ($home | path join ".state" | path type) null "dry-run --timing must not create .state"
+        }
+    }
+}

@@ -692,9 +692,7 @@ export def resolve-effective-plan [
 
     for item in $sorted_modules {
         $mod_rank = $mod_rank + 1
-        let mod_entry = $item.mod_entry
-        let mod_name = $item.name
-        let mod_dir = $item.mod_dir
+        let { mod_entry: $mod_entry, name: $mod_name, mod_dir: $mod_dir } = $item
         mut manifest = $item.manifest
 
         # OS Guard check
