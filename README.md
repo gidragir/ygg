@@ -27,29 +27,66 @@ Traditional dotfile managers either rely on complex templating engines (`.tmpl`,
 
 ## ⚡ Quick Start & Installation
 
-### Unix / Linux / macOS
-```bash
-curl -fsSL https://raw.githubusercontent.com/gidragir/ygg/main/scripts/install.sh | bash
-```
+Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid collisions with Yggdrasil Network), while the installed CLI command remains **`ygg`**. All package managers pull in Nushell (`nu >= 0.116`) as a dependency.
+
+### Linux
+
+* **AUR (Arch / CachyOS):**
+  ```bash
+  paru -S ygg-cli   # or yay -S ygg-cli
+  ```
+* **mise:**
+  ```bash
+  mise use -g "nushell@>=0.116" "github:gidragir/ygg"
+  ```
+* **Bootstrap script (SHA256-verified release archive):**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/gidragir/ygg/main/scripts/install.sh | bash
+  ```
+
+### macOS
+
+* **Homebrew tap:**
+  ```bash
+  brew install gidragir/tap/ygg-cli
+  ```
+* **mise:**
+  ```bash
+  mise use -g "nushell@>=0.116" "github:gidragir/ygg"
+  ```
+* **Bootstrap script (SHA256-verified release archive):**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/gidragir/ygg/main/scripts/install.sh | bash
+  ```
 
 ### Windows 11 / Server (Non-Admin PowerShell)
-```powershell
-irm https://raw.githubusercontent.com/gidragir/ygg/main/scripts/install.ps1 | iex
-```
 
-The bootstrapper automatically installs [mise](https://mise.jdx.dev) (user-space), Nushell (`nu`), clones the engine to `~/.ygg/.engine`, and sets up the `ygg` shim in `~/.local/bin`.
+* **Scoop bucket:**
+  ```powershell
+  scoop bucket add gidragir https://github.com/gidragir/scoop-bucket
+  scoop install ygg-cli
+  ```
+* **mise:**
+  ```powershell
+  mise use -g "nushell@>=0.116" "github:gidragir/ygg"
+  ```
+* **Bootstrap script (SHA256-verified release archive):**
+  ```powershell
+  irm https://raw.githubusercontent.com/gidragir/ygg/main/scripts/install.ps1 | iex
+  ```
 
-By default the engine is checked out at the latest stable release tag (`v<semver>`, pre-releases excluded). To follow the development branch instead, set `YGG_CHANNEL=main` before running the bootstrapper (`$env:YGG_CHANNEL = "main"` in PowerShell). Re-running the bootstrapper updates an existing engine unless it has uncommitted changes.
+For the bootstrap scripts (`install.sh` / `install.ps1`), the default `YGG_CHANNEL=stable` downloads the latest stable release archive (`ygg-v<semver>.tar.gz` / `.zip`) and verifies its SHA256 digest against `checksums.txt` before installing to `~/.ygg/.engine` and setting up the `ygg` shim in `~/.local/bin`. Pin a specific release with `YGG_VERSION=v0.4.0`. To follow the development branch via `git clone` instead, set `YGG_CHANNEL=main` (`$env:YGG_CHANNEL = "main"` in PowerShell).
 
 ### Updating
 
-```bash
-ygg self-update --check        # is a newer release published? (read-only)
-ygg self-update                # move the engine to the latest stable release
-ygg self-update --channel main # follow the tip of main
-```
-
-`self-update` refuses an engine checkout with uncommitted changes and never rewrites local history (`main` is fast-forwarded only).
+* **Package managers:** upgrade via the manager (`paru -Syu`, `brew upgrade ygg-cli`, `scoop update ygg-cli`, or `mise upgrade "github:gidragir/ygg"`).
+* **Git checkout (`YGG_CHANNEL=main`):**
+  ```bash
+  ygg self-update --check        # is a newer release published? (read-only)
+  ygg self-update                # move the engine to the latest stable release
+  ygg self-update --channel main # follow the tip of main
+  ```
+  `self-update` refuses an engine checkout with uncommitted changes and never rewrites local history (`main` is fast-forwarded only).
 
 ---
 
@@ -401,7 +438,9 @@ git push --atomic origin main v0.4.0
 
 If `main` only accepts pull requests, run `mise run release` on a branch, merge the PR, then run `mise run release-tag` on the updated `main` and push the tag.
 
-The `Release` workflow (`.github/workflows/release.yml`) checks that the tag is `v<semver>`, matches `YGG_VERSION` and points to a commit on `main` (`scripts/release.nu`), runs the full test matrix on Linux, Windows and macOS, and then publishes a GitHub Release with generated notes. A tag with a pre-release suffix (`v1.0.0-rc.1`) is published as a pre-release.
+The `Release` workflow (`.github/workflows/release.yml`) checks that the tag is `v<semver>`, matches `YGG_VERSION` and points to a commit on `main` (`scripts/release.nu`), runs the full test matrix on Linux, Windows and macOS, builds deterministic `ygg-v<ver>.tar.gz` and `ygg-v<ver>.zip` archives with `checksums.txt` (SHA256), generates `ygg-cli` descriptors (`ygg-cli.rb`, `ygg-cli.json`, `PKGBUILD`, `.SRCINFO`) via `nu scripts/release.nu package`, and attaches everything to the GitHub Release. A tag with a pre-release suffix (`v1.0.0-rc.1`) is published as a pre-release.
+
+For non-prerelease tags, `release.yml` also pushes descriptors automatically when the corresponding repository variables/secrets are configured: `HOMEBREW_TAP_REPO` + `HOMEBREW_TAP_TOKEN`, `SCOOP_BUCKET_REPO` + `SCOOP_BUCKET_TOKEN`, and `AUR_SSH_KEY` (with optional `AUR_GIT_NAME` / `AUR_GIT_EMAIL`). See [packaging/mise/README.md](packaging/mise/README.md) for `mise` setup.
 
 ---
 

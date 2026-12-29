@@ -16,5 +16,6 @@
 | Диагностика сбоев пакетов и `running` shell (RFC-064) | [2026-11-18-pkg-failure-diagnostics-and-running-shell-design](specs/2026-11-18-pkg-failure-diagnostics-and-running-shell-design.md) | [диагностика пакетов](superpowers/plans/2026-11-18-pkg-failure-diagnostics-and-running-shell.md) |
 | Скаффолдинг AI-скиллов в `ygg init --ai-skills` | [2026-12-26-ygg-init-ai-skills-design](superpowers/specs/2026-12-26-ygg-init-ai-skills-design.md) | [init --ai-skills](superpowers/plans/2026-12-26-ygg-init-ai-skills.md) |
 | Поля `version` / `min_ygg` и релиз `v0.4.0` | — | [version / min_ygg](superpowers/plans/2026-12-28-module-version-and-min-ygg.md) |
+| Дистрибуция пакетов (AUR, Homebrew, Scoop, mise) (#89) | — | [дистрибуция пакетов](superpowers/plans/2026-12-29-package-distribution.md) |
 
 Журнал изменений — [CHANGELOG.md](../CHANGELOG.md), собирается `mise run changelog` из коммитов.
