@@ -9,6 +9,10 @@
 * `with-temp-ygg` выставляет `YGG_SANDBOX` и `YGG_MOCK_PKG_LOG = ""`. При пустом `YGG_MOCK_PKG_LOG` функции `install-packages` и шаг контейнеров выходят сразу (защита песочницы). Любой юнит- или E2E-тест, который должен дойти до логики `install-packages` (включая `YGG_MOCK_ACTIVE_RUNTIME` или `YGG_MOCK_PKG_FAIL` в `ygg apply`), обязан явно задать `YGG_MOCK_PKG_LOG` внутри своего временного каталога.
 * Импорт в тестах (`use ... [...]`) работает только для `export def`. Приватные `def` нельзя вызвать из `tests/*.nu` напрямую — либо экспортируй хелпер, либо тестируй через публичную функцию.
 
+## Фильтрация тестов (`--filter`)
+
+`nu tests/run.nu --filter <подстрока>` фильтрует строго по **имени экспортируемой функции теста**, а не по имени файла. Например, `--filter test_release` не запустит `test_package_descriptor_renderers` из `tests/test_release.nu` — для него нужно явно указать `--filter test_package_descriptor_renderers`.
+
 ## Параллелизм (`par-each --threads 4`) и `$nu.temp-dir`
 
 `mktemp -t` использует `$nu.temp-dir`, который кешируется при старте `nu`. Не проверяй глобальный `$nu.temp-dir` на отсутствие `ygg-proc-*` — запускай тестируемую команду в дочернем `^nu` с `TMPDIR`/`TEMP`/`TMP`, указывающими на каталог `with-temp-ygg`:

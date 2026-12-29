@@ -106,3 +106,16 @@ export def apply-plan [ygg_home: string]: nothing -> record<applied: int, failed
 ```nushell
 ^rg -n "имя-функции" src/ bin/ tests/
 ```
+
+## 8. Строковые хелперы и литеральный `$` в `$"..."`
+
+* **`str uppercase` вместо `str upcase`:** с Nushell 0.114+ команда `str upcase` помечена как `nu::parser::deprecated`.
+* **Нет `str repeat`:** для тестовых констант (например, 64-символьных SHA256) используй литерал или `"" | fill -a left -c "a" -w 64`.
+* **Литеральный `$var` (например, Scoop `$version`):** внутри `$"..."` он трактуется как переменная Nushell. Собирай такие строки конкатенацией с одинарными кавычками:
+  ```nushell
+  # ❌ НЕПРАВИЛЬНО: ищет переменную $version в Nushell
+  $"https://example.com/v$version/app.zip"
+
+  # ✅ ПРАВИЛЬНО:
+  'https://example.com/v$version/app.zip'
+  ```
