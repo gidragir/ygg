@@ -2,7 +2,21 @@
 # Tests for scripts/release.nu: tag/version consistency checked by the release workflow
 
 use std/assert
-use ../scripts/release.nu [read-ygg-version, release-tag-error, is-prerelease, normalize-version, set-ygg-version, set-workflow-ygg-version, set-workflow-module-check-ref]
+use ../scripts/release.nu [
+    read-ygg-version
+    release-tag-error
+    is-prerelease
+    normalize-version
+    set-ygg-version
+    set-workflow-ygg-version
+    set-workflow-module-check-ref
+    render-checksums
+    render-homebrew-formula
+    render-scoop-manifest
+    render-aur-pkgbuild
+    render-aur-srcinfo
+    write-package-descriptors
+]
 use helpers.nu [with-temp-ygg]
 
 export def test_read_ygg_version_parses_const [] {
@@ -297,4 +311,97 @@ export def test_module_release_workflow_matrix_dedup_and_flags [] {
         assert ($scoped_txt | str contains "has-mise=true")
         assert ($scoped_txt | str contains "has-paru=true")
     }
+}
+
+# regression: #89
+export def test_package_descriptor_renderers [] {
+    let tar_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let zip_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    # Checksums format
+    let cs = (render-checksums [
+        { name: "ygg-v0.4.0.tar.gz", sha256: ($tar_sha | str uppercase) }
+        { name: "ygg-v0.4.0.zip", sha256: $zip_sha }
+    ])
+    assert ($cs | str contains $"($tar_sha)  ygg-v0.4.0.tar.gz")
+    assert ($cs | str contains $"($zip_sha)  ygg-v0.4.0.zip")
+
+    # Homebrew formula
+    let hb = (render-homebrew-formula "v0.4.0" $tar_sha)
+    assert ($hb | str contains "class YggCli < Formula")
+    assert ($hb | str contains "https://github.com/gidragir/ygg/releases/download/v0.4.0/ygg-v0.4.0.tar.gz")
+    assert ($hb | str contains $'sha256 "($tar_sha)"')
+    assert ($hb | str contains 'depends_on "nushell"')
+    assert ($hb | str contains 'bin.install_symlink libexec/"bin/ygg"')
+
+    # Scoop manifest (must parse as valid JSON and keep literal $version in autoupdate)
+    let sc_raw = (render-scoop-manifest "0.4.0" $zip_sha)
+    let sc = ($sc_raw | from json)
+    assert equal $sc.version "0.4.0"
+    assert equal $sc.depends "nu"
+    assert equal $sc.hash $zip_sha
+    assert equal $sc.bin 'bin\ygg.cmd'
+    assert equal $sc.extract_dir "ygg-0.4.0"
+    assert equal $sc.autoupdate.url "https://github.com/gidragir/ygg/releases/download/v$version/ygg-v$version.zip"
+    assert equal $sc.autoupdate.hash.url "https://github.com/gidragir/ygg/releases/download/v$version/checksums.txt"
+
+    # AUR PKGBUILD and .SRCINFO
+    let pb = (render-aur-pkgbuild "0.4.0" $tar_sha)
+    assert ($pb | str contains "pkgname=ygg-cli")
+    assert ($pb | str contains "pkgver=0.4.0")
+    assert ($pb | str contains "depends=('nushell>=0.116')")
+    assert ($pb | str contains $"sha256sums=\('($tar_sha)'\)")
+
+    let si = (render-aur-srcinfo "0.4.0" $tar_sha)
+    assert ($si | str contains "pkgbase = ygg-cli")
+    assert ($si | str contains "depends = nushell>=0.116")
+    assert ($si | str contains $"sha256sums = ($tar_sha)")
+
+    # Write descriptors and validate error handling
+    with-temp-ygg { |home|
+        let out_dir = ($home | path join "dist-pkg")
+        let written = (write-package-descriptors $out_dir "0.4.0" $tar_sha $zip_sha)
+        for p in [$written.homebrew $written.scoop $written.pkgbuild $written.srcinfo] {
+            assert (($p | path type) == "file") $"expected file ($p)"
+        }
+        let bad_sha = (try { write-package-descriptors $out_dir "0.4.0" "not-a-sha" $zip_sha; false } catch { true })
+        assert $bad_sha "invalid SHA256 must be rejected"
+        let bad_ver = (try { write-package-descriptors $out_dir "0.4" $tar_sha $zip_sha; false } catch { true })
+        assert $bad_ver "invalid semver must be rejected"
+    }
+}
+
+# regression: #89
+export def test_release_workflow_and_installers_checksum_guards [] {
+    let root = ($env.FILE_PWD | path join ".." | path expand)
+    let wf_raw = (open --raw ($root | path join ".github" "workflows" "release.yml"))
+    let wf = ($wf_raw | from yaml)
+
+    # verify job exposes version + prerelease
+    assert equal $wf.jobs.verify.outputs.version "${{ steps.check.outputs.version }}"
+    assert equal $wf.jobs.verify.outputs.prerelease "${{ steps.check.outputs.prerelease }}"
+
+    # publish job builds archives, checksums, and invokes release.nu package
+    let pub_steps = ($wf.jobs.publish.steps | to yaml)
+    assert ($pub_steps | str contains "git archive --format=tar.gz")
+    assert ($pub_steps | str contains "git archive --format=zip")
+    assert ($pub_steps | str contains "checksums.txt")
+    assert ($pub_steps | str contains "nu scripts/release.nu package")
+    assert ($pub_steps | str contains "ygg-cli.rb")
+    assert ($pub_steps | str contains "ygg-cli.json")
+    assert ($pub_steps | str contains "PKGBUILD")
+    assert ($pub_steps | str contains ".SRCINFO")
+
+    # Installers verify SHA256 for stable channel and preserve git clone for main
+    let sh_raw = (open --raw ($root | path join "scripts" "install.sh"))
+    assert ($sh_raw | str contains "checksums.txt")
+    assert ($sh_raw | str contains "sha256sum")
+    assert ($sh_raw | str contains "shasum -a 256")
+    assert ($sh_raw | str contains 'YGG_CHANNEL" = "main"')
+
+    let ps1_raw = (open --raw ($root | path join "scripts" "install.ps1"))
+    assert ($ps1_raw | str contains "checksums.txt")
+    assert ($ps1_raw | str contains "Get-FileHash")
+    assert ($ps1_raw | str contains "-Algorithm SHA256")
+    assert ($ps1_raw | str contains '$Channel -eq "main"')
 }

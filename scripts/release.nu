@@ -4,6 +4,8 @@
 #   nu scripts/release.nu prepare [version] [--dry-run]   bump YGG_VERSION, regenerate CHANGELOG.md, commit; tag on main
 #   nu scripts/release.nu tag                             tag main's HEAD with the version from YGG_VERSION
 #   nu scripts/release.nu verify <tag>                    CI check (writes `version`/`prerelease` to $GITHUB_OUTPUT)
+#   nu scripts/release.nu package <version> --tar-sha256 <hex> --zip-sha256 <hex> [--out-dir <dir>]
+#                                                         generate ygg-cli descriptors (Homebrew, Scoop, AUR)
 #
 # Local entry points: `mise run release [version] [--dry-run]` and `mise run release-tag`.
 
@@ -148,8 +150,196 @@ def create-release-tag [root: string, tag: string] {
     print "The Release workflow runs the test matrix and creates the GitHub Release."
 }
 
+const YGG_PKG_NAME = "ygg-cli"
+const YGG_REPO = "gidragir/ygg"
+const YGG_MIN_NU = "0.116"
+const YGG_PKG_DESC = "Fast, declarative, multi-module dotfiles and configuration manager powered by Nushell"
+
+def validate-sha256 [raw: string, label: string]: nothing -> string {
+    let h = ($raw | str trim | str lowercase)
+    if not ($h =~ '^[0-9a-f]{64}$') {
+        error make { msg: $"($label) must be a 64-character hex SHA256 digest \(got '($raw)'\)" }
+    }
+    $h
+}
+
+# Format SHA256 checksums in standard sha256sum format: `<hex>  <filename>`
+export def render-checksums [
+    entries: list<record<name: string, sha256: string>>
+]: nothing -> string {
+    let lines = ($entries | each { |e|
+        let h = (validate-sha256 $e.sha256 $e.name)
+        $"($h)  ($e.name)"
+    })
+    ($lines | str join "\n") + "\n"
+}
+
+# Render Homebrew formula (ygg-cli.rb)
+export def render-homebrew-formula [
+    version: string
+    tar_sha256: string
+]: nothing -> string {
+    let v = (normalize-version $version)
+    let sha = (validate-sha256 $tar_sha256 "tar_sha256")
+    let url = $"https://github.com/($YGG_REPO)/releases/download/v($v)/ygg-v($v).tar.gz"
+    [
+        "class YggCli < Formula"
+        $"  desc \"($YGG_PKG_DESC)\""
+        $"  homepage \"https://github.com/($YGG_REPO)\""
+        $"  url \"($url)\""
+        $"  sha256 \"($sha)\""
+        "  license \"MIT\""
+        ""
+        "  depends_on \"nushell\""
+        ""
+        "  def install"
+        "    libexec.install \"bin\", \"src\", \"LICENSE\", \"README.md\""
+        "    bin.install_symlink libexec/\"bin/ygg\""
+        "  end"
+        ""
+        "  def caveats"
+        "    <<~EOS"
+        $"      ygg-cli requires Nushell \(nu >= ($YGG_MIN_NU)\). Install/upgrade nushell with:"
+        "        brew install nushell"
+        "      Upgrade ygg-cli with:"
+        "        brew upgrade ygg-cli"
+        "    EOS"
+        "  end"
+        ""
+        "  test do"
+        $"    assert_match \"ygg ($v)\", shell_output\(\"#{bin}/ygg --version\"\)"
+        "  end"
+        "end"
+        ""
+    ] | str join "\n"
+}
+
+# Render Scoop manifest (ygg-cli.json)
+export def render-scoop-manifest [
+    version: string
+    zip_sha256: string
+]: nothing -> string {
+    let v = (normalize-version $version)
+    let sha = (validate-sha256 $zip_sha256 "zip_sha256")
+    let url = $"https://github.com/($YGG_REPO)/releases/download/v($v)/ygg-v($v).zip"
+    let manifest = {
+        version: $v
+        description: $YGG_PKG_DESC
+        homepage: $"https://github.com/($YGG_REPO)"
+        license: "MIT"
+        depends: "nu"
+        url: $url
+        hash: $sha
+        extract_dir: $"ygg-($v)"
+        bin: "bin\\ygg.cmd"
+        notes: $"Requires Nushell \(nu >= ($YGG_MIN_NU)\). Upgrade with: scoop update ($YGG_PKG_NAME)"
+        checkver: {
+            github: $"https://github.com/($YGG_REPO)"
+        }
+        autoupdate: {
+            url: ('https://github.com/' + $YGG_REPO + '/releases/download/v$version/ygg-v$version.zip')
+            extract_dir: 'ygg-$version'
+            hash: {
+                url: ('https://github.com/' + $YGG_REPO + '/releases/download/v$version/checksums.txt')
+            }
+        }
+    }
+    ($manifest | to json --indent 2) + "\n"
+}
+
+# Render AUR PKGBUILD for ygg-cli
+export def render-aur-pkgbuild [
+    version: string
+    tar_sha256: string
+]: nothing -> string {
+    let v = (normalize-version $version)
+    let sha = (validate-sha256 $tar_sha256 "tar_sha256")
+    [
+        $"pkgname=($YGG_PKG_NAME)"
+        $"pkgver=($v)"
+        "pkgrel=1"
+        $"pkgdesc=\"($YGG_PKG_DESC)\""
+        "arch=('any')"
+        $"url=\"https://github.com/($YGG_REPO)\""
+        "license=('MIT')"
+        $"depends=\('nushell>=($YGG_MIN_NU)'\)"
+        "source=(\"${pkgname}-${pkgver}.tar.gz::https://github.com/gidragir/ygg/releases/download/v${pkgver}/ygg-v${pkgver}.tar.gz\")"
+        $"sha256sums=\('($sha)'\)"
+        ""
+        "package() {"
+        "  cd \"${srcdir}/ygg-${pkgver}\""
+        "  install -d \"${pkgdir}/usr/lib/${pkgname}\" \"${pkgdir}/usr/bin\""
+        "  cp -r bin src \"${pkgdir}/usr/lib/${pkgname}/\""
+        "  chmod +x \"${pkgdir}/usr/lib/${pkgname}/bin/ygg\""
+        "  ln -s \"/usr/lib/${pkgname}/bin/ygg\" \"${pkgdir}/usr/bin/ygg\""
+        "  install -Dm644 LICENSE \"${pkgdir}/usr/share/licenses/${pkgname}/LICENSE\""
+        "  install -Dm644 README.md \"${pkgdir}/usr/share/doc/${pkgname}/README.md\""
+        "}"
+        ""
+    ] | str join "\n"
+}
+
+# Render AUR .SRCINFO matching render-aur-pkgbuild
+export def render-aur-srcinfo [
+    version: string
+    tar_sha256: string
+]: nothing -> string {
+    let v = (normalize-version $version)
+    let sha = (validate-sha256 $tar_sha256 "tar_sha256")
+    let url = $"https://github.com/($YGG_REPO)/releases/download/v($v)/ygg-v($v).tar.gz"
+    [
+        $"pkgbase = ($YGG_PKG_NAME)"
+        $"\tpkgdesc = ($YGG_PKG_DESC)"
+        $"\tpkgver = ($v)"
+        "\tpkgrel = 1"
+        $"\turl = https://github.com/($YGG_REPO)"
+        "\tarch = any"
+        "\tlicense = MIT"
+        $"\tdepends = nushell>=($YGG_MIN_NU)"
+        $"\tsource = ($YGG_PKG_NAME)-($v).tar.gz::($url)"
+        $"\tsha256sums = ($sha)"
+        ""
+        $"pkgname = ($YGG_PKG_NAME)"
+        ""
+    ] | str join "\n"
+}
+
+# Write Homebrew, Scoop, and AUR descriptors into `out_dir`
+export def write-package-descriptors [
+    out_dir: string
+    version: string
+    tar_sha256: string
+    zip_sha256: string
+]: nothing -> record<homebrew: string, scoop: string, pkgbuild: string, srcinfo: string> {
+    let v = (normalize-version $version)
+    let tar_sha = (validate-sha256 $tar_sha256 "tar_sha256")
+    let zip_sha = (validate-sha256 $zip_sha256 "zip_sha256")
+
+    let hb_dir = ($out_dir | path join "homebrew")
+    let sc_dir = ($out_dir | path join "scoop")
+    let aur_dir = ($out_dir | path join "aur")
+    mkdir $hb_dir $sc_dir $aur_dir
+
+    let hb_path = ($hb_dir | path join $"($YGG_PKG_NAME).rb")
+    let sc_path = ($sc_dir | path join $"($YGG_PKG_NAME).json")
+    let pb_path = ($aur_dir | path join "PKGBUILD")
+    let si_path = ($aur_dir | path join ".SRCINFO")
+
+    render-homebrew-formula $v $tar_sha | save --force $hb_path
+    render-scoop-manifest $v $zip_sha | save --force $sc_path
+    render-aur-pkgbuild $v $tar_sha | save --force $pb_path
+    render-aur-srcinfo $v $tar_sha | save --force $si_path
+
+    {
+        homebrew: $hb_path
+        scoop: $sc_path
+        pkgbuild: $pb_path
+        srcinfo: $si_path
+    }
+}
+
 def main [] {
-    print "Usage: nu scripts/release.nu (prepare [version] [--dry-run] | tag | verify <tag>)"
+    print "Usage: nu scripts/release.nu (prepare [version] [--dry-run] | tag | verify <tag> | package <version> --tar-sha256 <hex> --zip-sha256 <hex> [--out-dir <dir>])"
 }
 
 # Bump YGG_VERSION, regenerate CHANGELOG.md and commit; on main also create the tag
@@ -247,4 +437,19 @@ def "main verify" [tag: string] {
     if ($out != "") {
         $"version=($version)\nprerelease=($pre)\n" | save --append $out
     }
+}
+
+# CI: generate ygg-cli descriptors (Homebrew, Scoop, AUR) for a release version and SHA256 digests
+def "main package" [
+    version: string # Release version (e.g. 0.4.0 or v0.4.0)
+    --tar-sha256: string # SHA256 hex digest of ygg-v<version>.tar.gz
+    --zip-sha256: string # SHA256 hex digest of ygg-v<version>.zip
+    --out-dir: string = "packaging" # Output directory for generated descriptors
+] {
+    let written = (write-package-descriptors $out_dir $version $tar_sha256 $zip_sha256)
+    print $"Generated package descriptors for ($YGG_PKG_NAME) ($version):"
+    print $"  homebrew: ($written.homebrew)"
+    print $"  scoop:    ($written.scoop)"
+    print $"  pkgbuild: ($written.pkgbuild)"
+    print $"  srcinfo:  ($written.srcinfo)"
 }

@@ -18,6 +18,7 @@ jobs:
     name: Verify tag
     runs-on: ubuntu-latest
     outputs:
+      version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
       - name: Checkout repository
@@ -60,6 +61,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Setup Nushell
+        uses: hustcer/setup-nu@v3
+        with:
+          version: '0.116.1'
+
       # Release notes = this version's section of CHANGELOG.md (git-cliff, cliff.toml),
       # not --generate-notes, which only lists merged PRs and misses commits pushed to main
       - name: Generate release notes
@@ -70,18 +76,131 @@ jobs:
         env:
           OUTPUT: RELEASE_NOTES.md
 
-      - name: Create GitHub Release
+      - name: Build release archives, checksums, and package descriptors
+        id: artifacts
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          mkdir -p dist
+          TAR_FILE="dist/ygg-${TAG}.tar.gz"
+          ZIP_FILE="dist/ygg-${TAG}.zip"
+          git archive --format=tar.gz --prefix="ygg-${VERSION}/" -o "$TAR_FILE" HEAD
+          git archive --format=zip --prefix="ygg-${VERSION}/" -o "$ZIP_FILE" HEAD
+          TAR_SHA="$(sha256sum "$TAR_FILE" | awk '{print $1}')"
+          ZIP_SHA="$(sha256sum "$ZIP_FILE" | awk '{print $1}')"
+          printf '%s  ygg-%s.tar.gz\n%s  ygg-%s.zip\n' "$TAR_SHA" "$TAG" "$ZIP_SHA" "$TAG" > dist/checksums.txt
+          nu scripts/release.nu package "$VERSION" --tar-sha256 "$TAR_SHA" --zip-sha256 "$ZIP_SHA" --out-dir dist/packaging
+          echo "tar_sha=$TAR_SHA" >> "$GITHUB_OUTPUT"
+          echo "zip_sha=$ZIP_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
+          ASSETS=(
+            "dist/ygg-${TAG}.tar.gz"
+            "dist/ygg-${TAG}.zip"
+            "dist/checksums.txt"
+            "dist/packaging/homebrew/ygg-cli.rb"
+            "dist/packaging/scoop/ygg-cli.json"
+            "dist/packaging/aur/PKGBUILD"
+            "dist/packaging/aur/.SRCINFO"
+          )
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG already exists, nothing to do"
+            echo "Release $TAG already exists, ensuring assets are uploaded"
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
             exit 0
           fi
           flags=()
           if [ "$PRERELEASE" = "true" ]; then
             flags+=(--prerelease)
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file RELEASE_NOTES.md "${flags[@]}"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file RELEASE_NOTES.md "${flags[@]}" "${ASSETS[@]}"
+
+      - name: Publish Homebrew tap descriptor (optional)
+        if: needs.verify.outputs.prerelease != 'true'
+        env:
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$TAP_REPO" ] || [ -z "$TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_REPO/HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap push."
+            exit 0
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" "$tmp/tap"
+          mkdir -p "$tmp/tap/Formula"
+          cp dist/packaging/homebrew/ygg-cli.rb "$tmp/tap/Formula/ygg-cli.rb"
+          cd "$tmp/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
+            echo "Homebrew formula already up to date."
+            exit 0
+          fi
+          git add Formula/ygg-cli.rb
+          git commit -m "ygg-cli ${TAG}"
+          git push origin HEAD
+
+      - name: Publish Scoop bucket descriptor (optional)
+        if: needs.verify.outputs.prerelease != 'true'
+        env:
+          BUCKET_REPO: ${{ vars.SCOOP_BUCKET_REPO }}
+          BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$BUCKET_REPO" ] || [ -z "$BUCKET_TOKEN" ]; then
+            echo "SCOOP_BUCKET_REPO/SCOOP_BUCKET_TOKEN not configured; skipping Scoop bucket push."
+            exit 0
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          git clone --depth 1 "https://x-access-token:${BUCKET_TOKEN}@github.com/${BUCKET_REPO}.git" "$tmp/bucket"
+          mkdir -p "$tmp/bucket/bucket"
+          cp dist/packaging/scoop/ygg-cli.json "$tmp/bucket/bucket/ygg-cli.json"
+          cd "$tmp/bucket"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
+            echo "Scoop manifest already up to date."
+            exit 0
+          fi
+          git add bucket/ygg-cli.json
+          git commit -m "ygg-cli ${TAG}"
+          git push origin HEAD
+
+      - name: Publish AUR package descriptor (optional)
+        if: needs.verify.outputs.prerelease != 'true'
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          AUR_NAME: ${{ vars.AUR_GIT_NAME }}
+          AUR_EMAIL: ${{ vars.AUR_GIT_EMAIL }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$AUR_SSH_KEY" ]; then
+            echo "AUR_SSH_KEY not configured; skipping AUR push."
+            exit 0
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          install -m 600 /dev/null "$tmp/id_ed25519"
+          printf '%s\n' "$AUR_SSH_KEY" > "$tmp/id_ed25519"
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org > "$tmp/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $tmp/id_ed25519 -o UserKnownHostsFile=$tmp/known_hosts -o StrictHostKeyChecking=yes"
+          git clone --depth 1 "ssh://aur@aur.archlinux.org/ygg-cli.git" "$tmp/aur"
+          cp dist/packaging/aur/PKGBUILD dist/packaging/aur/.SRCINFO "$tmp/aur/"
+          cd "$tmp/aur"
+          git config user.name "${AUR_NAME:-github-actions[bot]}"
+          git config user.email "${AUR_EMAIL:-41898282+github-actions[bot]@users.noreply.github.com}"
+          if git diff --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
+            echo "AUR package already up to date."
+            exit 0
+          fi
+          git add PKGBUILD .SRCINFO
+          git commit -m "ygg-cli ${TAG}"
+          git push origin HEAD
