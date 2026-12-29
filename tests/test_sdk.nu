@@ -1414,3 +1414,16 @@ export def test_run_module_setup_dual_sdk_imports [] {
         assert equal (open --raw $marker_dir_import) "ok-dir"
     }
 }
+
+export def test_service_actions_quiet_dry_run [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let tests_dir = if ($env.FILE_PWD? != null) { $env.FILE_PWD } else if (($env.PWD | path join "tests") | path exists) { $env.PWD | path join "tests" } else { $env.PWD }
+        let src_dir = ($tests_dir | path join "../src" | path expand)
+        let script = $"use sdk.nu [run-service-actions]; let res = \(run-service-actions r#'($home)'# { services: { systemd-user: { enable: ['demo'] } } } [] --dry-run --quiet\); print \($res | get status | str join ','\)"
+        let res = (^$nu.current-exe -I $src_dir -c $script | complete)
+        assert equal $res.exit_code 0 $res.stderr
+        assert equal ($res.stdout | str trim) "dry_run"
+        assert equal ($res.stdout | str contains "SERVICE") false
+    }
+}

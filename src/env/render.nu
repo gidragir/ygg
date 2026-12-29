@@ -121,33 +121,8 @@ def sanitize-alias-body [name: string, raw: string]: nothing -> string {
     $body
 }
 
-# Compile environment variables, secrets, and aliases across active modules and hosts
-export def compile-environment [
-    ygg_home: string,
-    plan: record,
-    --dry-run,
-    --force,
-    --sandbox: string = ""
-]: nothing -> nothing {
-    let is_dry = if $dry_run { true } else { (($env.YGG_DRY_RUN? | default "false") == "true") }
-    let sb = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
-
-    # 0. Audit secrets against module templates (read-only, names only; also runs in dry-run)
-    let audit_secrets = ($ygg_home | path join "secrets.toml")
-    for mod_entry in ($plan.modules? | default []) {
-        let tmpl = ($mod_entry.dir | path join "secrets.example.toml")
-        if ($tmpl | path exists) {
-            let missing = (missing-secret-keys $tmpl $audit_secrets)
-            if not ($missing | is-empty) {
-                print -e $"[ygg] Warning: module '($mod_entry.name)' is missing secrets: ($missing | str join ', ')"
-            }
-        }
-    }
-
-    if $is_dry {
-        return
-    }
-
+# Unresolved compile inputs and their cache hash; read-only and never calls a secret provider.
+def environment-inputs [ygg_home: string, plan: record, sb: string]: nothing -> record {
     # 1. Load secrets from $ygg_home/secrets.toml (RFC-041)
     let sec_env = (load-secrets-env $ygg_home)
 
@@ -159,12 +134,8 @@ export def compile-environment [
     let plan_env = ($plan.env? | default {})
     let merged_aliases = ($plan.aliases? | default {})
 
-    # Validate and sanitize alias bodies once before writing any files so failures stay atomic
-    let sanitized_aliases = ($merged_aliases | transpose k v | reduce -f {} { |it, acc|
-        $acc | upsert $it.k (sanitize-alias-body $it.k ($it.v | into string))
-    })
-
     mut env_map = {}
+    mut external = false
     for row in ($plan_env | transpose k v) {
         if not (($row.v | describe) starts-with "record") and not (($row.v | describe) starts-with "table") {
             let lit_val = ($row.v | into string)
@@ -181,11 +152,12 @@ export def compile-environment [
             let raw_str = ($row.v | into string)
             let classified = (classify-secret-value $raw_str)
             if $materialize {
-                let resolved = (resolve-secret-value $raw_str)
+                # Keep the reference: compile-environment resolves it only after a cache miss
+                if $classified.kind != "literal" { $external = true }
                 $env_map = ($env_map | upsert $row.k {
                     key: $row.k,
-                    kind: "literal",
-                    value_or_argv: (resolve-env-value $resolved $sb)
+                    kind: "materialize",
+                    value_or_argv: $raw_str
                 })
             } else if $classified.kind == "literal" {
                 $env_map = ($env_map | upsert $row.k {
@@ -211,6 +183,114 @@ export def compile-environment [
 
     let host_os = (detect-host-os)
     let env_dir = ($ygg_home | path join ".state" "env")
+    let write_systemd_conf = ($host_os.os == "linux") or (($sb != "") and ($host_os.os != "macos"))
+    let conf_path = if $write_systemd_conf {
+        expand-target-path "~/.config/environment.d/99-ygg.conf" --sandbox $sb
+    } else {
+        ""
+    }
+
+    let expected_outputs = (
+        ["env.nu", "env.zsh", "env.ps1", "env.fish", "aliases.nu", "aliases.zsh", "aliases.fish", "aliases.ps1", "local.nu"]
+        | each { |f| $env_dir | path join $f }
+        | if $write_systemd_conf { append $conf_path } else { $in }
+    )
+
+    let env_hash = ({
+        items: ($items | sort-by key),
+        aliases: ($merged_aliases | transpose k v | sort-by k),
+        path: $path_entries,
+        host_os: $host_os.os,
+        sandbox: $sb,
+        materialize: $materialize
+    } | to json --raw | hash sha256)
+
+    {
+        items: $items,
+        aliases: $merged_aliases,
+        path_entries: $path_entries,
+        host_os: $host_os,
+        env_dir: $env_dir,
+        write_systemd_conf: $write_systemd_conf,
+        conf_path: $conf_path,
+        outputs: $expected_outputs,
+        hash: $env_hash,
+        external: $external
+    }
+}
+
+def environment-current [ygg_home: string, inputs: record]: nothing -> bool {
+    let stored_hash = ((load-state $ygg_home).hashes?.env? | default "")
+    ($stored_hash == $inputs.hash) and ($inputs.outputs | all { |p| $p | path exists })
+}
+
+# Cache status of the compiled environment (shared by compile-environment and the apply fast path).
+# `external`: materialize is on and at least one secret comes from an external provider.
+export def environment-status [
+    ygg_home: string,
+    plan: record,
+    --sandbox: string = ""
+]: nothing -> record<hash: string, current: bool, external: bool> {
+    let sb = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
+    let inputs = (environment-inputs $ygg_home $plan $sb)
+    { hash: $inputs.hash, current: (environment-current $ygg_home $inputs), external: $inputs.external }
+}
+
+# Compile environment variables, secrets, and aliases across active modules and hosts
+export def compile-environment [
+    ygg_home: string,
+    plan: record,
+    --dry-run,
+    --force,
+    --refresh-secrets,
+    --sandbox: string = ""
+]: nothing -> nothing {
+    let is_dry = if $dry_run { true } else { (($env.YGG_DRY_RUN? | default "false") == "true") }
+    let sb = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
+
+    # 0. Audit secrets against module templates (read-only, names only; also runs in dry-run)
+    let audit_secrets = ($ygg_home | path join "secrets.toml")
+    for mod_entry in ($plan.modules? | default []) {
+        let tmpl = ($mod_entry.dir | path join "secrets.example.toml")
+        if ($tmpl | path exists) {
+            let missing = (missing-secret-keys $tmpl $audit_secrets)
+            if not ($missing | is-empty) {
+                print -e $"[ygg] Warning: module '($mod_entry.name)' is missing secrets: ($missing | str join ', ')"
+            }
+        }
+    }
+
+    if $is_dry {
+        return
+    }
+
+    let inputs = (environment-inputs $ygg_home $plan $sb)
+    let merged_aliases = $inputs.aliases
+
+    # Validate and sanitize alias bodies once before writing any files so failures stay atomic
+    let sanitized_aliases = ($merged_aliases | transpose k v | reduce -f {} { |it, acc|
+        $acc | upsert $it.k (sanitize-alias-body $it.k ($it.v | into string))
+    })
+
+    # 2b. Check hash cache in state.hashes.env before resolving secrets, writing files or invoking OS subprocesses
+    let refresh = $refresh_secrets and $inputs.external
+    if (not $force) and (not $refresh) and (environment-current $ygg_home $inputs) {
+        return
+    }
+
+    let items = ($inputs.items | each { |it|
+        if $it.kind == "materialize" {
+            { key: $it.key, kind: "literal", value_or_argv: (resolve-env-value (resolve-secret-value $it.value_or_argv) $sb) }
+        } else {
+            $it
+        }
+    })
+    let path_entries = $inputs.path_entries
+    let host_os = $inputs.host_os
+    let env_hash = $inputs.hash
+    let write_systemd_conf = $inputs.write_systemd_conf
+    let conf_path = $inputs.conf_path
+    let env_dir = $inputs.env_dir
     let env_nu_path = ($env_dir | path join "env.nu")
     let env_zsh_path = ($env_dir | path join "env.zsh")
     let env_ps1_path = ($env_dir | path join "env.ps1")
@@ -220,43 +300,6 @@ export def compile-environment [
     let aliases_fish_path = ($env_dir | path join "aliases.fish")
     let aliases_ps1_path = ($env_dir | path join "aliases.ps1")
     let local_nu_path = ($env_dir | path join "local.nu")
-
-    let write_systemd_conf = ($host_os.os == "linux") or (($sb != "") and ($host_os.os != "macos"))
-    let conf_path = if $write_systemd_conf {
-        expand-target-path "~/.config/environment.d/99-ygg.conf" --sandbox $sb
-    } else {
-        ""
-    }
-
-    let expected_outputs = (
-        [
-            $env_nu_path,
-            $env_zsh_path,
-            $env_ps1_path,
-            $env_fish_path,
-            $aliases_nu_path,
-            $aliases_zsh_path,
-            $aliases_fish_path,
-            $aliases_ps1_path,
-            $local_nu_path
-        ]
-        | if $write_systemd_conf { append $conf_path } else { $in }
-    )
-
-    # 2b. Check hash cache in state.hashes.env before writing files or invoking OS subprocesses
-    let env_hash = ({
-        items: ($items | sort-by key),
-        aliases: ($merged_aliases | transpose k v | sort-by k),
-        path: $path_entries,
-        host_os: $host_os.os,
-        sandbox: $sb
-    } | to json --raw | hash sha256)
-
-    let cached_state = (load-state $ygg_home)
-    let stored_hash = ($cached_state.hashes?.env? | default "")
-    if (not $force) and ($stored_hash == $env_hash) and ($expected_outputs | all { |p| $p | path exists }) {
-        return
-    }
 
     # 3. Ensure target directory exists
     if not ($env_dir | path exists) {

@@ -851,3 +851,36 @@ export def test_env_cache_invalidated_on_plan_change [] {
         assert ((open --raw $env_nu) | str contains "v2")
     }
 }
+
+export def test_env_materialize_resolves_only_on_change [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let sb = ($home | path join "sb")
+        let m1 = ($home | path join "modules" "core")
+        mkdir $m1
+        "name = \"core\"\nos = [\"linux\", \"windows\", \"macos\"]" | save -f ($m1 | path join "ygg.toml")
+        "[[modules]]\nname = \"core\"\n\n[ygg.secrets]\nmaterialize = true\n" | save -f ($home | path join "host.toml")
+        "[env]\nK = \"op://v/i/f\"" | save -f ($home | path join "secrets.toml")
+        let bin = ($home | path join "mock-bin")
+        let log = ($home | path join "op-calls.log")
+        write-mock-cli $bin "op" $"echo called >> '($log)'; echo val" $"echo called>>\"($log)\"\r\necho val"
+        let count = { || if ($log | path exists) { open --raw $log | lines | length } else { 0 } }
+
+        with-env (prepend-path-env $bin) {
+            let plan = (resolve-effective-plan $home)
+            compile-environment $home $plan --sandbox $sb
+            compile-environment $home $plan --sandbox $sb
+            assert equal (do $count) 1
+            assert equal (environment-status $home $plan --sandbox $sb | select current external) { current: true, external: true }
+            assert equal (do $count) 1 "environment-status must not call the secret provider"
+
+            compile-environment $home $plan --sandbox $sb --refresh-secrets
+            assert equal (do $count) 2
+
+            "[env]\nK = \"op://v/i/other\"" | save -f ($home | path join "secrets.toml")
+            assert equal (environment-status $home $plan --sandbox $sb).current false
+            compile-environment $home $plan --sandbox $sb
+            assert equal (do $count) 3
+        }
+    }
+}

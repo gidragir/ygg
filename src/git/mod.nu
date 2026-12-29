@@ -29,5 +29,6 @@ export use lockfile.nu [
     list-lock-snapshots
     rollback-modules
     generate-ygg-lock
+    ygg-lock-current
     verify-ygg-lock
 ]

@@ -16,8 +16,8 @@ def sanitize-remote-url [url: string]: nothing -> string {
 }
 
 # Resolve HEAD commit SHA in pure Nu for normal branches and detached HEAD.
-# Falls back to `git -C $mod_dir rev-parse HEAD` for worktrees/submodules (.git file)
-# and packed-refs (loose ref absent).
+# Reads loose refs, then packed-refs; falls back to `git -C $mod_dir rev-parse HEAD`
+# for worktrees/submodules (.git file) and anything the files do not answer.
 def read-git-head [mod_dir: string]: nothing -> string {
     let git_entry = ($mod_dir | path join ".git")
     if (($git_entry | path type) == "dir") {
@@ -31,6 +31,16 @@ def read-git-head [mod_dir: string]: nothing -> string {
                     let sha = (try { open --raw $loose_ref | str trim } catch { "" })
                     if ($sha =~ '^[0-9a-fA-F]{40,64}$') {
                         return $sha
+                    }
+                } else {
+                    let packed = ($git_entry | path join "packed-refs")
+                    if (($packed | path type) == "file") {
+                        let hit = (try {
+                            open --raw $packed | lines | parse "{sha} {ref}" | where ref == $ref_rel | get -o 0.sha
+                        } catch { null })
+                        if ($hit != null) and ($hit =~ '^[0-9a-fA-F]{40,64}$') {
+                            return $hit
+                        }
                     }
                 }
             } else if ($head_raw =~ '^[0-9a-fA-F]{40,64}$') {
@@ -46,14 +56,9 @@ def read-git-head [mod_dir: string]: nothing -> string {
     $commit_res.stdout | str trim
 }
 
-# Build lock data record ({ version: 1, modules: [...] }) from plan or host.toml module entries
-def build-ygg-lock-data [
-    ygg_home: string,
-    modules: list<record>,
-    --existing: list<record> = []
-]: nothing -> record {
-    mut locked_mods = []
-
+# Git modules of a plan with their HEAD commits (the set recorded in ygg.lock)
+def git-module-heads [ygg_home: string, modules: list<record>]: nothing -> list<record> {
+    mut heads = []
     for mod in $modules {
         let mod_name = ($mod.name? | default "")
         if $mod_name == "" {
@@ -74,6 +79,23 @@ def build-ygg-lock-data [
         if ($commit == "") {
             continue
         }
+        $heads = ($heads | append { name: $mod_name, dir: $mod_dir, commit: $commit })
+    }
+    $heads
+}
+
+# Build lock data record ({ version: 1, modules: [...] }) from plan or host.toml module entries
+def build-ygg-lock-data [
+    ygg_home: string,
+    modules: list<record>,
+    --existing: list<record> = []
+]: nothing -> record {
+    mut locked_mods = []
+
+    for head in (git-module-heads $ygg_home $modules) {
+        let mod_name = $head.name
+        let mod_dir = $head.dir
+        let commit = $head.commit
 
         let remote_res = (^git -C $mod_dir remote get-url origin | complete)
         let source = if $remote_res.exit_code == 0 {
@@ -345,6 +367,26 @@ export def generate-ygg-lock [ygg_home: string, plan: record]: nothing -> record
     }
 
     $lock_data
+}
+
+# True when ygg.lock records exactly the plan's Git modules at their current HEADs.
+# Read-only; spawns git only where the .git files are not enough.
+export def ygg-lock-current [ygg_home: string, plan: record]: nothing -> bool {
+    let lock_file = ($ygg_home | path join "ygg.lock")
+    if (($lock_file | path type) != "file") {
+        return false
+    }
+    let locked = (try {
+        let parsed = (open --raw $lock_file | str replace --all "\r\n" "\n" | from toml)
+        $parsed.modules? | default ($parsed.module? | default [])
+        | each { |m| $"($m.name)@($m.commit)" }
+        | sort
+    } catch { null })
+    if $locked == null {
+        return false
+    }
+    let current = (git-module-heads $ygg_home ($plan.modules? | default []) | each { |m| $"($m.name)@($m.commit)" } | sort)
+    $current == $locked
 }
 
 # Verify that all Git modules in plan match commits recorded in ygg.lock (RFC-032)

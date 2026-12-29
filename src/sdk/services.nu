@@ -104,6 +104,7 @@ export def run-service-actions [
     ops: any,
     --dry-run,
     --force,
+    --quiet, # with --dry-run: return the scheduled actions without printing them
     --sandbox: string = ""
 ]: nothing -> list<record> {
     let services = ($plan.services? | default {})
@@ -186,7 +187,9 @@ export def run-service-actions [
         let cmd_str = ($cmd_argv | str join " ")
 
         let outcome = if $dry_run {
-            print $"[ygg] \(dry-run\) SERVICE ($svc) \(($action) ($mgr)\)"
+            if not $quiet {
+                print $"[ygg] \(dry-run\) SERVICE ($svc) \(($action) ($mgr)\)"
+            }
             { status: "dry_run", stderr: "" }
         } else if ($mock_log == "") and ($sb != "") {
             { status: "skipped_sandbox", stderr: "" }

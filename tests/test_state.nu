@@ -3,7 +3,7 @@ use std/assert
 use ../src/state.nu *
 use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
 use ../src/link.nu [backup-with-notice]
-use helpers.nu [with-temp-ygg, test-link-dir, stat-mode, write-mock-cli]
+use helpers.nu [with-temp-ygg, test-link-dir, stat-mode, write-mock-cli, prepend-path-env]
 
 export def test_state_roundtrip_and_dirs [] {
     with-temp-ygg { |home|
@@ -808,5 +808,19 @@ export def test_private_backup_restricts_moved_file [] {
             let restricted = (open --raw $log | lines | where { |l| $l starts-with "restrict:" and ($l | str ends-with ".txt") })
             assert equal $restricted [$"restrict:($ba)", $"restrict:($bb)"]
         }
+    }
+}
+
+export def test_documents_dir_from_registry_without_powershell [] {
+    with-temp-ygg { |home|
+        let bin = ($home | path join "mock-bin")
+        let ps_log = ($home | path join "ps-called.log")
+        for name in ["pwsh" "powershell"] {
+            write-mock-cli $bin $name $"echo called >> '($ps_log)'; exit 1" $"echo called>>\"($ps_log)\"\r\nexit /b 1"
+        }
+        with-env (prepend-path-env $bin | merge { YGG_MOCK_DOCUMENTS_REG: "%YGG_T_BASE%\\Docs", YGG_T_BASE: $home }) {
+            assert equal (resolve-documents-dir) $"($home)\\Docs"
+        }
+        assert equal ($ps_log | path exists) false
     }
 }
