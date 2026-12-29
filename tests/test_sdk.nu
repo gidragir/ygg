@@ -4,7 +4,7 @@ use ../src/manifest.nu *
 use ../src/link.nu *
 use ../src/sdk.nu *
 use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
-use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli, assert-restricted, prepend-path-env]
+use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli, assert-restricted, prepend-path-env, make-module, write-host]
 
 export def test_onchange_skips_recovers_missing_target_and_rolls_back_on_error [] {
     with-temp-ygg { |home|
@@ -1631,5 +1631,125 @@ export def test_fetch_github_release_backs_up_differing_plain_file [] {
             assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest).changed false
         }
         assert equal (glob $pattern | length) 1
+    }
+}
+
+# Module "app" whose setup.nu appends one line to runs.log next to the sandbox; returns its real plan entry
+def make-watch-module [home: string, setup_table: string]: nothing -> record {
+    let script = '"run\n" | save -a ($env.YGG_SANDBOX | path dirname | path join "runs.log")' + "\n"
+    make-module $home "app" {
+        "ygg.toml": ("name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n" + $setup_table),
+        "setup.nu": $script,
+        "conf/a.json": "{}"
+    } | ignore
+    write-host $home { modules: [{ name: "app" }] }
+    (resolve-effective-plan $home).modules.0
+}
+
+def count-runs []: nothing -> int {
+    let log = ($env.YGG_SANDBOX | path dirname | path join "runs.log")
+    if ($log | path type) == "file" { open --raw $log | lines | length } else { 0 }
+}
+
+export def test_setup_watch_skips_until_input_changes [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\nwatch = [\"conf/*.json\"]\n")
+            run-module-setup $home $mp
+            run-module-setup $home $mp
+            assert equal (count-runs) 1
+            assert equal (setup-watch-status $home $mp | select has_setup watched current) { has_setup: true, watched: true, current: true }
+
+            "{\"a\": 1}" | save -f ($mp.dir | path join "conf" "a.json")
+            run-module-setup $home $mp
+            assert equal (count-runs) 2
+            "# edited\n" | save -a ($mp.dir | path join "setup.nu")
+            run-module-setup $home $mp
+            assert equal (count-runs) 3
+            let scoped = ($mp | upsert scopes ($mp.scopes | append "extra"))
+            run-module-setup $home $scoped
+            assert equal (count-runs) 4
+            let configured = ($scoped | upsert config { theme: "dark" })
+            run-module-setup $home $configured
+            assert equal (count-runs) 5
+
+            run-module-setup $home $configured --force
+            assert equal (count-runs) 6
+            with-env { YGG_FORCE: "true" } { run-module-setup $home $configured }
+            assert equal (count-runs) 7
+            run-module-setup $home $configured
+            assert equal (count-runs) 7
+        }
+    }
+}
+
+export def test_setup_watch_failure_is_not_cached [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\nwatch = [\"conf/*.json\"]\n")
+            let script = ($mp.dir | path join "setup.nu")
+            let passing = (open --raw $script)
+            "exit 3\n" | save -f $script
+            let failed = (try { run-module-setup $home $mp; false } catch { true })
+            assert $failed
+            assert equal ((load-state $home).hashes | get -o "setup:app:__watch") null
+            $passing | save -f $script
+            run-module-setup $home $mp
+            assert equal (count-runs) 1
+
+            # A failed forced run drops the mark left by the earlier success
+            let flag = ($mp.dir | path join "fail.flag")
+            ('if ("' + ($flag | str replace --all '\' '/') + '" | path exists) { exit 3 }' + "\n" + $passing) | save -f $script
+            run-module-setup $home $mp
+            assert equal (count-runs) 2
+            "" | save -f $flag
+            let forced_failed = (try { run-module-setup $home $mp --force; false } catch { true })
+            assert $forced_failed
+            rm $flag
+            run-module-setup $home $mp
+            assert equal (count-runs) 3
+        }
+    }
+}
+
+export def test_setup_without_watch_always_runs [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "")
+            run-module-setup $home $mp
+            run-module-setup $home $mp
+            assert equal (count-runs) 2
+            assert equal (setup-watch-status $home $mp | select has_setup watched current) { has_setup: true, watched: false, current: false }
+            assert equal ((load-state $home).hashes | get -o "setup:app:__watch") null
+        }
+    }
+}
+
+export def test_setup_watch_empty_list_tracks_script_only [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\nwatch = []\n")
+            run-module-setup $home $mp
+            "{\"a\": 1}" | save -f ($mp.dir | path join "conf" "a.json")
+            run-module-setup $home $mp
+            assert equal (count-runs) 1
+            "# edited\n" | save -a ($mp.dir | path join "setup.nu")
+            run-module-setup $home $mp
+            assert equal (count-runs) 2
+        }
+    }
+}
+
+export def test_setup_watch_dry_run_keeps_state [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\ndry_run_safe = true\nwatch = [\"conf/*.json\"]\n")
+            run-module-setup $home $mp --dry-run
+            assert equal (count-runs) 1
+            assert equal ($home | path join ".state" "state.json" | path type) null
+            run-module-setup $home $mp
+            run-module-setup $home $mp --dry-run
+            assert equal (count-runs) 2
+        }
     }
 }
