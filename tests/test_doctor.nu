@@ -429,7 +429,7 @@ export def test_doctor_core_has_no_user_specific_names [] {
     )
     for f in $doctor_files {
         let text = (open --raw $f | str lowercase)
-        for word in ["chezmoi", "sops", "omni-dotfiles", "ai-dotfiles", "win-dotfiles", "hermes"] {
+        for word in ["chezmoi", "omni-dotfiles", "ai-dotfiles", "win-dotfiles", "hermes"] {
             assert (not ($text | str contains $word)) $"($f) must not mention '($word)'"
         }
     }

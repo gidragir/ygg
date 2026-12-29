@@ -405,3 +405,18 @@ export def test_release_workflow_and_installers_checksum_guards [] {
     assert ($ps1_raw | str contains "-Algorithm SHA256")
     assert ($ps1_raw | str contains '$Channel -eq "main"')
 }
+
+export def test_ci_workflows_nu_versions [] {
+    let wf = ($env.FILE_PWD | path join ".." ".github" "workflows" | path expand)
+    for f in ["ci.yml", "release.yml"] {
+        let raw = (open --raw ($wf | path join $f))
+        assert (not ($raw | str contains "0.116")) $"($f) still pins Nu 0.116"
+        assert ($raw | str contains "version: '0.118.0'")
+    }
+    let mc_raw = (open --raw ($wf | path join "module-check.yml"))
+    assert ($mc_raw | str contains "nu-version:")
+    assert equal ($mc_raw | lines | where { |l| $l =~ "^\\s+version: " } | uniq | each { |l| $l | str trim }) ["version: ${{ inputs.nu-version }}"]
+    let ci = (open ($wf | path join "ci.yml"))
+    assert equal ($ci.jobs.module-check.with.nu-version) "0.118.0"
+    assert (not ((open --raw ($wf | path join "ci.yml")) | str contains "sops"))
+}
