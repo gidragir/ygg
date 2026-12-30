@@ -255,3 +255,92 @@ export def test_fast_apply_records_already_installed_packages_once [] {
         }
     }
 }
+
+def setup-runs [home: string]: nothing -> int {
+    let log = ($home | path dirname | path join "setup.log")
+    if ($log | path type) == null { 0 } else { open --raw $log | lines | length }
+}
+
+# a watch mark taken after a run with failures would hide the script forever
+export def test_setup_runs_again_after_a_failed_package [] {
+    with-temp-ygg { |home|
+        with-env (test-env $home) {
+            let mod_dir = (setup-home $home)
+            $"(open --raw ($mod_dir | path join "ygg.toml"))\n[packages]\ncargo = [\"bat\"]\n" | save -f ($mod_dir | path join "ygg.toml")
+            git-commit $mod_dir
+
+            with-env { YGG_MOCK_PKG_FAIL: "cargo" } {
+                let first = (run-ygg "apply")
+                assert ($first.exit_code != 0) $first.stdout
+            }
+            assert equal (setup-runs $home) 1
+
+            let second = (run-ygg "apply")
+            assert equal $second.exit_code 0 $"($second.stdout)\n($second.stderr)"
+            assert equal (setup-runs $home) 2
+
+            let third = (run-ygg "apply")
+            assert equal $third.exit_code 0 $third.stderr
+            assert ($third.stdout | str contains "no changes") $third.stdout
+            assert equal (setup-runs $home) 2
+        }
+    }
+}
+
+export def test_setup_runs_again_after_a_failed_private_file [] {
+    with-temp-ygg { |home|
+        with-env (test-env $home) {
+            setup-home $home | ignore
+            "OTHER = \"x\"\n" | save -f ($home | path join "secrets.toml")
+
+            let first = (run-ygg "apply" "--skip-packages")
+            assert ($first.exit_code != 0) $first.stdout
+            assert ($first.stderr | str contains "secret 'API' is not set") $first.stderr
+            assert equal (setup-runs $home) 1
+
+            "API = \"literal-value\"\n" | save -f ($home | path join "secrets.toml")
+            apply-ok | ignore
+            assert equal (setup-runs $home) 2
+
+            let third = (apply-ok)
+            assert ($third.stdout | str contains "no changes") $third.stdout
+            assert equal (setup-runs $home) 2
+        }
+    }
+}
+
+# an empty plan must not prune anything it manages without --force, whatever its kind
+export def test_empty_plan_keeps_managed_files_of_every_kind [] {
+    let cases = [
+        { section: "secret_files", body: "[secret_files]\n\"f\" = { target = \"~/out\", provider = \"age\" }\n" }
+        { section: "templates", body: "[templates]\n\"f\" = { target = \"~/out\", private = true }\n" }
+        { section: "copies", body: "[save]\n\"f\" = \"~/out\"\n" }
+    ]
+    for case in $cases {
+        with-temp-ygg { |home|
+            let sb = $env.YGG_SANDBOX
+            with-env (test-env $home) {
+                make-module $home "app" {
+                    "ygg.toml": $"name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n($case.body)",
+                    "f": "content\n"
+                } | ignore
+                let secrets = { age_identity: ($home | path dirname | path join "identity.txt") }
+                write-host $home { modules: [{ name: "app" }], ygg: { secrets: $secrets } }
+                apply-ok | ignore
+                let state = (load-state $home)
+                assert equal ($state.links? | default {} | columns) []
+                assert equal ($state | get $case.section | columns | length) 1 ($state | to nuon)
+                let dest = ($sb | path join "out")
+                let before = (open --raw $dest)
+
+                write-host $home { modules: [], ygg: { secrets: $secrets } }
+                let r = (run-ygg "apply" "--skip-packages")
+                assert ($r.exit_code != 0) $"($case.section): ($r.stdout)"
+                assert ($r.stderr | str contains "Plan contains 0 modules") $r.stderr
+                assert ($r.stderr | str contains "--force") $r.stderr
+                assert equal (open --raw $dest) $before
+                assert equal (load-state $home | get $case.section) ($state | get $case.section)
+            }
+        }
+    }
+}

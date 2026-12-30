@@ -175,9 +175,10 @@ export def apply-plan [
 
     let state = (load-state $ygg_home)
     let plan_mods = ($plan.modules? | default [])
-    let state_links = ($state.links? | default {})
-    if ($plan_mods | is-empty) and ($state_links | columns | is-not-empty) and (not $force) {
-        let msg = "Plan contains 0 modules but active links exist. Refusing to prune all links without --force."
+    let has_managed = (["links", "copies", "templates", "secret_files"]
+        | any { |kind| $state | get -o $kind | default {} | columns | is-not-empty })
+    if ($plan_mods | is-empty) and $has_managed and (not $force) {
+        let msg = "Plan contains 0 modules but active links or files exist. Refusing to prune all of them without --force."
         if $return_status {
             return (plan-error-status $msg)
         }
@@ -499,11 +500,13 @@ export def apply-plan [
         mut setup_times = []
         if $work.setup {
             record-journal-step $ygg_home "setup" "IN_PROGRESS"
+            # after a failed step the scripts ran against an incomplete host: no watch mark for them
+            let incomplete = ([$prune_res.failed, $pkg_res.failed, $link_failed, $private_failed] | any { is-not-empty })
             let setup_res = (try {
                 mut times = []
                 for mod_entry in $plan_mods {
                     let t_mod = (date now)
-                    run-module-setup $ygg_home $mod_entry --force=$force --sandbox=$effective_sandbox
+                    run-module-setup $ygg_home $mod_entry --force=$force --sandbox=$effective_sandbox --no-watch-mark=$incomplete
                     let mod_dir = ($mod_entry.dir? | default ($ygg_home | path join "modules" ($mod_entry.name? | default "")))
                     if ($mod_dir | path join "setup.nu" | path exists) {
                         $times = ($times | append { module: ($mod_entry.name? | default ""), ms: (elapsed-ms $t_mod) })

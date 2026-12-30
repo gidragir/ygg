@@ -38,12 +38,14 @@ export def setup-watch-status [
 
 # Run a module's setup.nu procedural script in an isolated subshell with standard YGG environment variables.
 # With [setup] watch, a script whose inputs are unchanged since its last successful run is skipped unless forced.
+# --no-watch-mark: run as usual but record no success, so the next apply runs the script again.
 export def run-module-setup [
     ygg_home: string,
     mod_plan: record,
     --dry-run,
     --force,
-    --sandbox: string = ""
+    --sandbox: string = "",
+    --no-watch-mark
 ]: nothing -> nothing {
     let mod_dir = ($mod_plan.dir? | default ($ygg_home | path join "modules" ($mod_plan.name? | default "")))
     let setup_script = ($mod_dir | path join "setup.nu")
@@ -127,7 +129,7 @@ export def run-module-setup [
         }
     }
 
-    if $watch.watched and ($is_dry != "true") {
+    if $watch.watched and ($is_dry != "true") and (not $no_watch_mark) {
         # Re-read: setup.nu updates state.json itself (onchange)
         let state = (load-state $ygg_home)
         save-state $ygg_home ($state | upsert hashes ($state.hashes? | default {} | upsert $watch_key $watch.hash))
