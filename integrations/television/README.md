@@ -45,7 +45,7 @@ tv ygg-commands
 
 ## Cross-Platform & Shell Notes
 
-- **Explicit `shell = "nu"`:** Every `[source]`, `[preview]`, and `[actions.*]` entry sets `shell = "nu"`. Because `ygg` already requires Nushell (`nu >= 0.116`), all three channels run identically on Linux, macOS, and Windows without depending on `bash`, `jq`, `awk`, `cmd`, or `powershell`.
+- **Explicit `shell = "nu"`:** Every `[source]`, `[preview]`, and `[actions.*]` entry sets `shell = "nu"`. Because `ygg` already requires Nushell (`nu >= 0.118`), all three channels run identically on Linux, macOS, and Windows without depending on `bash`, `jq`, `awk`, `cmd`, or `powershell`.
 - **Safe placeholder transport:** Because Television substitutes `{split:\t:N}` textually before Nushell parses the command, `[source]` base64-encodes values passed into `[preview]` and `[actions.*]` (decoded via `decode base64 | decode utf-8`). Display columns stay plain human-readable text.
 - **Windows default shell:** Without `shell = "nu"`, Television picks `powershell` on Windows when `POWERSHELL_DISTRIBUTION_CHANNEL` or `PSModulePath` is set, otherwise `COMSPEC` (`cmd`), or defaults to `powershell` (v0.15+). Explicit `shell = "nu"` avoids PowerShell/`cmd` quoting differences.
 - **Interactive / privileged actions:** `update`, `remove`, `apply_pkg`, `fix`, and `run` use `mode = "execute"`, which exits `tv` and hands over the terminal directly to the command. Commands that may prompt for `sudo` / `paru` passwords or confirmation (`ygg update`, `ygg apply --pkg`, `ygg doctor --fix`) never run under a background ticker or non-interactive pipe.

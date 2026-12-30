@@ -296,6 +296,7 @@ literal braces: \{{ not a placeholder }}
 * Lists are inserted as JSON; a table used as a value is an error. Substitution is single-pass.
 * Variable priority, lowest first: module `[vars]`, `[scope.<name>.vars]` of active scopes, global `[vars]` in `host.toml` (only names the module declares in `[vars]` or `required_vars`), `[[modules]].vars`.
 * `{{ secret.KEY }}` reads `~/.ygg/secrets.toml` and makes the template private.
+* `\{{` is a literal `{{`, so a backslash cannot precede a placeholder: in Windows paths write `/` before it (`C:\Users/{{ user }}`) or keep the whole path in a variable.
 
 `ygg add` of a module with an unset required variable registers the module, deploys nothing and prints what to set; then run `ygg apply`.
 
@@ -335,7 +336,7 @@ Unchanged results are not rewritten and do not run `on_change`. `--force` implie
 
 ### Fast `apply` and `[setup] watch`
 
-When nothing changed, `apply` skips every step, writes nothing and prints `(no changes)`. This needs every `setup.nu` to declare `watch`: without it the script runs on every `apply`, so that `apply` is not a no-op. With `watch`, it runs only when `setup.nu`, a watched file, the active scopes or the module `config` changed; `watch = []` means it depends only on `setup.nu` itself, the scopes and `config`. `[scope.<name>.setup].watch` adds to the base list. `--force` runs everything.
+When nothing changed, `apply` skips every step, writes nothing and prints `(no changes)`. This needs every `setup.nu` to declare `watch`: without it the script runs on every `apply`, so that `apply` is not a no-op. With `watch`, it runs only when `setup.nu`, a watched file, the active scopes or the module `config` changed; `watch = []` means it depends only on `setup.nu` itself, the scopes and `config`. `[scope.<name>.setup].watch` adds to the base list. `--force` runs everything. A `setup.nu` that ran during a run with failures (a package, link or private file) is not marked as done: with `watch` too, it runs again on the next `apply`.
 
 `ygg apply` without `--skip-packages` still checks declared packages (for example `pacman -T`). Use `--timing` (or `YGG_TIMING=1`) for per-phase and per-module `setup.nu` timings; `nu scripts/bench-apply.nu` measures a repeated `apply` in a temporary directory.
 
