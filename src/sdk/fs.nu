@@ -14,6 +14,11 @@ def escape-glob [p: string]: nothing -> string {
     $p | str replace --all "\\" "/" | str replace --all --regex '([?*\[\](){}<>$,:])' '\$1'
 }
 
+# Type of what a path leads to; a broken or cyclic link stays "symlink"
+def target-type [p: string]: nothing -> any {
+    $p | path expand | path type
+}
+
 # All files and directories under a literal directory path
 def glob-tree [dir: string]: nothing -> list<string> {
     try { glob $"(escape-glob $dir | str trim --right --char '/')/**/*" } catch { [] }
@@ -21,6 +26,8 @@ def glob-tree [dir: string]: nothing -> list<string> {
 
 # Aggregate SHA-256 of all files matched by watch_globs (directories recursively).
 # Relative globs are resolved against base_dir; entries are "<path relative to base_dir>:<sha256>".
+# Links to files count as their target. A link to a directory is entered only when a literal pattern
+# names it: links met by a glob or inside a directory are not followed, so loops cannot recurse.
 export def hash-watch-set [watch_globs: list<string>, base_dir: string]: nothing -> string {
     mut files: list<string> = []
     for pattern in $watch_globs {
@@ -46,11 +53,11 @@ export def hash-watch-set [watch_globs: list<string>, base_dir: string]: nothing
         }
 
         if $is_exact {
-            let ptype = ($resolved_pattern | path type)
+            let ptype = (target-type $resolved_pattern)
             if ($ptype == "dir") {
                 let dir_files = (glob-tree $resolved_pattern)
                 for df in $dir_files {
-                    if (($df | path type) == "file") {
+                    if (target-type $df) == "file" {
                         $files = ($files | append ($df | path expand))
                     }
                 }
@@ -64,11 +71,11 @@ export def hash-watch-set [watch_globs: list<string>, base_dir: string]: nothing
                 if ($ptype == "dir") {
                     let dir_files = (glob-tree $m)
                     for df in $dir_files {
-                        if (($df | path type) == "file") {
+                        if (target-type $df) == "file" {
                             $files = ($files | append ($df | path expand))
                         }
                     }
-                } else if ($ptype == "file") {
+                } else if (target-type $m) == "file" {
                     $files = ($files | append ($m | path expand))
                 }
             }

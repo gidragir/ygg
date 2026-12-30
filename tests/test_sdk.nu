@@ -524,6 +524,48 @@ export def test_hash_watch_set_matches_onchange_semantics [] {
     }
 }
 
+# links to files are part of the set; broken links and links to directories never fail or recurse
+export def test_hash_watch_set_follows_file_links [] {
+    with-temp-ygg { |home|
+        let mod_dir = ($home | path join "modules" "m")
+        let outside = ($home | path dirname | path join "shared")
+        mkdir ($mod_dir | path join "cfg") $outside
+        "v1" | save -f ($outside | path join "real.json")
+        "plain" | save -f ($mod_dir | path join "cfg" "plain.json")
+        let without_links = (hash-watch-set ["cfg"] $mod_dir)
+
+        # Windows has no unprivileged file links
+        if $nu.os-info.family != "windows" {
+            let link = ($mod_dir | path join "cfg" "linked.json")
+            ^ln -s ($outside | path join "real.json") $link
+            let patterns = ["cfg/linked.json", "cfg", "cfg/*.json"]
+            let before = ($patterns | each { |p| hash-watch-set [$p] $mod_dir })
+            assert ($before.0 != ("" | hash sha256)) "a linked file is not watched"
+            "v2" | save -f ($outside | path join "real.json")
+            let after = ($patterns | each { |p| hash-watch-set [$p] $mod_dir })
+            for i in 0..2 {
+                assert (($after | get $i) != ($before | get $i)) $"change behind the link is not seen by ($patterns | get $i)"
+            }
+            rm $link
+        }
+        assert equal (hash-watch-set ["cfg"] $mod_dir) $without_links
+
+        test-dangling-link ($home | path dirname | path join "gone") ($mod_dir | path join "cfg" "broken")
+        test-link-dir $mod_dir ($mod_dir | path join "cfg" "loop")
+        assert equal (hash-watch-set ["cfg"] $mod_dir) $without_links
+        assert equal (hash-watch-set ["cfg/*"] $mod_dir) $without_links
+        assert equal (hash-watch-set ["cfg/broken"] $mod_dir) ("" | hash sha256)
+
+        # a watched path that is itself a link to a directory
+        "v3" | save -f ($outside | path join "real.json")
+        test-link-dir $outside ($mod_dir | path join "shared")
+        let through = (hash-watch-set ["shared"] $mod_dir)
+        assert ($through != ("" | hash sha256)) "a linked directory named in watch is not watched"
+        "v4" | save -f ($outside | path join "real.json")
+        assert ((hash-watch-set ["shared"] $mod_dir) != $through)
+    }
+}
+
 export def test_declarative_services_reload_on_change [] {
     let plan = {
         services: {
