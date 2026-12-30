@@ -126,13 +126,13 @@ export def cmd-add [
         try {
             let plan = (resolve-effective-plan $ygg_home --extra-modules $extra)
             let change = (build-change-plan $ygg_home $plan --force=$force --sandbox=$effective_sandbox)
-            # host.toml variables of a new module can only be set once it is registered
+            # host.toml variables of the new module can only be set once it is registered
             let problems = (preflight-change-plan $ygg_home $plan $change --force=$force --quiet --sandbox=$effective_sandbox
-                | where reason != "missing_required_var")
+                | where { |p| not (($p.reason == "missing_required_var") and ($p.module == $prep.name)) })
             if ($problems | is-not-empty) {
                 error make { msg: (format-preflight-errors $problems) }
             }
-            let locked = (probe-locked-targets $change.ops)
+            let locked = (probe-locked-targets ($change.ops | append $change.private_ops))
             if ($locked | is-not-empty) {
                 error make { msg: (format-preflight-errors $locked) }
             }
