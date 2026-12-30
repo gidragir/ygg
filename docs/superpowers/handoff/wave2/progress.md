@@ -93,3 +93,11 @@ Task 13: Ruling: повторное ревью docs-only фикса объеди
 Task 13: complete (commits 2108e7c..9008835)
 Checks before final review (9008835): completions ok, core purity ok, bench 2nd apply pipeline 29 ms / process 1.39 s
 Stopped by user: финальное ревью ветки (opus, e8b189d..9008835) прервано без результата — запустить заново
+Final review e8b189d..9008835 (opus, high): With fixes — Critical 0, Important 2 (I1 watch-метка после сбоя, I2 ygg add регистрирует при чужой missing_required_var), Minor 7
+Final: Ruling: в волну исправлений взяты I1, I2, M1, M2, M3 (только строка README), M4, M6 (кроме AGENTS.md) — малые правки против потери данных и пропуска работы — если неверно: лишний дифф перед merge
+Final: Ruling: AGENTS.md:4 (`nu >= 0.116`) не правится — это правила агентов, правку решает пользователь — если неверно: устаревшая версия Nu в правилах
+Final: minor (deferred): M5 ложный конфликт «modified on the host» после обрыва между templates и links (change_plan.nu:49); M7 неверный тип vars в host.toml даёт внутреннюю ошибку Nu (manifest.nu:1059); синтаксис \{{ не даёт записать «обратный слэш + плейсхолдер»
+Final: fix wave (I1, I2, M1-M4, M6 addressed by implementer; commits f4af584..a8c780e), re-review pending
+Final: re-review f4af584..a8c780e (opus): 7/7 ADDRESSED, новых поломок нет
+Final: minor (deferred): services.nu:89 отбрасывает источник-симлинк до hash-watch-set (reload/restart не сработает); backup.nu:48 при сбое индекса или финального mv файл остаётся только в бэкапе; один лишний on_change/reload у модулей с симлинками после обновления; Windows не проверен
+Final: full run Linux a8c780e: PASS (652); completions ok; bench 2nd apply pipeline 28 ms / process 1.35 s
