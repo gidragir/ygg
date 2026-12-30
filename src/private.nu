@@ -3,9 +3,9 @@
 #
 # A PrivateTarget is { kind, module, key, src, dest, on_change, provider, input_hash, external,
 # tokens, context, secret_keys }; kind is "template" or "secret_file". Secret values and
-# plaintext live in memory only and reach the disk through `atomic-save --private`.
+# plaintext live in memory only and reach the disk through `stage-atomic-file --private`.
 
-use state.nu [load-state, save-state, atomic-save]
+use state.nu [load-state, save-state, stage-atomic-file, commit-atomic-file]
 use manifest.nu [load-host-config]
 use link/backup.nu [backup-with-notice]
 use link/primitives.nu [is-link-or-junction, remove-link-only, normalize-case]
@@ -224,12 +224,19 @@ def write-target [
     if ($op.op == "REFRESH") and ($old != null) and ($current == $output_hash) and ($old.output_hash? == $output_hash) {
         return { op: "OK", detail: "unchanged", output_hash: $output_hash }
     }
-    if $ptype == "symlink" {
-        remove-link-only $dest
-    } else if ($ptype != null) and ($op.op == "BACKUP_REPLACE") {
-        backup-with-notice $ygg_home $dest --private | ignore
+    # the user's file or link leaves its place only once the new content is staged next to it
+    let staged = (stage-atomic-file --private $dest $content)
+    try {
+        if $ptype == "symlink" {
+            remove-link-only $dest
+        } else if ($ptype != null) and ($op.op == "BACKUP_REPLACE") {
+            backup-with-notice $ygg_home $dest --private | ignore
+        }
+    } catch { |err|
+        try { rm -f $staged } catch { }
+        error make { msg: $err.msg }
     }
-    atomic-save --private $dest $content
+    commit-atomic-file $staged $dest
     let done = if $op.op == "REFRESH" { "COPY" } else { $op.op }
     { op: $done, detail: $op.detail, output_hash: $output_hash }
 }

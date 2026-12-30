@@ -592,3 +592,49 @@ export def test_private_moved_target_changes_owner_only [] {
         }
     }
 }
+
+# the user's file leaves its place only once the new content is staged next to it
+export def test_private_failed_write_keeps_user_file [] {
+    with-temp-ygg { |home|
+        let mocks = (mock-env $home)
+        let mod_dir = (make-module $home "app" {
+            "ygg.toml": (manifest "app" "[secret_files]\n\"f.age\" = \"~/out/a\"\n"),
+            "f.age": "cipher"
+        })
+        write-age-host $home ["app"]
+        let dest = (expand-target-path "~/out/a")
+        mkdir ($dest | path dirname)
+        "mine" | save -f $dest
+        # a directory in place of the ACL log makes restricting permissions fail
+        let broken_log = ($home | path dirname | path join "icacls-dir")
+        mkdir $broken_log
+        let names = { || ls -a ($dest | path dirname) | get name | path basename }
+
+        with-env $mocks {
+            let targets = (private-targets $home)
+            let staged = (with-env { YGG_MOCK_ICACLS_LOG: $broken_log } { deploy $home $targets })
+            assert equal ($staged.failed | length) 1 ($staged | to nuon)
+            assert equal ($dest | path type) "file" "the user's file left its place"
+            assert equal (open --raw $dest) "mine"
+            assert equal (do $names) ["a"]
+
+            # a link in place of the target survives too
+            rm $dest
+            test-link-dir ($mod_dir) $dest
+            let linked = (with-env { YGG_MOCK_ICACLS_LOG: $broken_log } { deploy $home $targets })
+            assert equal ($linked.failed | length) 1 ($linked | to nuon)
+            assert (is-link-or-junction $dest) "the link was removed"
+            assert equal (do $names) ["a"]
+
+            # staging succeeds, the backup fails: the staged file is removed
+            if $nu.os-info.family == "windows" { ^cmd /c rmdir ($dest | str replace --all "/" "\\") } else { rm $dest }
+            "mine" | save -f $dest
+            rm -rf ($home | path join ".state" "backups")
+            "not a directory" | save -f ($home | path join ".state" "backups")
+            let unbacked = (deploy $home $targets)
+            assert equal ($unbacked.failed | length) 1 ($unbacked | to nuon)
+            assert equal (open --raw $dest) "mine"
+            assert equal (do $names) ["a"]
+        }
+    }
+}

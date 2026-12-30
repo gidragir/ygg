@@ -147,7 +147,11 @@ export def atomic-save [
     --private,
     --mode: string = ""
 ]: nothing -> nothing {
-    let tmp_file = (stage-atomic-file $dest $content --private=$private --mode=$mode)
+    commit-atomic-file (stage-atomic-file $dest $content --private=$private --mode=$mode) $dest
+}
+
+# Move a file made by stage-atomic-file over dest; the temp file is removed when that fails
+export def commit-atomic-file [tmp_file: string, dest: string]: nothing -> nothing {
     try {
         mv -f $tmp_file $dest
     } catch { |err|
