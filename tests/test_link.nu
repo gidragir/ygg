@@ -5,6 +5,7 @@ use std/assert
 use ../src/state.nu *
 use ../src/manifest.nu *
 use ../src/link.nu *
+use ../src/link/copy.nu [plan-copy-sync]
 use helpers.nu [with-temp-ygg, stat-inode, safe-glob, test-link-dir, test-dangling-link, write-mock-cli]
 
 export def test_glob_shared_dir_and_ownership_conflict [] {
@@ -1759,4 +1760,19 @@ export def test_preflight_min_ygg_gate [] {
         assert equal ($p_bad | length) 1
         assert equal $p_bad.0.reason "invalid_min_ygg"
     }
+}
+
+export def test_plan_copy_sync_one_way_never_pulls_into_source [] {
+    let state = { copies: { "/d": { last_synced_hash: "old" } } }
+    let plan = { |src: string, dest: string, force: bool|
+        plan-copy-sync $state "m" "/s" "/d" $force --src-hash $src --dest-hash $dest --one-way | select op detail
+    }
+    assert equal (do $plan "old" "mine" false) { op: "CONFLICT", detail: "target_modified" }
+    assert equal (do $plan "new" "mine" false) { op: "CONFLICT", detail: "target_modified" }
+    assert equal (do $plan "new" "old" false) { op: "COPY", detail: "pushed_to_host" }
+    assert equal (do $plan "new" "mine" true) { op: "COPY", detail: "force_to_host" }
+    assert equal (do $plan "new" "" false) { op: "COPY", detail: "seeded_host" }
+    assert equal (do $plan "new" "new" false) { op: "OK", detail: "already_synced" }
+    assert equal (do $plan "" "mine" false) { op: "OK", detail: "none" }
+    assert equal (do $plan "" "mine" true) { op: "OK", detail: "none" }
 }

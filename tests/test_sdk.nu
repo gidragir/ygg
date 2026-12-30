@@ -4,7 +4,7 @@ use ../src/manifest.nu *
 use ../src/link.nu *
 use ../src/sdk.nu *
 use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
-use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli, assert-restricted, prepend-path-env]
+use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, write-mock-cli, assert-restricted, prepend-path-env, make-module, write-host]
 
 export def test_onchange_skips_recovers_missing_target_and_rolls_back_on_error [] {
     with-temp-ygg { |home|
@@ -521,6 +521,48 @@ export def test_hash_watch_set_matches_onchange_semantics [] {
         assert equal (hash-watch-set ["cfg/*.yaml"] $mod_dir) $h1
         "a: 2\n" | save -f ($mod_dir | path join "cfg" "one.yaml")
         assert ((hash-watch-set ["cfg"] $mod_dir) != $h1)
+    }
+}
+
+# links to files are part of the set; broken links and links to directories never fail or recurse
+export def test_hash_watch_set_follows_file_links [] {
+    with-temp-ygg { |home|
+        let mod_dir = ($home | path join "modules" "m")
+        let outside = ($home | path dirname | path join "shared")
+        mkdir ($mod_dir | path join "cfg") $outside
+        "v1" | save -f ($outside | path join "real.json")
+        "plain" | save -f ($mod_dir | path join "cfg" "plain.json")
+        let without_links = (hash-watch-set ["cfg"] $mod_dir)
+
+        # Windows has no unprivileged file links
+        if $nu.os-info.family != "windows" {
+            let link = ($mod_dir | path join "cfg" "linked.json")
+            ^ln -s ($outside | path join "real.json") $link
+            let patterns = ["cfg/linked.json", "cfg", "cfg/*.json"]
+            let before = ($patterns | each { |p| hash-watch-set [$p] $mod_dir })
+            assert ($before.0 != ("" | hash sha256)) "a linked file is not watched"
+            "v2" | save -f ($outside | path join "real.json")
+            let after = ($patterns | each { |p| hash-watch-set [$p] $mod_dir })
+            for i in 0..2 {
+                assert (($after | get $i) != ($before | get $i)) $"change behind the link is not seen by ($patterns | get $i)"
+            }
+            rm $link
+        }
+        assert equal (hash-watch-set ["cfg"] $mod_dir) $without_links
+
+        test-dangling-link ($home | path dirname | path join "gone") ($mod_dir | path join "cfg" "broken")
+        test-link-dir $mod_dir ($mod_dir | path join "cfg" "loop")
+        assert equal (hash-watch-set ["cfg"] $mod_dir) $without_links
+        assert equal (hash-watch-set ["cfg/*"] $mod_dir) $without_links
+        assert equal (hash-watch-set ["cfg/broken"] $mod_dir) ("" | hash sha256)
+
+        # a watched path that is itself a link to a directory
+        "v3" | save -f ($outside | path join "real.json")
+        test-link-dir $outside ($mod_dir | path join "shared")
+        let through = (hash-watch-set ["shared"] $mod_dir)
+        assert ($through != ("" | hash sha256)) "a linked directory named in watch is not watched"
+        "v4" | save -f ($outside | path join "real.json")
+        assert ((hash-watch-set ["shared"] $mod_dir) != $through)
     }
 }
 
@@ -1412,5 +1454,393 @@ export def test_run_module_setup_dual_sdk_imports [] {
         run-module-setup $home $mod_plan
         assert ($marker_dir_import | path exists)
         assert equal (open --raw $marker_dir_import) "ok-dir"
+    }
+}
+
+export def test_service_actions_quiet_dry_run [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let tests_dir = if ($env.FILE_PWD? != null) { $env.FILE_PWD } else if (($env.PWD | path join "tests") | path exists) { $env.PWD | path join "tests" } else { $env.PWD }
+        let src_dir = ($tests_dir | path join "../src" | path expand)
+        let script = $"use sdk.nu [run-service-actions]; let res = \(run-service-actions r#'($home)'# { services: { systemd-user: { enable: ['demo'] } } } [] --dry-run --quiet\); print \($res | get status | str join ','\)"
+        let res = (^$nu.current-exe -I $src_dir -c $script | complete)
+        assert equal $res.exit_code 0 $res.stderr
+        assert equal ($res.stdout | str trim) "dry_run"
+        assert equal ($res.stdout | str contains "SERVICE") false
+    }
+}
+
+export def test_ygg_context_types [] {
+    with-env { YGG_DRY_RUN: "true", YGG_FORCE: "false", YGG_SANDBOX: "", YGG_SCOPES: '["a","b"]', YGG_MODULE_DIR: "m", YGG_HOME: "h" } {
+        assert equal (ygg-context) { dry_run: true, sandbox: "", force: false, scopes: ["a", "b"], module_dir: "m", ygg_home: "h" }
+    }
+}
+
+# Write a GitHub release API mock with a zip and a text asset; returns its path.
+def write-release-mock [home: string]: nothing -> string {
+    let assets_dir = ($home | path join "release assets")
+    mkdir $assets_dir
+    "zip-bytes" | save -f ($assets_dir | path join "app-linux.zip")
+    "hello" | save -f ($assets_dir | path join "app.txt")
+    let mock = ($home | path join "release.json")
+    {
+        tag_name: "v1",
+        assets: (["app-linux.zip", "app.txt"] | each { |n| { name: $n, browser_download_url: (make-file-url ($assets_dir | path join $n)) } })
+    } | to json | save -f $mock
+    $mock
+}
+
+export def test_fetch_github_release_selects_one_asset [] {
+    with-temp-ygg { |home|
+        let dest = ($home | path join "dest")
+        with-env { YGG_MOCK_GITHUB_RELEASE: (write-release-mock $home), YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest) { tag: "v1", asset: "app.txt", changed: true }
+            assert equal (open --raw ($dest | path join "app.txt")) "hello"
+            let none = (try { fetch-github-release "o/r" --asset-pattern 'nope' --dest $dest; "" } catch { |e| $e.msg })
+            assert ($none | str contains "app-linux.zip")
+            let many = (try { fetch-github-release "o/r" --asset-pattern 'app' --dest $dest; "" } catch { |e| $e.msg })
+            assert ($many | str contains "2 assets")
+        }
+    }
+}
+
+export def test_fetch_github_release_pinned_tag_is_offline [] {
+    with-temp-ygg { |home|
+        let dest = ($home | path join "dest")
+        with-env { YGG_MOCK_GITHUB_RELEASE: (write-release-mock $home), YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest --tag "v1").changed true
+        }
+        with-env { YGG_MOCK_GITHUB_RELEASE: ($home | path join "missing.json"), YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest --tag "v1").changed false
+        }
+    }
+}
+
+export def test_fetch_github_release_dry_run_no_network [] {
+    with-temp-ygg { |home|
+        let dest = ($home | path join "dest")
+        with-env { YGG_MOCK_GITHUB_RELEASE: ($home | path join "missing.json"), YGG_DRY_RUN: "true" } {
+            fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest | ignore
+        }
+        assert equal ($dest | path type) null
+    }
+}
+
+export def test_fetch_github_release_extracts_archive_asset [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "arc-src")
+        mkdir $src_dir
+        "tool-v1\n" | save -f ($src_dir | path join "tool.txt")
+        let archive = ($home | path join "tool.tar.gz")
+        assert equal (^tar -czf $archive -C $src_dir "." | complete).exit_code 0
+        let mock = ($home | path join "release.json")
+        { tag_name: "v2", assets: [{ name: "tool.tar.gz", browser_download_url: (make-file-url $archive) }] } | to json | save -f $mock
+        let dest = ($home | path join "dest")
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern 'tool' --dest $dest) { tag: "v2", asset: "tool.tar.gz", changed: true }
+            assert equal (open --raw ($dest | path join "tool.txt")) "tool-v1\n"
+            assert equal (open --raw ($dest | path join ".version") | str trim) "v2"
+            assert equal (fetch-github-release "o/r" --asset-pattern 'tool' --dest $dest) { tag: "v2", asset: "tool.tar.gz", changed: false }
+        }
+    }
+}
+
+export def test_ensure_file_lines [] {
+    with-temp-ygg { |home|
+        let f = ($home | path join "conf.ini")
+        "[A]\r\nx=1\r\n\r\n[B]\r\ny=2\r\n" | save -f $f
+        assert (ensure-file-lines $f --header "[A]" --lines ["x=1", "z=3"])
+        assert equal (open --raw $f) "[A]\r\nx=1\r\nz=3\r\n\r\n[B]\r\ny=2\r\n"
+        assert (not (ensure-file-lines $f --header "[A]" --lines ["x=1", "z=3"]))
+        assert (ensure-file-lines $f --header "[C]" --lines ["q=1"])
+        assert (open --raw $f | str ends-with "[C]\r\nq=1\r\n")
+    }
+}
+
+export def test_ensure_file_lines_follows_link_and_respects_dry_run [] {
+    with-temp-ygg { |home|
+        let real_dir = ($home | path join "real")
+        mkdir $real_dir
+        let real = ($real_dir | path join "conf.ini")
+        "[A]\n" | save -f $real
+        # Windows: a file inside a junction directory; Unix: a file symlink
+        let lnk = if $nu.os-info.family == "windows" {
+            let lnk_dir = ($home | path join "lnk")
+            test-link-dir $real_dir $lnk_dir
+            $lnk_dir | path join "conf.ini"
+        } else {
+            let l = ($home | path join "lnk.ini")
+            ^ln -s $real $l
+            $l
+        }
+        with-env { YGG_DRY_RUN: "false" } { ensure-file-lines $lnk --header "[A]" --lines ["n=1"] | ignore }
+        assert ((open --raw $real) | str contains "n=1")
+        if $nu.os-info.family != "windows" { assert equal ($lnk | path type) "symlink" }
+        with-env { YGG_DRY_RUN: "true" } { ensure-file-lines $real --header "[A]" --lines ["m=1"] | ignore }
+        assert (not ((open --raw $real) | str contains "m=1"))
+    }
+}
+
+export def test_ensure_file_lines_cli_accepts_json_lines [] {
+    with-temp-ygg { |home|
+        let ygg_bin = ($env.FILE_PWD | path join "../bin/ygg.nu" | path expand)
+        let f = ($home | path join "new dir" "conf.ini")
+        let r = (^nu $ygg_bin ensure-file-lines $f --header "[A]" --lines '["x=1","y=2"]' | complete)
+        assert equal $r.exit_code 0 $r.stderr
+        assert equal (open --raw $f) "[A]\nx=1\ny=2\n"
+    }
+}
+
+export def test_fetch_github_release_backs_up_foreign_dest_content [] {
+    with-temp-ygg { |home|
+        let src_dir = ($home | path join "arc-src")
+        mkdir $src_dir
+        "tool\n" | save -f ($src_dir | path join "tool.txt")
+        let archive = ($home | path join "tool.tar.gz")
+        assert equal (^tar -czf $archive -C $src_dir "." | complete).exit_code 0
+        let mock = ($home | path join "release.json")
+        { tag_name: "v1", assets: [{ name: "tool.tar.gz", browser_download_url: (make-file-url $archive) }] } | to json | save -f $mock
+        let dest = ($home | path join "dest")
+        mkdir $dest
+        "mine" | save -f ($dest | path join "foreign.txt")
+        let backups = ($home | path join ".state" "backups")
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "true", YGG_FORCE: "false" } {
+            fetch-github-release "o/r" --asset-pattern 'tool' --dest $dest | ignore
+        }
+        assert equal ($backups | path type) null
+        assert equal (open --raw ($dest | path join "foreign.txt")) "mine"
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern 'tool' --dest $dest).changed true
+        }
+        assert equal (open --raw ($dest | path join "tool.txt")) "tool\n"
+        let saved = (glob $"($backups | str replace --all '\' '/')/**/foreign.txt")
+        assert equal ($saved | length) 1
+        assert equal (open --raw ($saved | first)) "mine"
+    }
+}
+
+export def test_fetch_github_release_restores_dest_when_extract_fails [] {
+    with-temp-ygg { |home|
+        let archive = ($home | path join "broken.tar.gz")
+        "not an archive" | save -f $archive
+        let mock = ($home | path join "release.json")
+        { tag_name: "v1", assets: [{ name: "broken.tar.gz", browser_download_url: (make-file-url $archive) }] } | to json | save -f $mock
+        let dest = ($home | path join "dest")
+        mkdir $dest
+        "mine" | save -f ($dest | path join "foreign.txt")
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let err = (try { fetch-github-release "o/r" --asset-pattern 'broken' --dest $dest; "" } catch { |e| $e.msg })
+            assert ($err | str contains "fetch-archive")
+        }
+        assert equal (open --raw ($dest | path join "foreign.txt")) "mine"
+        assert equal (ls -a $dest | length) 1
+    }
+}
+
+export def test_ensure_file_lines_header_with_trailing_comment [] {
+    with-temp-ygg { |home|
+        let f = ($home | path join "conf.ini")
+        "[core] # note\nx=1\n" | save -f $f
+        with-env { YGG_DRY_RUN: "false" } {
+            assert (ensure-file-lines $f --header "[core]" --lines ["y=2"])
+        }
+        assert equal (open --raw $f) "[core] # note\nx=1\ny=2\n"
+    }
+}
+
+export def test_fetch_github_release_backs_up_differing_plain_file [] {
+    with-temp-ygg { |home|
+        let mock = (write-release-mock $home)
+        let dest = ($home | path join "dest")
+        mkdir $dest
+        "mine" | save -f ($dest | path join "app.txt")
+        let backups = ($home | path join ".state" "backups")
+        let pattern = $"($backups | str replace --all '\' '/')/**/app.txt"
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "true", YGG_FORCE: "false" } {
+            fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest | ignore
+        }
+        assert equal ($backups | path type) null
+        assert equal (open --raw ($dest | path join "app.txt")) "mine"
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest).changed true
+        }
+        assert equal (open --raw ($dest | path join "app.txt")) "hello"
+        let saved = (glob $pattern)
+        assert equal ($saved | length) 1
+        assert equal (open --raw ($saved | first)) "mine"
+        # An identical file is left alone: no new backup, not reported as changed
+        with-env { YGG_MOCK_GITHUB_RELEASE: $mock, YGG_DRY_RUN: "false", YGG_FORCE: "true" } {
+            assert equal (fetch-github-release "o/r" --asset-pattern '\.txt$' --dest $dest).changed false
+        }
+        assert equal (glob $pattern | length) 1
+    }
+}
+
+# Module "app" whose setup.nu appends one line to runs.log next to the sandbox; returns its real plan entry
+def make-watch-module [home: string, setup_table: string]: nothing -> record {
+    let script = '"run\n" | save -a ($env.YGG_SANDBOX | path dirname | path join "runs.log")' + "\n"
+    make-module $home "app" {
+        "ygg.toml": ("name = \"app\"\nos = [\"linux\", \"windows\", \"macos\"]\n" + $setup_table),
+        "setup.nu": $script,
+        "conf/a.json": "{}"
+    } | ignore
+    write-host $home { modules: [{ name: "app" }] }
+    (resolve-effective-plan $home).modules.0
+}
+
+def count-runs []: nothing -> int {
+    let log = ($env.YGG_SANDBOX | path dirname | path join "runs.log")
+    if ($log | path type) == "file" { open --raw $log | lines | length } else { 0 }
+}
+
+export def test_setup_watch_skips_until_input_changes [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\nwatch = [\"conf/*.json\"]\n")
+            run-module-setup $home $mp
+            run-module-setup $home $mp
+            assert equal (count-runs) 1
+            assert equal (setup-watch-status $home $mp | select has_setup watched current) { has_setup: true, watched: true, current: true }
+
+            "{\"a\": 1}" | save -f ($mp.dir | path join "conf" "a.json")
+            run-module-setup $home $mp
+            assert equal (count-runs) 2
+            "# edited\n" | save -a ($mp.dir | path join "setup.nu")
+            run-module-setup $home $mp
+            assert equal (count-runs) 3
+            let scoped = ($mp | upsert scopes ($mp.scopes | append "extra"))
+            run-module-setup $home $scoped
+            assert equal (count-runs) 4
+            let configured = ($scoped | upsert config { theme: "dark" })
+            run-module-setup $home $configured
+            assert equal (count-runs) 5
+
+            run-module-setup $home $configured --force
+            assert equal (count-runs) 6
+            with-env { YGG_FORCE: "true" } { run-module-setup $home $configured }
+            assert equal (count-runs) 7
+            run-module-setup $home $configured
+            assert equal (count-runs) 7
+        }
+    }
+}
+
+export def test_setup_watch_failure_is_not_cached [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\nwatch = [\"conf/*.json\"]\n")
+            let script = ($mp.dir | path join "setup.nu")
+            let passing = (open --raw $script)
+            "exit 3\n" | save -f $script
+            let failed = (try { run-module-setup $home $mp; false } catch { true })
+            assert $failed
+            assert equal ((load-state $home).hashes | get -o "setup:app:__watch") null
+            $passing | save -f $script
+            run-module-setup $home $mp
+            assert equal (count-runs) 1
+
+            # A failed forced run drops the mark left by the earlier success
+            let flag = ($mp.dir | path join "fail.flag")
+            ('if ("' + ($flag | str replace --all '\' '/') + '" | path exists) { exit 3 }' + "\n" + $passing) | save -f $script
+            run-module-setup $home $mp
+            assert equal (count-runs) 2
+            "" | save -f $flag
+            let forced_failed = (try { run-module-setup $home $mp --force; false } catch { true })
+            assert $forced_failed
+            rm $flag
+            run-module-setup $home $mp
+            assert equal (count-runs) 3
+        }
+    }
+}
+
+export def test_setup_without_watch_always_runs [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "")
+            run-module-setup $home $mp
+            run-module-setup $home $mp
+            assert equal (count-runs) 2
+            assert equal (setup-watch-status $home $mp | select has_setup watched current) { has_setup: true, watched: false, current: false }
+            assert equal ((load-state $home).hashes | get -o "setup:app:__watch") null
+        }
+    }
+}
+
+export def test_setup_watch_empty_list_tracks_script_only [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\nwatch = []\n")
+            run-module-setup $home $mp
+            "{\"a\": 1}" | save -f ($mp.dir | path join "conf" "a.json")
+            run-module-setup $home $mp
+            assert equal (count-runs) 1
+            "# edited\n" | save -a ($mp.dir | path join "setup.nu")
+            run-module-setup $home $mp
+            assert equal (count-runs) 2
+        }
+    }
+}
+
+export def test_setup_watch_dry_run_keeps_state [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\ndry_run_safe = true\nwatch = [\"conf/*.json\"]\n")
+            run-module-setup $home $mp --dry-run
+            assert equal (count-runs) 1
+            assert equal ($home | path join ".state" "state.json" | path type) null
+            run-module-setup $home $mp
+            run-module-setup $home $mp --dry-run
+            assert equal (count-runs) 2
+        }
+    }
+}
+
+export def test_hash_watch_set_base_dir_with_glob_characters [] {
+    with-temp-ygg { |home|
+        let base = ($home | path join "br [1] (x) {a,b}")
+        mkdir ($base | path join "conf" "sub [2]")
+        "1" | save -f ($base | path join "conf" "a.json")
+        "1" | save -f ($base | path join "conf" "sub [2]" "b.json")
+        let empty = (hash-watch-set [] $base)
+        for watch in [["conf/*.json"], ["conf"], ["con*"]] {
+            let before = (hash-watch-set $watch $base)
+            assert ($before != $empty) $"no files matched by ($watch)"
+            (random uuid) | save -f ($base | path join "conf" "a.json")
+            assert ((hash-watch-set $watch $base) != $before) $"change not seen by ($watch)"
+        }
+        # A directory with such characters inside the module is read too
+        let nested = (hash-watch-set ["conf"] $base)
+        "2" | save -f ($base | path join "conf" "sub [2]" "b.json")
+        assert ((hash-watch-set ["conf"] $base) != $nested)
+    }
+}
+
+export def test_setup_watch_module_path_with_glob_characters [] {
+    with-temp-ygg { |home|
+        let odd_home = ($home | path join "br [1] (x)")
+        mkdir $odd_home
+        with-env { YGG_HOME: $odd_home, YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $odd_home "[setup]\nwatch = [\"conf/*.json\"]\n")
+            run-module-setup $odd_home $mp
+            run-module-setup $odd_home $mp
+            assert equal (count-runs) 1
+            "{\"a\": 1}" | save -f ($mp.dir | path join "conf" "a.json")
+            run-module-setup $odd_home $mp
+            assert equal (count-runs) 2
+        }
+    }
+}
+
+export def test_setup_watch_keeps_onchange_hash_written_by_script [] {
+    with-temp-ygg { |home|
+        with-env { YGG_DRY_RUN: "false", YGG_FORCE: "false" } {
+            let mp = (make-watch-module $home "[setup]\nwatch = [\"conf/*.json\"]\n")
+            "use sdk.nu *\nonchange \"build\" [\"conf/*.json\"] { }\n" | save -f ($mp.dir | path join "setup.nu")
+            run-module-setup $home $mp
+            let hashes = (load-state $home).hashes
+            assert (($hashes | get -o "setup:app:build") != null)
+            assert (($hashes | get -o "setup:app:__watch") != null)
+        }
     }
 }

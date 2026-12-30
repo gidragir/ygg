@@ -1,18 +1,20 @@
 # src/state/backup.nu
 # Yggdrasil configuration manager — centralized backups & retention rotation (RFC-028, RFC-063)
 
-use io.nu [atomic-save]
+use io.nu [atomic-save, restrict-file-access]
 
 # Generate a unique backup run identifier (RFC-063)
 export def new-backup-id []: nothing -> string {
     date now | date to-timezone utc | format date "%Y%m%d_%H%M%S_%f"
 }
 
-# Move regular file or directory to centralized backup directory
+# Move regular file or directory to centralized backup directory.
+# With --private, a moved regular file is restricted to the current user.
 export def backup-existing [
     ygg_home: string,
     target_path: string,
-    --backup-id: string = ""
+    --backup-id: string = "",
+    --private
 ]: nothing -> string {
     let ptype = ($target_path | path type)
     if ($ptype == null) {
@@ -66,6 +68,11 @@ export def backup-existing [
         entries: ($prev_entries | append $entry)
     } | to json -i 2)
     atomic-save $index_file $index_content
+
+    # Restrict after indexing, so a failure never leaves an untracked backup. Links are skipped: chmod follows them.
+    if $private and ($ptype == "file") and (not (restrict-file-access $dest_path)) {
+        error make { msg: $"Failed to restrict permissions on backup '($dest_path)' of '($target_path)'; fix its permissions manually" }
+    }
 
     $dest_path
 }

@@ -2,7 +2,7 @@ use std/assert
 use ../src/state.nu [ensure-ygg-dirs]
 use ../src/link.nu [is-link-or-junction]
 use ../scripts/release.nu [read-ygg-version]
-use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, snapshot-all, snapshot-tree]
+use helpers.nu [with-temp-ygg, test-link-dir, test-dangling-link, snapshot-all, snapshot-tree, make-module, write-host, run-ygg]
 
 def make-bare-module [home: string, name: string, files: record]: nothing -> string {
     let bare = ($home | path join $"($name).git")
@@ -260,3 +260,52 @@ export def test_remove_refuses_real_home_under_sandbox [] {
     }
 }
 
+
+# `add` may defer only its own variables: a problem of a connected module has to stop the registration
+export def test_add_keeps_problems_of_other_modules [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        make-module $home "old" {
+            "ygg.toml": "name = \"old\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\nrequired_vars = [\"token\"]\n[templates]\n\"t.tmpl\" = \"~/old.conf\"\n",
+            "t.tmpl": "{{ token }}\n"
+        } | ignore
+        write-host $home { modules: [{ name: "old" }] }
+        let host_before = (open --raw ($home | path join "host.toml"))
+
+        let source = ($home | path dirname | path join "src" "fresh")
+        mkdir $source
+        "name = \"fresh\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n[links]\n\"cfg\" = \"~/fresh-cfg\"\n" | save -f ($source | path join "ygg.toml")
+        mkdir ($source | path join "cfg")
+
+        let r = (run-ygg "add" $source "--skip-packages")
+        assert ($r.exit_code != 0) $"($r.stdout)\n($r.stderr)"
+        assert ($r.stderr | str contains "token") $r.stderr
+        assert equal (open --raw ($home | path join "host.toml")) $host_before
+        assert equal ($home | path join "modules" "fresh" | path type) null
+        assert equal ($sb | path join "fresh-cfg" | path type) null
+    }
+}
+
+# a private target is probed like any other BACKUP_REPLACE, before the module is registered
+export def test_add_locked_private_target_does_not_register_module [] {
+    with-temp-ygg { |home|
+        let sb = $env.YGG_SANDBOX
+        write-host $home { modules: [] }
+        let host_before = (open --raw ($home | path join "host.toml"))
+        let source = ($home | path dirname | path join "src" "fresh")
+        mkdir $source
+        "name = \"fresh\"\nos = [\"linux\", \"windows\", \"macos\", \"cachyos\"]\n[secret_files]\n\"c.age\" = \"~/c.txt\"\n" | save -f ($source | path join "ygg.toml")
+        "cipher" | save -f ($source | path join "c.age")
+        let dest = ($sb | path join "c.txt")
+        "mine" | save -f $dest
+
+        let r = (with-env { YGG_MOCK_LOCKED_PATHS: $dest, YGG_NONINTERACTIVE: "1" } {
+            run-ygg "add" $source "--skip-packages"
+        })
+        assert ($r.exit_code != 0) $"($r.stdout)\n($r.stderr)"
+        assert ($r.stderr | str contains "(target_locked)") $r.stderr
+        assert equal (open --raw ($home | path join "host.toml")) $host_before
+        assert equal ($home | path join "modules" "fresh" | path type) null
+        assert equal (open --raw $dest) "mine"
+    }
+}

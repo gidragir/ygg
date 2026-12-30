@@ -1107,3 +1107,208 @@ export def test_lint_submodule_imports_and_default_src_dir [] {
         }
     }
 }
+
+# Write files of a lint fixture module; keys are module-relative paths
+def put-files [dir: string, files: record]: nothing -> nothing {
+    for rel in ($files | columns) {
+        let path = ($dir | path join $rel)
+        mkdir ($path | path dirname)
+        $files | get $rel | save -f $path
+    }
+}
+
+# regression: #84
+export def test_lint_templates_static_errors [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "tpl-bad")
+        [
+            ""
+            "[templates]"
+            '"syntax.tmpl" = "~/o/syntax"'
+            '"undeclared.tmpl" = "~/o/undeclared"'
+            '"link-secret.tmpl" = { target = "~/o/link-secret", mode = "link" }'
+            '"unknown-secret.tmpl" = "~/o/unknown-secret"'
+            '"dir" = "~/o/dir"'
+            '"*.tmpl" = "~/o/glob"'
+            '"gone.tmpl" = "~/o/gone"'
+            '[vars]'
+            'hostname = "x"'
+            '[scope.never.templates]'
+            '"scoped.tmpl" = "~/o/scoped"'
+        ] | str join "\n" | save --append ($d | path join "ygg.toml")
+        put-files $d {
+            "syntax.tmpl": "ok\n{{ 1bad }}\n",
+            "undeclared.tmpl": "{{ nope }}\n",
+            "scoped.tmpl": "{{ nope }}\n",
+            "link-secret.tmpl": "{{ secret.K }}\n",
+            "unknown-secret.tmpl": "{{ secret.NOPE }}\n",
+            "dir/a": "a\n",
+            "secrets.example.toml": "[env]\nK = \"\"\n"
+        }
+
+        let f = (run-lint $d)
+        for c in [
+            { key: "syntax.tmpl", text: "line 2" }
+            { key: "undeclared.tmpl", text: "nope" }
+            { key: "scoped.tmpl", text: "nope" }
+            { key: "link-secret.tmpl", text: "mode = \"link\"" }
+            { key: "unknown-secret.tmpl", text: "secret.NOPE" }
+            { key: "dir", text: "directory" }
+            { key: "*.tmpl", text: "glob" }
+            { key: "gone.tmpl", text: "not found" }
+            { key: "hostname", text: "built-in" }
+        ] {
+            let hits = ($f | where { |r| ($r.target | str contains $c.key) and $r.severity == "error" })
+            assert (($hits | length) >= 1) $c.key
+            assert ($hits | any { |r| $r.detail | str contains $c.text }) $"($c.key): ($hits | to json -r)"
+        }
+        assert equal ($f | where check == "plan") []
+    }
+}
+
+# regression: #84
+export def test_lint_clean_module_with_all_new_sections [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "tpl-clean")
+        [
+            'required_vars = ["email"]'
+            '[vars]'
+            'accent = "blue"'
+            '[templates]'
+            '"public.tmpl" = "~/o/public"'
+            '"private.tmpl" = "~/o/private"'
+            '[secret_files]'
+            '"key.age" = "~/o/key"'
+            '"cfg.sops.yaml" = "~/o/cfg"'
+            '[setup]'
+            'watch = ["config/*.json"]'
+            '[scope.work.vars]'
+            'office = "a"'
+            '[scope.work.templates]'
+            '"work.tmpl" = "~/o/work"'
+        ] | str join "\n" | save --append ($d | path join "ygg.toml")
+        put-files $d {
+            "public.tmpl": "{{ email }} {{ accent }} {{ os }}\n",
+            "private.tmpl": "{{ secret.K }}\n",
+            "work.tmpl": "{{ office }}\n",
+            "key.age": "cipher\n",
+            "cfg.sops.yaml": "a: ENC[x]\n",
+            "config/a.json": "{}\n",
+            "setup.nu": "print ok\n",
+            "secrets.example.toml": "[env]\nK = \"\"\n"
+        }
+        let before = (snapshot-tree $home)
+
+        assert equal (run-lint $d) []
+        assert equal (snapshot-tree $home) $before
+    }
+}
+
+# regression: #84
+export def test_lint_required_var_needs_value_in_fixture [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "tpl-required")
+        "required_vars = [\"email\"]\n[templates]\n\"a.tmpl\" = \"~/o/a\"\n" | save --append ($d | path join "ygg.toml")
+        put-files $d { "a.tmpl": "{{ email }}\n" }
+        assert equal (run-lint $d) []
+
+        put-files $d { "ci/hosts/pc.toml": "[[modules]]\nname = \"tpl-required\"\n" }
+        let f = (run-lint $d)
+        assert equal ($f | where severity == "error" | length) 1
+        assert ($f.0.detail | str contains "email")
+
+        # global [vars] of the fixture count as in host.toml
+        put-files $d { "ci/hosts/pc.toml": "[vars]\nemail = \"a@example.org\"\n[[modules]]\nname = \"tpl-required\"\n" }
+        assert equal (run-lint $d) []
+    }
+}
+
+# regression: #85
+export def test_lint_secret_files [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "sec-bad")
+        [
+            ""
+            "[secret_files]"
+            '"raw.bin" = "~/o/raw"'
+            '"gone.age" = "~/o/gone"'
+            '"x.age" = { target = "~/o/x", provider = "gpg" }'
+        ] | str join "\n" | save --append ($d | path join "ygg.toml")
+        put-files $d { "raw.bin": "x\n", "x.age": "x\n" }
+
+        let f = (run-lint $d)
+        assert equal ($f | where check == "secret_file" | get severity | uniq) ["error"]
+        assert equal ($f | where check == "secret_file" | length) 3
+        assert equal ($f | where check == "plan") []
+    }
+}
+
+# regression: #84
+export def test_lint_watch_without_matches_warns [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "watch-empty")
+        "[setup]\nwatch = [\"config/*.json\"]\n" | save --append ($d | path join "ygg.toml")
+
+        let f = (run-lint $d)
+        assert equal ($f | select severity target) [{ severity: "warn", target: "ygg.toml [setup].watch" }]
+    }
+}
+
+# regression: #84
+export def test_lint_watch_matches_like_the_runtime_hash [] {
+    with-temp-ygg { |home|
+        # a glob whose only matches are directories: their files are hashed
+        let d = (mk-mod $home "watch-dirs")
+        "[setup]\nwatch = [\"config/*\"]\n" | save --append ($d | path join "ygg.toml")
+        put-files $d { "config/sub/a.json": "{}\n" }
+        assert equal (run-lint $d) []
+
+        let b = (mk-mod $home "watch-braces")
+        "[setup]\nwatch = [\"{a,b}.json\"]\n" | save --append ($b | path join "ygg.toml")
+        put-files $b { "a.json": "{}\n" }
+        assert equal (run-lint $b) []
+    }
+}
+
+# regression: #84
+export def test_lint_reports_each_template_problem_once [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "tpl-once")
+        [
+            ""
+            "[templates]"
+            '"a.tmpl" = "~/o/a"'
+            '"table.tmpl" = "~/o/table"'
+            '[vars]'
+            'shell.path = "sh"'
+            '[scope.one.vars]'
+            'x = 1'
+            '[scope.two.vars]'
+            'x = 2'
+            '[scope.three.vars]'
+            'x = 3'
+        ] | str join "\n" | save --append ($d | path join "ygg.toml")
+        put-files $d { "a.tmpl": "{{ nope }}\n", "table.tmpl": "{{ shell }}\n" }
+
+        let f = (run-lint $d)
+        assert equal ($f | where { |r| $r.detail | str contains "nope" } | length) 1
+        # found only by the plan: still once, not once per OS and scope set
+        assert equal ($f | where { |r| $r.detail | str contains "is a table" } | length) 1
+    }
+}
+
+# regression: #84
+export def test_lint_ignores_deployed_templates_of_the_host [] {
+    with-temp-ygg { |home|
+        let d = (mk-mod $home "tpl-deployed")
+        "[templates]\n\"a.tmpl\" = \"~/o/a\"\n" | save --append ($d | path join "ygg.toml")
+        put-files $d { "a.tmpl": "x\n" }
+        mkdir ($home | path join ".state")
+        { schema_version: 1, templates: { "/gone": { module: "tpl-deployed", key: "a.tmpl", mode: "link", private: false } } }
+        | to json | save -f ($home | path join ".state" "state.json")
+        let before = (snapshot-tree $home)
+
+        assert equal (run-lint $d) []
+        assert equal (snapshot-tree $home) $before
+    }
+}

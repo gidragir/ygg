@@ -2,10 +2,11 @@
 # Yggdrasil configuration manager — Module updates, copy sync status, and status table
 
 use ../manifest.nu [load-container-settings, load-host-config, load-module-manifest, collect-scope-container-files, resolve-effective-plan]
-use ../link.nu [link-target-matches, resolve-link-targets, compute-link-ops, normalize-case]
+use ../link.nu [link-target-matches, normalize-case]
 use ../state.nu [detect-host-os, load-state]
 use ../container.nu [discover-stacks, detect-container-runtime, list-running-projects, container-status-label]
 use ../pkg.nu [run-with-timeout]
+use ../change_plan.nu [build-change-plan]
 use repo.nu [checkout-module-ref]
 
 const GIT_NET_TIMEOUT_SEC = 120
@@ -131,7 +132,8 @@ export def update-modules [ygg_home: string]: nothing -> list<record> {
 
 # Read-only 3-way status of every tracked copy (RFC-004):
 # conflict = both sides differ from each other and from the baseline (or no baseline yet);
-# pending_save = changed only on the host. Rows: { dest, module, status } for those two cases.
+# pending_save = changed only on the host; template_modified = a rendered template was edited on the
+# host (it never travels back into a module). Rows: { dest, module, status } for those cases.
 export def copy-sync-status [state: record]: nothing -> table<dest: string, module: string, status: string> {
     mut rows = []
     for dest in ($state.copies | columns) {
@@ -146,7 +148,11 @@ export def copy-sync-status [state: record]: nothing -> table<dest: string, modu
         if $host_hash == $mod_hash {
             continue
         }
-        let status = if ($baseline == "") or (($host_hash != $baseline) and ($mod_hash != $baseline)) {
+        let rendered = ($state.templates? | default {} | get -o $dest)
+        let is_template = ($rendered != null) and ($rendered.artifact? == $src)
+        let status = if $is_template {
+            if $host_hash != $baseline { "template_modified" } else { "" }
+        } else if ($baseline == "") or (($host_hash != $baseline) and ($mod_hash != $baseline)) {
             "conflict"
         } else if ($host_hash != $baseline) and ($mod_hash == $baseline) {
             "pending_save"
@@ -204,9 +210,9 @@ export def modules-status [ygg_home: string, --all]: nothing -> table {
     # and planned link checks; fall back to per-module discovery when any manifest is broken ("?").
     let plan_ctx = (try {
         let plan = (resolve-effective-plan $ygg_home)
-        let resolved = (resolve-link-targets $plan)
-        let ops = (compute-link-ops $ygg_home $resolved)
-        let target_keys = ($resolved.targets? | default [] | each { |t| $"($t.module)\u{0}(normalize-case $t.dest)" })
+        let change = (build-change-plan $ygg_home $plan --state $state)
+        let ops = $change.ops
+        let target_keys = ($change.resolved.targets? | default [] | each { |t| $"($t.module)\u{0}(normalize-case $t.dest)" })
         let link_issue_mods = ($ops | where { |o|
             ($o.op not-in ["OK", "PRUNE"]) and ($"($o.module)\u{0}(normalize-case $o.dest)" in $target_keys)
         } | get -o module | default [] | uniq)
@@ -291,7 +297,7 @@ export def modules-status [ygg_home: string, --all]: nothing -> table {
             branch: $git_info.branch,
             dirty: $git_info.dirty,
             links_ok: $links_ok,
-            sync_conflicts: ($mod_sync | where { |r| $r.status == "conflict" } | length),
+            sync_conflicts: ($mod_sync | where { |r| $r.status in ["conflict", "template_modified"] } | length),
             pending_save: ($mod_sync | where { |r| $r.status == "pending_save" } | length),
             containers: $containers_col
         }

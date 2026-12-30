@@ -6,7 +6,7 @@ use manifest.nu [load-module-manifest, list-module-scopes, extract-scope-tokens]
 use pkg.nu [KNOWN_PKG_MANAGERS]
 
 # Subcommands hidden from generated completions (SDK helpers for setup.nu)
-const SDK_SUBCOMMANDS = ["onchange", "merge-json", "export-secrets", "safe-link", "fetch-archive"]
+const SDK_SUBCOMMANDS = ["onchange", "merge-json", "export-secrets", "safe-link", "fetch-archive", "fetch-github-release", "ensure-file-lines"]
 # Internal machine-readable subcommands hidden from user-facing completions
 const HIDDEN_SUBCOMMANDS = ["__complete"]
 export const COMPLETE_KINDS = ["modules", "scopes", "commands"]

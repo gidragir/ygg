@@ -9,15 +9,39 @@ export def is-path-absolute [p: string]: nothing -> bool {
     ($p | str starts-with "/") or ($p | str starts-with "\\") or ($p | str starts-with "~") or ($p =~ '^[A-Za-z]:')
 }
 
+# A literal path as a glob pattern: forward slashes, with glob syntax characters escaped
+def escape-glob [p: string]: nothing -> string {
+    $p | str replace --all "\\" "/" | str replace --all --regex '([?*\[\](){}<>$,:])' '\$1'
+}
+
+# Type of what a path leads to; a broken or cyclic link stays "symlink"
+def target-type [p: string]: nothing -> any {
+    $p | path expand | path type
+}
+
+# All files and directories under a literal directory path
+def glob-tree [dir: string]: nothing -> list<string> {
+    try { glob $"(escape-glob $dir | str trim --right --char '/')/**/*" } catch { [] }
+}
+
 # Aggregate SHA-256 of all files matched by watch_globs (directories recursively).
 # Relative globs are resolved against base_dir; entries are "<path relative to base_dir>:<sha256>".
+# Links to files count as their target. A link to a directory is entered only when a literal pattern
+# names it: links met by a glob or inside a directory are not followed, so loops cannot recurse.
 export def hash-watch-set [watch_globs: list<string>, base_dir: string]: nothing -> string {
     mut files: list<string> = []
     for pattern in $watch_globs {
-        let resolved_pattern = if (is-path-absolute $pattern) {
+        let is_absolute = (is-path-absolute $pattern)
+        let resolved_pattern = if $is_absolute {
             $pattern
         } else {
             ($base_dir | path join $pattern)
+        }
+        # base_dir is literal: its (), [] and the like must not act as glob syntax
+        let glob_pattern = if $is_absolute {
+            $pattern | str replace --all '\' '/'
+        } else {
+            (escape-glob $base_dir | str trim --right --char '/') + "/" + ($pattern | str replace --all '\' '/')
         }
 
         # RFC-001: never call `path exists` / `path type` on a glob pattern (Win32 File API)
@@ -29,11 +53,11 @@ export def hash-watch-set [watch_globs: list<string>, base_dir: string]: nothing
         }
 
         if $is_exact {
-            let ptype = ($resolved_pattern | path type)
+            let ptype = (target-type $resolved_pattern)
             if ($ptype == "dir") {
-                let dir_files = (try { glob (($resolved_pattern | path join "**" "*") | str replace --all '\' '/') } catch { [] })
+                let dir_files = (glob-tree $resolved_pattern)
                 for df in $dir_files {
-                    if (($df | path type) == "file") {
+                    if (target-type $df) == "file" {
                         $files = ($files | append ($df | path expand))
                     }
                 }
@@ -41,17 +65,17 @@ export def hash-watch-set [watch_globs: list<string>, base_dir: string]: nothing
                 $files = ($files | append ($resolved_pattern | path expand))
             }
         } else {
-            let matched = (try { glob ($resolved_pattern | str replace --all '\' '/') } catch { [] })
+            let matched = (try { glob $glob_pattern } catch { [] })
             for m in $matched {
                 let ptype = ($m | path type)
                 if ($ptype == "dir") {
-                    let dir_files = (try { glob (($m | path join "**" "*") | str replace --all '\' '/') } catch { [] })
+                    let dir_files = (glob-tree $m)
                     for df in $dir_files {
-                        if (($df | path type) == "file") {
+                        if (target-type $df) == "file" {
                             $files = ($files | append ($df | path expand))
                         }
                     }
-                } else if ($ptype == "file") {
+                } else if (target-type $m) == "file" {
                     $files = ($files | append ($m | path expand))
                 }
             }

@@ -1,17 +1,17 @@
 # Installing `ygg-cli` with `mise`
 
-`ygg` requires Nushell (`nu >= 0.116`). Add both tools to your global or project `mise.toml`:
+`ygg` requires Nushell (`nu >= 0.118`). Add both tools to your global or project `mise.toml`:
 
 ```toml
 [tools]
-nushell = ">=0.116"
+nushell = ">=0.118"
 "github:gidragir/ygg" = "latest"
 ```
 
 Or install directly from the CLI:
 
 ```bash
-mise use -g "nushell@>=0.116"
+mise use -g "nushell@>=0.118"
 mise use -g "github:gidragir/ygg"
 ```
 

@@ -24,7 +24,8 @@ export def with-temp-ygg [action: closure]: nothing -> nothing {
             YGG_HOME: $ygg_home,
             YGG_SANDBOX: $ygg_sandbox,
             YGG_MOCK_PKG_LOG: "",
-            YGG_MOCK_ENGINE_VERSION: ""
+            YGG_MOCK_ENGINE_VERSION: "",
+            SOPS_AGE_KEY_FILE: ""
         } {
             do $action $ygg_home
         }
@@ -159,4 +160,27 @@ export def prepend-path-env [bin_dir: string]: nothing -> record {
     let raw = ($env | get $path_key)
     let cur = if (($raw | describe) starts-with "list") { $raw | str join (char esep) } else { $raw | into string }
     {} | insert $path_key ([$bin_dir, $cur] | str join (char esep))
+}
+
+# Create $home/modules/<name> from a record of { "relative/path": content }; requires ygg.toml
+export def make-module [home: string, name: string, files: record]: nothing -> string {
+    if "ygg.toml" not-in ($files | columns) {
+        error make { msg: $"make-module '($name)': files must include ygg.toml" }
+    }
+    let dir = ($home | path join "modules" $name)
+    for rel in ($files | columns) {
+        let path = ($dir | path join $rel)
+        mkdir ($path | path dirname)
+        $files | get $rel | save -f $path
+    }
+    $dir
+}
+
+export def write-host [home: string, cfg: record]: nothing -> nothing {
+    $cfg | to toml | save -f ($home | path join "host.toml")
+}
+
+# Run the real CLI in a child process; YGG_* come from the test environment
+export def --wrapped run-ygg [...args: string]: nothing -> record<exit_code: int, stdout: string, stderr: string> {
+    ^$nu.current-exe $YGG_CLI_BIN ...$args | complete
 }

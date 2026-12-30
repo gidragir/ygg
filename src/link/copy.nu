@@ -2,7 +2,7 @@
 # 3-way hash copy sync, pruning, and reverse save capture ([save] & Windows single-file links)
 
 use ../state.nu [load-state, save-state]
-use primitives.nu [is-link-or-junction]
+use primitives.nu [is-link-or-junction, normalize-case]
 use backup.nu [backup-with-notice]
 use resolve.nu [resolve-link-targets]
 
@@ -25,7 +25,8 @@ export def plan-copy-sync [
     dest: string,
     force: bool,
     --src-hash: any = null,
-    --dest-hash: any = null
+    --dest-hash: any = null,
+    --one-way
 ]: nothing -> record<op: string, detail: string, src_hash: string, dest_hash: string, copy_record: record> {
     let last = (($state.copies | get -o $dest).last_synced_hash? | default "")
     let src_hash = if ($src_hash != null) { $src_hash } else { file-hash $src }
@@ -38,6 +39,29 @@ export def plan-copy-sync [
             src_hash: $src_hash, dest_hash: $dest_hash,
             copy_record: { module: $module_name, src: $src, dest: $dest, last_synced_hash: $h }
         }
+    }
+
+    # Templates: the source is rendered output, so nothing is ever copied from the host into it
+    if $one_way {
+        if not $src_exists {
+            return (do $res "OK" "none" $last)
+        }
+        if not $dest_exists {
+            return (do $res "COPY" "seeded_host" $src_hash)
+        }
+        if $src_hash == $dest_hash {
+            return (do $res "OK" (if $last == $src_hash { "none" } else { "already_synced" }) $src_hash)
+        }
+        if $force {
+            return (do $res "COPY" "force_to_host" $src_hash)
+        }
+        if $last == "" {
+            return (do $res "CONFLICT" "conflict" "")
+        }
+        if $dest_hash == $last {
+            return (do $res "COPY" "pushed_to_host" $src_hash)
+        }
+        return (do $res "CONFLICT" "target_modified" $last)
     }
 
     if $force and ($src_exists or $dest_exists) {
@@ -136,9 +160,27 @@ export def save-copied-files [
     mut state = (load-state $ygg_home)
     mut saved = []
 
+    # Templates and private files are written from the module only: capturing one would put rendered
+    # or decrypted content into the module repository
+    let templates = ($state.templates? | default {})
+    let managed = ($templates | columns | append ($state.secret_files? | default {} | columns)
+        | each { |d| normalize-case $d })
+    for dest in ($templates | columns) {
+        if ($dest | path type) != "file" {
+            continue
+        }
+        let rec = ($templates | get $dest)
+        if (open --raw $dest | into binary | hash sha256) != ($rec.output_hash? | default "") {
+            print -e $"[ygg] Warning: Skipping '($dest)': it is rendered from template '($rec.key? | default '')' of module '($rec.module? | default '')'. Move the change into the template."
+        }
+    }
+
     # 1. Update from state.copies
     let tracked_copies = ($state.copies | columns)
     for dest in $tracked_copies {
+        if (normalize-case $dest) in $managed {
+            continue
+        }
         let entry = ($state.copies | get $dest)
         let src = $entry.src
         let pt: any = ($dest | path type)
@@ -201,7 +243,7 @@ export def save-copied-files [
         }
 
         for dest in $matches {
-            if $dest in $tracked_copies {
+            if ($dest in $tracked_copies) or ((normalize-case $dest) in $managed) {
                 continue
             }
             let pt: any = ($dest | path type)

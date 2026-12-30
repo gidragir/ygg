@@ -2,7 +2,8 @@
 use std/assert
 use ../src/state.nu *
 use ../src/doctor.nu [read-windows-acl, is-windows-acl-insecure]
-use helpers.nu [with-temp-ygg, test-link-dir, stat-mode, write-mock-cli]
+use ../src/link.nu [backup-with-notice]
+use helpers.nu [with-temp-ygg, test-link-dir, stat-mode, write-mock-cli, prepend-path-env]
 
 export def test_state_roundtrip_and_dirs [] {
     with-temp-ygg { |home|
@@ -438,7 +439,7 @@ export def test_rotate_backups_removes_orphans_when_no_dirs_exist [] {
 # regression: #54
 export def test_apply_steps_order_and_collect_service_trigger_keys [] {
     with-temp-ygg { |home|
-        assert equal $APPLY_STEPS ["prune_packages", "packages", "links", "env", "setup", "services", "containers", "finalize"]
+        assert equal $APPLY_STEPS ["prune_packages", "packages", "templates", "links", "env", "secret_files", "setup", "services", "containers", "finalize"]
         begin-journal-transaction $home { modules: [] }
         let j = (open ($home | path join ".state" "journal.json"))
         assert equal ($j.steps | columns) $APPLY_STEPS
@@ -446,6 +447,7 @@ export def test_apply_steps_order_and_collect_service_trigger_keys [] {
         # When both env and setup are PENDING and links is COMMITTED, fail-journal-transaction blames env first
         record-journal-step $home "prune_packages" "COMMITTED"
         record-journal-step $home "packages" "COMMITTED"
+        record-journal-step $home "templates" "COMMITTED"
         record-journal-step $home "links" "COMMITTED"
         fail-journal-transaction $home "env exploded"
         assert equal (check-pending-journal $home).failed_step "env"
@@ -657,6 +659,7 @@ export def test_state_dual_import_facade_and_directory [] {
             "resolve-documents-dir" "expand-target-path" "has-wildcard" "resolve-dir-path" "to-win32-path"
             "load-state" "save-state" "restrict-file-access" "stage-atomic-file" "atomic-save"
             "gc-state-hashes" "collect-active-hash-keys"
+            "default-state" "inspect-state-file" "normalize-state" "migrate-state-file"
             "check-process-alive" "acquire-host-lock" "release-host-lock"
             "begin-journal-transaction" "record-journal-step" "fail-journal-transaction"
             "commit-journal-transaction" "check-pending-journal"
@@ -696,5 +699,128 @@ export def test_state_and_expand_non_ascii_path_with_spaces [] {
         let bkp = (backup-existing $nested_home $target --backup-id "nonascii")
         assert ($bkp | path exists)
         assert equal (open --raw $bkp) "содержимое"
+    }
+}
+
+# regression: #86
+export def test_state_v0_read_is_pure [] {
+    with-temp-ygg { |home|
+        mkdir ($home | path join ".state")
+        let f = ($home | path join ".state" "state.json")
+        '{"links":{},"hashes":{"env":"h"}}' | save -f $f
+        let before = (open --raw $f)
+        let st = (load-state $home)
+        assert equal $st.schema_version 1
+        assert equal $st.templates {}
+        assert equal $st.secret_files {}
+        assert equal $st.hashes.env "h"
+        assert equal (open --raw $f) $before
+        assert equal (inspect-state-file $home).status "outdated"
+    }
+}
+
+# regression: #86
+export def test_migrate_state_file_writes_v1_and_bak [] {
+    with-temp-ygg { |home|
+        mkdir ($home | path join ".state")
+        let f = ($home | path join ".state" "state.json")
+        '{"links":{}}' | save -f $f
+        assert (migrate-state-file $home)
+        assert equal (open $f).schema_version 1
+        assert equal (open --raw ($home | path join ".state" "state.json.bak")) '{"links":{}}'
+        assert (not (migrate-state-file $home)) "second call is a no-op"
+    }
+}
+
+# regression: #86
+export def test_inspect_state_file_statuses [] {
+    with-temp-ygg { |home|
+        assert equal (inspect-state-file $home).status "missing"
+        mkdir ($home | path join ".state")
+        let f = ($home | path join ".state" "state.json")
+        for c in [
+            { raw: '{broken', status: "corrupt" }
+            { raw: '[1]', status: "corrupt" }
+            { raw: '{"schema_version":"1"}', status: "corrupt" }
+            { raw: '{"schema_version":1}', status: "ok" }
+            { raw: '{"schema_version":2}', status: "newer" }
+        ] {
+            $c.raw | save -f $f
+            assert equal (inspect-state-file $home).status $c.status $c.raw
+        }
+        let err = (try { load-state $home; "" } catch { |e| $e.msg })
+        assert ($err | str contains "newer ygg")
+        assert ($err | str contains "ygg self-update")
+    }
+}
+
+export def test_atomic_save_binary_roundtrip [] {
+    with-temp-ygg { |home|
+        let f = ($home | path join "k.bin")
+        atomic-save $f 0x[ff 00 0d 0a 41] --private
+        assert equal (open --raw $f | into binary) 0x[ff 00 0d 0a 41]
+    }
+}
+
+export def test_journal_idle_steps_are_committed [] {
+    with-temp-ygg { |home|
+        begin-journal-transaction $home {} --idle-steps ["links", "env"] | ignore
+        let j = (open ($home | path join ".state" "journal.json"))
+        assert equal $j.steps.links "COMMITTED"
+        assert equal $j.steps.templates "PENDING"
+    }
+}
+
+# regression: #86
+export def test_default_and_normalized_state_shape [] {
+    with-temp-ygg { |home|
+        let d = (default-state)
+        assert equal $d { schema_version: 1, links: {}, copies: {}, hashes: {}, packages: {}, acks: {}, containers: [], templates: {}, secret_files: {} }
+        assert equal (load-state $home) $d
+        assert equal (normalize-state {}) $d
+    }
+}
+
+# regression: #86
+export def test_non_integer_schema_version_is_corrupt_on_load [] {
+    with-temp-ygg { |home|
+        mkdir ($home | path join ".state")
+        let f = ($home | path join ".state" "state.json")
+        '{"schema_version":"1"}' | save -f $f
+        let err = (try { load-state $home; "" } catch { |e| $e.msg })
+        assert ($err | str contains "Cannot parse")
+        assert (not (migrate-state-file $home))
+        assert equal (open --raw $f) '{"schema_version":"1"}'
+    }
+}
+
+export def test_private_backup_restricts_moved_file [] {
+    with-temp-ygg { |home|
+        let log = ($home | path join "icacls.log")
+        let a = ($home | path join "a.txt")
+        let b = ($home | path join "b.txt")
+        let c = ($home | path join "c.txt")
+        for f in [$a $b $c] { "x" | save -f $f }
+        with-env { YGG_MOCK_ICACLS_LOG: $log } {
+            let ba = (backup-existing $home $a --private)
+            let bb = (backup-with-notice $home $b --private)
+            backup-existing $home $c | ignore
+            let restricted = (open --raw $log | lines | where { |l| $l starts-with "restrict:" and ($l | str ends-with ".txt") })
+            assert equal $restricted [$"restrict:($ba)", $"restrict:($bb)"]
+        }
+    }
+}
+
+export def test_documents_dir_from_registry_without_powershell [] {
+    with-temp-ygg { |home|
+        let bin = ($home | path join "mock-bin")
+        let ps_log = ($home | path join "ps-called.log")
+        for name in ["pwsh" "powershell"] {
+            write-mock-cli $bin $name $"echo called >> '($ps_log)'; exit 1" $"echo called>>\"($ps_log)\"\r\nexit /b 1"
+        }
+        with-env (prepend-path-env $bin | merge { YGG_MOCK_DOCUMENTS_REG: "%YGG_T_BASE%\\Docs", YGG_T_BASE: $home }) {
+            assert equal (resolve-documents-dir) $"($home)\\Docs"
+        }
+        assert equal ($ps_log | path exists) false
     }
 }

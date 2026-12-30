@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: 'v0.4.0'
+      nu-version:
+        description: 'Nushell version used to run the engine'
+        required: false
+        type: string
+        default: '0.116.1'
       module-path:
         description: 'Path to the module inside the caller repository'
         required: false
@@ -54,7 +59,7 @@ jobs:
       - name: Setup Nushell
         uses: hustcer/setup-nu@v3
         with:
-          version: '0.116.1'
+          version: ${{ inputs.nu-version }}
 
       - name: Compute matrix
         id: plan
@@ -193,7 +198,7 @@ jobs:
       - name: Setup Nushell
         uses: hustcer/setup-nu@v3
         with:
-          version: '0.116.1'
+          version: ${{ inputs.nu-version }}
 
       - name: Setup mise
         if: ${{ needs.matrix.outputs.has-mise == 'true' && inputs.packages }}
@@ -288,7 +293,7 @@ jobs:
         uses: hustcer/setup-nu@v3
         continue-on-error: true
         with:
-          version: '0.116.1'
+          version: ${{ inputs.nu-version }}
 
       - name: Fallback install Nushell
         shell: sh

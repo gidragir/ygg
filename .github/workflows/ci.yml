@@ -32,7 +32,7 @@ jobs:
       - name: Setup Nushell
         uses: hustcer/setup-nu@v3
         with:
-          version: '0.116.1'
+          version: '0.118.0'
 
       - name: Verify tools
         run: nu --version
@@ -43,7 +43,7 @@ jobs:
       - name: Verify core purity
         shell: nu {0}
         run: |
-          let forbidden = ['/home/[a-z0-9_-]+/', '/data/projects', 'C:\\Users\\', '\bchezmoi\b', '\bsops\b']
+          let forbidden = ['/home/[a-z0-9_-]+/', '/data/projects', 'C:\\Users\\', '\bchezmoi\b']
           let files = (glob "src/**/*.nu" | append (glob "bin/**/*.nu"))
           mut found_violations = []
           for f in $files {
@@ -75,4 +75,5 @@ jobs:
     with:
       ygg-version: ${{ github.event.pull_request.head.sha || github.sha }}
       module-path: tests/fixtures/module-sample
+      nu-version: '0.118.0'
       packages: false

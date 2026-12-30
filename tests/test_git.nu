@@ -2,9 +2,9 @@
 # Unit tests for src/git/ submodules and generate-ygg-lock optimizations
 
 use std/assert
-use helpers.nu [with-temp-ygg]
+use helpers.nu [with-temp-ygg, write-mock-cli, prepend-path-env]
 use ../src/state.nu [ensure-ygg-dirs]
-use ../src/git.nu [generate-ygg-lock, verify-ygg-lock]
+use ../src/git.nu [generate-ygg-lock, verify-ygg-lock, ygg-lock-current]
 
 def init-test-git-module [dir: string, name: string]: nothing -> string {
     mkdir $dir
@@ -129,5 +129,49 @@ export def test_git_lock_repeated_call_skips_rewrite [] {
         assert equal $lock2 $lock1
         assert equal $content2 $content1
         assert equal $mtime2 $mtime1
+    }
+}
+
+export def test_ygg_lock_current_detects_head_and_module_set [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let mod_dir = ($home | path join "modules" "lock-mod")
+        init-test-git-module $mod_dir "lock-mod" | ignore
+        let plan = { modules: [{ name: "lock-mod", dir: $mod_dir }] }
+        generate-ygg-lock $home $plan | ignore
+        assert (ygg-lock-current $home $plan)
+
+        "x" | save -f ($mod_dir | path join "new.txt")
+        ^git -C $mod_dir add . | complete | ignore
+        ^git -c user.email=test@example.com -c user.name=Tester -C $mod_dir commit -q -m "second" | complete | ignore
+        assert (not (ygg-lock-current $home $plan))
+
+        generate-ygg-lock $home $plan | ignore
+        assert (ygg-lock-current $home $plan)
+        let plan_without = { modules: [] }
+        assert (not (ygg-lock-current $home $plan_without))
+
+        rm ($home | path join "ygg.lock")
+        assert (not (ygg-lock-current $home $plan))
+    }
+}
+
+export def test_ygg_lock_current_reads_packed_refs_without_git [] {
+    with-temp-ygg { |home|
+        ensure-ygg-dirs $home
+        let mod_dir = ($home | path join "modules" "packed-mod")
+        init-test-git-module $mod_dir "packed-mod" | ignore
+        let plan = { modules: [{ name: "packed-mod", dir: $mod_dir }] }
+        generate-ygg-lock $home $plan | ignore
+        ^git -C $mod_dir pack-refs --all | complete | ignore
+        assert equal (($mod_dir | path join ".git" "refs" "heads" "main") | path type) null
+
+        let bin = ($home | path join "mock-bin")
+        let git_log = ($home | path join "git-calls.log")
+        write-mock-cli $bin "git" $"echo called >> '($git_log)'; exit 9" $"echo called>>\"($git_log)\"\r\nexit /b 9"
+        with-env (prepend-path-env $bin) {
+            assert (ygg-lock-current $home $plan)
+        }
+        assert equal ($git_log | path exists) false
     }
 }

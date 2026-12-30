@@ -31,8 +31,14 @@ def find-failed-step [steps: record]: nothing -> string {
     ""
 }
 
-# Begin transaction journal in $YGG_HOME/.state/journal.json (RFC-043)
-export def begin-journal-transaction [ygg_home: string, plan: record, command: string = "apply"]: nothing -> string {
+# Begin transaction journal in $YGG_HOME/.state/journal.json (RFC-043).
+# Steps listed in --idle-steps have no work and are recorded as COMMITTED right away.
+export def begin-journal-transaction [
+    ygg_home: string,
+    plan: record,
+    command: string = "apply",
+    --idle-steps: list<string> = []
+]: nothing -> string {
     ensure-ygg-dirs $ygg_home
     let state_dir = ($ygg_home | path join ".state")
     # Snapshot pre-transaction state.json.bak once before any mutation (ADR-01).
@@ -43,7 +49,7 @@ export def begin-journal-transaction [ygg_home: string, plan: record, command: s
     let journal_file = ($state_dir | path join "journal.json")
     let plan_str = ($plan | to json)
     let plan_hash = ($plan_str | hash sha256)
-    let steps = ($APPLY_STEPS | reduce -f {} { |k, acc| $acc | insert $k "PENDING" })
+    let steps = ($APPLY_STEPS | reduce -f {} { |k, acc| $acc | insert $k (if $k in $idle_steps { "COMMITTED" } else { "PENDING" }) })
     let payload = {
         version: 2,
         pid: $nu.pid,

@@ -1,12 +1,12 @@
 # 🌳 Yggdrasil (`ygg`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Nushell](https://img.shields.io/badge/Nushell->=_0.116-green.svg)](https://www.nushell.sh/)
+[![Nushell](https://img.shields.io/badge/Nushell->=_0.118-green.svg)](https://www.nushell.sh/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey.svg)](#)
 [![Tests](https://img.shields.io/badge/Tests-124%20passed-success.svg)](#-testing--development)
 
 > **Fast, declarative, multi-module dotfiles and configuration manager powered by [Nushell](https://www.nushell.sh/).**  
-> *No template engines. First-class Windows Non-Admin support. 3-way GUI copy sync. Transactional safety.*
+> *Logic-free templates. First-class Windows Non-Admin support. 3-way GUI copy sync. Transactional safety.*
 
 ---
 
@@ -15,7 +15,7 @@
 Traditional dotfile managers either rely on complex templating engines (`.tmpl`, Jinja, Go templates) that break syntax highlighting in your editor, or struggle in corporate environments where Windows Administrator privileges and Developer Mode are restricted.
 
 `ygg` takes a different approach:
-* **Zero Template Complexity:** All declarations are flat, native `TOML` files (`links.toml`, `packages.toml`, etc.). Dotfile sources remain pure, unpolluted, syntax-valid files.
+* **Plain Files First:** All declarations are flat, native `TOML` files (`links.toml`, `packages.toml`, etc.). Dotfile sources stay pure, syntax-valid files; only the files you list in [`[templates]`](#-templates-variables-and-encrypted-files) get `{{ name }}` substitution (no loops, conditions or filters).
 * **Modular Multi-Repo Architecture:** Split your configuration into modular Git repositories or local folders (e.g. `base`, `desktop`, `work-configs`, `ai-stack`) and combine them per machine.
 * **First-Class Windows Non-Admin:** Works out-of-the-box on Windows 11 / Server without administrative rights or Developer Mode using NTFS Directory Junctions (`mklink /J`), 3-way hash copy synchronization, and user-space `.cmd` shims.
 * **Bidirectional 3-Way GUI Sync (`ygg save`):** Automatically track host-side modifications made by external GUI applications (such as Windows Terminal, GlazeWM, VSCode) back into your module repositories without git conflicts.
@@ -27,7 +27,7 @@ Traditional dotfile managers either rely on complex templating engines (`.tmpl`,
 
 ## ⚡ Quick Start & Installation
 
-Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid collisions with Yggdrasil Network), while the installed CLI command remains **`ygg`**. All package managers pull in Nushell (`nu >= 0.116`) as a dependency.
+Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid collisions with Yggdrasil Network), while the installed CLI command remains **`ygg`**. All package managers pull in Nushell (`nu >= 0.118`) as a dependency.
 
 ### Linux
 
@@ -37,7 +37,7 @@ Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid 
   ```
 * **mise:**
   ```bash
-  mise use -g "nushell@>=0.116" "github:gidragir/ygg"
+  mise use -g "nushell@>=0.118" "github:gidragir/ygg"
   ```
 * **Bootstrap script (SHA256-verified release archive):**
   ```bash
@@ -52,7 +52,7 @@ Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid 
   ```
 * **mise:**
   ```bash
-  mise use -g "nushell@>=0.116" "github:gidragir/ygg"
+  mise use -g "nushell@>=0.118" "github:gidragir/ygg"
   ```
 * **Bootstrap script (SHA256-verified release archive):**
   ```bash
@@ -68,7 +68,7 @@ Package-manager distributions use the unique package ID **`ygg-cli`** (to avoid 
   ```
 * **mise:**
   ```powershell
-  mise use -g "nushell@>=0.116" "github:gidragir/ygg"
+  mise use -g "nushell@>=0.118" "github:gidragir/ygg"
   ```
 * **Bootstrap script (SHA256-verified release archive):**
   ```powershell
@@ -124,7 +124,7 @@ ygg <command> [options]
 | **`init`** | `[name] [--os <list>]` | Initialize a new module in the current directory with `ygg.toml` and `.gitignore`. |
 | **`add`** | `<source> [-s, --scope <scopes>] [--dry-run] [--force]` | Clone or link a module (`owner/repo`, Git URL, or local path) and apply it. Accepts inline scopes: `repo@work,pc`. |
 | **`remove`** | `<name> [--force]` | Safely unlink managed files and remove module configuration, guarding against uncommitted work. |
-| **`apply`** | `[-n, --dry-run] [-f, --force] [--sandbox <path>]` | Execute the full pipeline: install packages, deploy links, export environment, and run `setup.nu` hooks. |
+| **`apply`** | `[-n, --dry-run] [-f, --force] [--refresh-secrets] [--timing] [--sandbox <path>]` | Execute the full pipeline: install packages, render templates, deploy links, export environment, write private files, and run `setup.nu` hooks. Steps with nothing to do are skipped. |
 | **`diff`** | `[--sandbox <path>]` | Dry-run preview of planned symlink and copy operations without modifying the filesystem. Uses structured exit codes (`0` clean, `2` drift, `3` manifest/preflight). |
 | **`doctor`** | `[--json] [--fix] [-y] [--ack-shadow]` | Read-only host audit: checks broken links, orphan files, collisions, permission leaks, and uncommitted edits. Uses structured exit codes (`0` clean, `2` findings/warnings, `3` manifest/preflight). `--fix` repairs safe findings; `--ack-shadow` marks reviewed backup-shadow warnings as `info` until a newer backup of the same path appears. |
 | **`lint`** | `[path] [--packages] [--os <list>] [--json]` | Read-only module validation (schemas, sources across all scopes, scope syntax, `setup.nu`, plan simulation, compose files, and optional package probes) in isolated sandboxes. Uses structured exit codes (`0` clean, `2` findings/warnings, `3` manifest/preflight). |
@@ -180,6 +180,11 @@ ygg completions carapace | save -f ($env.APPDATA | path join "carapace" "specs" 
   Exports requested secrets from `~/.ygg/secrets.toml` into a target `.env` file with strict shell escaping.
 * **`ygg safe-link <src> <dest> [--mode <mode>]`**  
   Creates a link or junction, automatically backing up any preexisting real file or folder to safety backups.
+* **`ygg fetch-github-release <owner/repo> --asset-pattern <re> --dest <dir> [--tag <tag>]`**  
+  Downloads exactly one matching release asset into `<dir>`. An archive replaces `<dir>` (old content is backed up). With `--tag`, a repeated call does not access the network. `GITHUB_TOKEN` is used when set.
+* **`ygg ensure-file-lines <path> --header <line> --lines <json-array>`**  
+  Adds missing lines to the section that starts with `<line>`, keeping the file mode, line endings and symlink.
+* **`ygg-context`** (SDK command in `setup.nu`) returns `{ dry_run, sandbox, force, scopes, module_dir, ygg_home }`.
 
 ---
 
@@ -241,6 +246,99 @@ env = { WORK_ENV = "production", VAULT_ADDR = "https://vault.internal" }
 [scope.windows]
 links = { "powershell/profile.ps1" = "~/Documents/PowerShell/Microsoft.PowerShell_profile.ps1" }
 ```
+
+---
+
+## 🧩 Templates, Variables and Encrypted Files
+
+Available since ygg `1.0.0`; needs Nushell `>= 0.118`.
+
+```toml
+# ygg.toml
+name = "app"
+os = ["linux", "windows", "macos"]
+required_vars = ["email"]           # must be set by the module or the host
+
+[vars]
+accent = "blue"
+shell.path = "/usr/bin/fish"
+
+[scope.windows.vars]
+shell.path = "pwsh.exe"
+
+[templates]
+"git/config.tmpl" = "~/.gitconfig"  # short form
+
+[templates."app/config.toml.tmpl"]
+target = "~/.config/app/config.toml"   # string or list of strings
+mode = "copy"                          # "link" (default for public) or "copy"
+private = false
+on_change = "app reload"
+
+[secret_files."ssh/config.age"]
+target = "~/.ssh/config"
+provider = "age"                       # optional: *.age -> age, *.sops.* -> sops
+
+[setup]
+watch = ["config/*.json"]
+```
+
+### Placeholders
+
+```text
+accent = {{ accent }}
+shell  = {{ shell.path }}
+token  = {{ secret.API_TOKEN }}
+literal braces: \{{ not a placeholder }}
+```
+
+* Built-in names: `os`, `distro`, `arch`, `hostname`, `user`, `scopes`, `home`, `secret`. They cannot be redefined in `[vars]`.
+* Lists are inserted as JSON; a table used as a value is an error. Substitution is single-pass.
+* Variable priority, lowest first: module `[vars]`, `[scope.<name>.vars]` of active scopes, global `[vars]` in `host.toml` (only names the module declares in `[vars]` or `required_vars`), `[[modules]].vars`.
+* `{{ secret.KEY }}` reads `~/.ygg/secrets.toml` and makes the template private.
+* `\{{` is a literal `{{`, so a backslash cannot precede a placeholder: in Windows paths write `/` before it (`C:\Users/{{ user }}`) or keep the whole path in a variable.
+
+`ygg add` of a module with an unset required variable registers the module, deploys nothing and prints what to set; then run `ygg apply`.
+
+### Public and private results
+
+| Kind | Where it is written |
+|---|---|
+| Public template | Rendered to `~/.ygg/.state/rendered/<module>/`, then linked or copied to the target |
+| Private template (`private = true` or uses `secret.*`), `[secret_files]` | Written directly to the target with owner-only permissions; never to `.state/rendered/` |
+
+* A target edited on the host is kept and reported as a conflict; `ygg apply --force` backs it up and overwrites it.
+* `ygg save` does not copy templates back into the module.
+* `ygg remove` and dropping an entry move private targets to `~/.ygg/.state/backups/`.
+* `ygg diff` and `--dry-run` never call `op`, `bw`, `pass`, `age` or `sops`.
+
+### Decryption keys
+
+`age` and `sops` must be in `PATH`.
+
+```toml
+# host.toml
+[ygg.secrets]
+age_identity = "~/.ygg/age.key"          # or $YGG_AGE_IDENTITY
+sops_age_key_file = "~/.ygg/sops.key"    # or $SOPS_AGE_KEY_FILE
+```
+
+### Refreshing secrets
+
+External secrets (`op://`, `bw://`, `pass:`, `eval:`) are re-read only when the template, its variables or the reference change. After rotating a value in the vault:
+
+```bash
+ygg apply --refresh-secrets            # re-read secrets and re-decrypt [secret_files]
+ygg apply --refresh-secrets --dry-run  # lists them as REFRESH without calling providers
+```
+
+Unchanged results are not rewritten and do not run `on_change`. `--force` implies `--refresh-secrets`.
+
+### Fast `apply` and `[setup] watch`
+
+When nothing changed, `apply` skips every step, writes nothing and prints `(no changes)`. This needs every `setup.nu` to declare `watch`: without it the script runs on every `apply`, so that `apply` is not a no-op. With `watch`, it runs only when `setup.nu`, a watched file, the active scopes or the module `config` changed; `watch = []` means it depends only on `setup.nu` itself, the scopes and `config`. `[scope.<name>.setup].watch` adds to the base list. `--force` runs everything. A `setup.nu` that ran during a run with failures (a package, link or private file) is not marked as done: with `watch` too, it runs again on the next `apply`.
+
+`ygg apply` without `--skip-packages` still checks declared packages (for example `pacman -T`). Use `--timing` (or `YGG_TIMING=1`) for per-phase and per-module `setup.nu` timings; `nu scripts/bench-apply.nu` measures a repeated `apply` in a temporary directory.
 
 ---
 
@@ -316,6 +414,7 @@ ygg lint [path] [--packages] [--os <list>] [--json]
 * **L2 (Sources):** verifies every declared source in `[links]`, `[save]`, and `[containers]` across base and **all** `[scope.*]` sections (including `mode = "dir"` directory targets).
 * **L3 (Scopes):** parses every `[scope.*]` expression.
 * **L4 (`setup.nu`):** checks `setup.nu` syntax with the engine SDK include path (`nu-check`).
+* **Templates and secret files:** checks template syntax, undeclared and reserved variables, providers, `secret.KEY` against `secrets.example.toml`, and `watch` patterns that match no file (`warn`).
 * **L5 (Plan simulation):** runs `resolve-effective-plan` and `preflight-check` for each target OS (module `os` + `[scope.<distro>]` targets, or `--os <list>`) and scope set (empty scopes and each non-OS scope individually, unless overridden by `ci/hosts/*.toml`). Findings for non-host OSes are marked `cross_os: true` — final native validation runs in CI.
 * **L6 (Packages, `--packages`):** probes declared package IDs using managers available on the current host (`winget`, `scoop`, `pacman`, `paru`, `apt`, `dnf`, `zypper`, `brew`, `mise`, `cargo`, `pnpm`, `uv`); unavailable managers emit `info`, probe/network failures emit `warn`, and missing packages emit `error`.
 * **Compose:** validates Compose files with `<runtime> compose -f <file> config -q` when `docker` or `podman` is available (`info` if no runtime).
@@ -364,6 +463,7 @@ The workflow reads `os` (and distro `[scope.*]` targets) from `ygg.toml`, builds
 | Input | Default | Description |
 | :--- | :--- | :--- |
 | `ygg-version` | `'v0.4.0'` | Engine Git ref (tag, branch, or SHA) to run |
+| `nu-version` | `'0.116.1'` | Nushell version that runs the engine; use `'0.118.0'` with an engine ref that needs it |
 | `module-path` | `'.'` | Path to the module inside the caller repository |
 | `packages` | `true` | Probe declared packages (`--packages`) |
 | `os` | `''` | Comma-separated OS target override |

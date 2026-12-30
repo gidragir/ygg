@@ -6,13 +6,16 @@
 # in `[doctor] private_files` of their manifest.
 
 use ../types.nu [YGG_MIN_NU_MINOR, DoctorFinding]
-use ../state.nu [load-state, expand-target-path, resolve-documents-dir, check-pending-journal, fs-windows, to-win32-path, has-wildcard, resolve-dir-path]
+use ../state.nu [load-state, default-state, inspect-state-file, expand-target-path, resolve-documents-dir, check-pending-journal, fs-windows, to-win32-path, has-wildcard, resolve-dir-path]
 use ../manifest.nu [load-host-config, resolve-effective-plan]
 use ../link.nu [resolve-link-targets, compute-link-ops, is-link-or-junction, link-literal-target, normalize-case]
 use ../env.nu [secret-keys, missing-secret-keys, classify-secret-value, load-secrets-env]
 use ../pkg.nu [missing-package-managers, pkg-bin]
 use ../git.nu [copy-sync-status, is-canonicalizable]
 use ../container.nu [detect-container-runtime, list-running-projects]
+use ../change_plan.nu [build-change-plan]
+use state_check.nu [check-state-file]
+use secrets_check.nu [check-secret-files, private-state-dests]
 
 def finding [check: string, severity: string, target: string, detail: string, fix: string]: nothing -> DoctorFinding {
     { check: $check, severity: $severity, target: $target, detail: $detail, fix: $fix }
@@ -242,8 +245,8 @@ def check-orphan-links [state: record, targets: table, sb: string, roots: list<s
 # state_orphan: state records of modules that are not in host.toml
 def check-state-orphans [state: record, host_modules: list<string>]: nothing -> list<record> {
     mut rows = []
-    for section in ["links", "copies"] {
-        let records = ($state | get $section)
+    for section in ["links", "copies", "templates", "secret_files"] {
+        let records = ($state | get -o $section | default {})
         for dest in ($records | columns) {
             let m = (($records | get $dest).module? | default "")
             if ($m not-in $host_modules) {
@@ -254,14 +257,34 @@ def check-state-orphans [state: record, host_modules: list<string>]: nothing -> 
     $rows | uniq-by target
 }
 
-# sync: 3-way conflicts and host edits not saved yet (RFC-004)
-def check-sync [state: record]: nothing -> list<record> {
-    copy-sync-status $state | each { |r|
-        if ($r.status == "conflict") {
+def template-edit-finding [dest: string, module: string]: nothing -> record {
+    finding "sync" "warn" $dest $"template_modified: the deployed file of module '($module)' was edited on the host" "ygg apply --force (the current file is backed up); to keep the edit, move it into the template first"
+}
+
+# sync: 3-way conflicts and host edits not saved yet (RFC-004); edits of rendered templates (#84)
+def check-sync [state: record, ops: list<any>]: nothing -> list<record> {
+    let copied = (copy-sync-status $state | each { |r|
+        if ($r.status == "template_modified") {
+            template-edit-finding $r.dest $r.module
+        } else if ($r.status == "conflict") {
             finding "sync" "warn" $r.dest $"conflict: host and module '($r.module)' both changed the file" "ygg apply --force (take the module version) or ygg save --force (keep the host version)"
         } else {
             finding "sync" "warn" $r.dest $"pending_save: host changes are not saved to module '($r.module)'" "ygg save"
         }
+    })
+    # link-mode templates are edited through the link, so only the plan sees it
+    let templates = ($state.templates? | default {} | columns)
+    let seen = ($copied | get -o target | default [])
+    let linked = ($ops
+        | where { |o| ($o.op == "CONFLICT") and ($o.detail == "target_modified") and ($o.dest in $templates) and ($o.dest not-in $seen) }
+        | each { |o| template-edit-finding $o.dest $o.module })
+    $copied | append $linked
+}
+
+# template: problems of the change plan that would make apply refuse (#84)
+def check-templates [problems: list<any>]: nothing -> list<record> {
+    $problems | each { |p|
+        finding "template" "error" $"($p.module): ($p.key)" $"($p.reason): ($p.detail)" "fix the module or the variables in host.toml, then re-run ygg doctor"
     }
 }
 
@@ -368,7 +391,8 @@ def evaluate-file-perm [real: string, win: string, is_windows: bool, acl_map: re
 }
 
 # perm: private files must not be accessible by group/others (Unix) or Users/Everyone (Windows RFC-035)
-export def check-perms [ygg_home: string, plan: record, sb: string]: nothing -> list<record> {
+# --private-dests: deployed private targets; only regular files, so that --fix never follows a link
+export def check-perms [ygg_home: string, plan: record, sb: string, --private-dests: list<string> = []]: nothing -> list<record> {
     let is_windows = (fs-windows)
     mut private = []
     for m in ($plan.modules? | default []) {
@@ -395,7 +419,7 @@ export def check-perms [ygg_home: string, plan: record, sb: string]: nothing -> 
         | uniq
     }
     mut existing = []
-    for f in $files {
+    for f in ($files | append ($private_dests | where { |p| ($p | path type) == "file" }) | uniq) {
         if not ($f | path exists) {
             continue
         }
@@ -859,13 +883,16 @@ def check-containers [plan: record, state: record, --sandbox: string = ""]: noth
 
 # Read-only audit of the host (RFC-017). Rows: { check, severity (error | warn | info), target, detail, fix }.
 # Checks: link, link_pending, orphan_link, state_orphan, sync, perm, tool, env_home, git_identity, shim_path, collision, shadow,
-# local_example, secrets, canonical, journal_interrupted, journal_failed, containers; plus `plan` (error) when host.toml or a module manifest cannot be resolved.
+# local_example, secrets, secret_file, template, canonical, journal_interrupted, journal_failed, containers,
+# state_corrupt, state_schema_newer, state_schema_outdated; plus `plan` (error) when host.toml or a module manifest cannot be resolved.
+# A corrupt or newer state.json disables the checks that need it (links, orphans, sync, containers).
 export def run-doctor [
     ygg_home: string,
     --sandbox: string = ""
 ]: nothing -> list<record> {
     let sb = if ($sandbox != "") { $sandbox } else { ($env.YGG_SANDBOX? | default "") }
-    let state = (load-state $ygg_home)
+    let state_ok = ((inspect-state-file $ygg_home).status not-in ["corrupt", "newer"])
+    let state = if $state_ok { load-state $ygg_home } else { default-state }
     let empty_plan = { modules: [], links: [], save: [], packages: {} }
 
     let loaded = (try {
@@ -882,9 +909,15 @@ export def run-doctor [
         {}
     }
     with-env $docs_env {
-        let resolved = (resolve-link-targets $plan --sandbox $sb)
+        let change = (try {
+            build-change-plan $ygg_home $plan --state $state --sandbox $sb | insert error ""
+        } catch { |e|
+            let fallback = (resolve-link-targets $plan --sandbox $sb)
+            { resolved: $fallback, ops: (compute-link-ops $ygg_home $fallback --state $state --sandbox $sb), problems: [], error: $e.msg }
+        })
+        let resolved = $change.resolved
         let targets = ($resolved.targets? | default [])
-        let ops = (compute-link-ops $ygg_home $resolved --sandbox $sb)
+        let ops = $change.ops
 
         let plan_rows = if ($loaded.err != "") {
             [(finding "plan" "error" ($ygg_home | path join "host.toml") $loaded.err "fix host.toml or the module manifest")]
@@ -892,13 +925,30 @@ export def run-doctor [
             []
         }
 
+        let load_rows = if ($change.error != "") {
+            [(finding "template" "error" ($ygg_home | path join "host.toml") $change.error "fix the module templates or secrets.toml")]
+        } else {
+            []
+        }
+        let state_rows = if $state_ok {
+            [
+                (check-links $ops)
+                (check-orphan-links $state $targets $sb ([$ygg_home] | append ($plan.modules | each { |m| $m.dir? | default "" } | where { |d| $d != "" }) | append ($loaded.host_modules | each { |n| $ygg_home | path join "modules" $n })))
+                (check-state-orphans $state $loaded.host_modules)
+                (check-sync $state $ops)
+                (check-containers $plan $state --sandbox $sb)
+            ] | flatten
+        } else {
+            []
+        }
+
         [
             $plan_rows
-            (check-links $ops)
-            (check-orphan-links $state $targets $sb ([$ygg_home] | append ($plan.modules | each { |m| $m.dir? | default "" } | where { |d| $d != "" }) | append ($loaded.host_modules | each { |n| $ygg_home | path join "modules" $n })))
-            (check-state-orphans $state $loaded.host_modules)
-            (check-sync $state)
-            (check-perms $ygg_home $plan $sb)
+            (check-state-file $ygg_home)
+            (check-templates $change.problems)
+            $load_rows
+            $state_rows
+            (check-perms $ygg_home $plan $sb --private-dests (private-state-dests $state))
             (check-tools $plan)
             (check-env-home)
             (check-git-identity)
@@ -907,9 +957,9 @@ export def run-doctor [
             (check-shadow $ygg_home $targets ($state.acks | get -o shadow | default []))
             (check-local-examples $plan $targets)
             (check-secrets $ygg_home $plan)
+            (check-secret-files $ygg_home $plan)
             (check-canonical $plan $targets)
             (check-journal $ygg_home)
-            (check-containers $plan $state --sandbox $sb)
         ] | flatten
     }
 }

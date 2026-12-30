@@ -132,11 +132,37 @@ def is-path-under [path: string, base: string]: nothing -> bool {
     ($p_norm == $b_clean) or ($p_norm | str starts-with $"($b_clean)($sep)")
 }
 
+# Documents folder from the "User Shell Folders" registry value, without spawning a process.
+# Returns "" when unavailable. YGG_MOCK_DOCUMENTS_REG replaces the registry read on any OS.
+def documents-dir-from-registry []: nothing -> string {
+    let mock = ($env.YGG_MOCK_DOCUMENTS_REG? | default "")
+    let raw = if ($mock != "") {
+        $mock
+    } else if ($nu.os-info.family == "windows") {
+        try { registry query --hkcu 'Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' Personal | get value | into string } catch { "" }
+    } else {
+        ""
+    }
+    mut dir = $raw
+    for m in ($raw | parse --regex '%(?<name>[^%]+)%') {
+        let key = ($env | columns | where { |c| ($c | str lowercase) == ($m.name | str lowercase) } | get -o 0)
+        if $key != null {
+            $dir = ($dir | str replace --all $"%($m.name)%" ($env | get $key | into string))
+        }
+    }
+    # An unexpanded placeholder means the value cannot be trusted
+    if ($dir =~ '%[^%]+%') { "" } else { $dir }
+}
+
 # Resolve the user's Documents folder (honoring Windows MyDocuments redirection), honoring YGG_DOCUMENTS_DIR cache.
 export def resolve-documents-dir []: nothing -> string {
     let cached = ($env.YGG_DOCUMENTS_DIR? | default "")
     if ($cached != "") {
         return $cached
+    }
+    let from_reg = (documents-dir-from-registry)
+    if ($from_reg != "") {
+        return $from_reg
     }
     if ($nu.os-info.family == "windows") {
         let pwsh_res = if (which pwsh | is-not-empty) {

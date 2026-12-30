@@ -2,33 +2,31 @@
 # Yggdrasil configuration manager — state persistence, atomic private writes & hash GC
 
 use paths.nu [fs-windows, to-win32-path]
+use schema.nu [default-state, normalize-state, inspect-state-file]
 
-# Load current state from .state/state.json
+# Load current state from .state/state.json (older schema is normalized in memory, never written)
 export def load-state [ygg_home: string]: nothing -> record {
     let state_file = ($ygg_home | path join ".state" "state.json")
-    let default_state = { links: {}, copies: {}, hashes: {}, packages: {}, acks: {}, containers: [] }
-
-    if not ($state_file | path exists) {
-        return $default_state
+    let { status: $status, version: $version, detail: $detail } = (inspect-state-file $ygg_home)
+    match $status {
+        "missing" => (default-state),
+        "corrupt" => {
+            error make { msg: $"Cannot parse ($state_file): ($detail). Refusing to continue; restore from .state/state.json.bak or delete the file." }
+        },
+        "newer" => {
+            error make { msg: $"($state_file) has schema_version ($version), created by a newer ygg. Refusing to continue; run 'ygg self-update'." }
+        },
+        _ => (normalize-state (open $state_file))
     }
+}
 
-    let loaded = (try {
-        let val = (open $state_file)
-        if not (($val | describe) starts-with "record") {
-            error make { msg: "top-level value is not an object" }
-        }
-        $val
-    } catch { |e|
-        error make { msg: $"Cannot parse ($state_file): ($e.msg). Refusing to continue; restore from .state/state.json.bak or delete the file." }
-    })
-    {
-        links: ($loaded.links? | default {}),
-        copies: ($loaded.copies? | default {}),
-        hashes: ($loaded.hashes? | default {}),
-        packages: ($loaded.packages? | default {}),
-        acks: ($loaded.acks? | default {}),
-        containers: ($loaded.containers? | default [])
+# Persist an outdated state.json in the current schema (state.json.bak is handled by save-state)
+export def migrate-state-file [ygg_home: string]: nothing -> bool {
+    if (inspect-state-file $ygg_home).status != "outdated" {
+        return false
     }
+    save-state $ygg_home (load-state $ygg_home)
+    true
 }
 
 # Atomically save state to .state/state.json (no-op when unchanged; state.json.bak is managed once per journal transaction)
@@ -108,7 +106,7 @@ export def restrict-file-access [path: string]: nothing -> bool {
 # BEFORE writing content, eliminating the TOCTOU exposure window (ADR-03).
 export def stage-atomic-file [
     dest: string,
-    content: string,
+    content: oneof<string, binary>,
     --private,
     --mode: string = ""
 ]: nothing -> string {
@@ -145,11 +143,15 @@ export def stage-atomic-file [
 # BEFORE writing content, eliminating the TOCTOU exposure window (ADR-03).
 export def atomic-save [
     dest: string,
-    content: string,
+    content: oneof<string, binary>,
     --private,
     --mode: string = ""
 ]: nothing -> nothing {
-    let tmp_file = (stage-atomic-file $dest $content --private=$private --mode=$mode)
+    commit-atomic-file (stage-atomic-file $dest $content --private=$private --mode=$mode) $dest
+}
+
+# Move a file made by stage-atomic-file over dest; the temp file is removed when that fails
+export def commit-atomic-file [tmp_file: string, dest: string]: nothing -> nothing {
     try {
         mv -f $tmp_file $dest
     } catch { |err|
@@ -209,8 +211,8 @@ export def collect-active-hash-keys [plan: record]: nothing -> list<string> {
         $active = ($active | append $"pkg:($mgr)")
     }
 
-    # 2. Links on_change hooks: on_change:<module>:<key>
-    for l in ($plan.links? | default []) {
+    # 2. on_change hooks of links, templates and secret files: on_change:<module>:<key>
+    for l in ($plan.links? | default [] | append ($plan.templates? | default []) | append ($plan.secret_files? | default [])) {
         if (($l.on_change? | default "") != "") {
             $active = ($active | append $"on_change:($l.module):($l.key)")
         }
